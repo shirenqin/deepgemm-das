@@ -889,7 +889,8 @@ def _w4a8_sf_div16(sf: torch.Tensor) -> torch.Tensor:
     few entries (l1 and l2 scales are requested alternately, so a single slot
     would thrash and never hit).
     """
-    key = (sf.data_ptr(), sf._version, tuple(sf.shape), sf.dtype)
+    ver = -1 if sf.is_inference() else sf._version
+    key = (sf.data_ptr(), ver, tuple(sf.shape), sf.dtype)
     cached = _W4A8_SF_DIV16_CACHE.get(key)
     if cached is not None:
         if os.environ.get("DG_SF_DIV16_LOG") == "1":

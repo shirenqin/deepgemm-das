@@ -1236,7 +1236,7 @@ def test_w4a8_low_latency_ep(num_ranks: int, local_tokens: int = 64):
     local_experts = int(os.environ.get("DG_LOCAL_EXPERTS", "48"))
     top_k = int(os.environ.get("DG_NUM_TOPK", "6"))
     if (hidden_size, intermediate_size, top_k) not in (
-            (5120, 2304, 6), (6144, 2048, 8)):
+            (5120, 2304, 6), (5120, 2304, 3), (6144, 2048, 8)):
         raise SystemExit(
             f"deepgemm W4A8 supports (H, IH, topk) = (5120, 2304, 6) and "
             f"(6144, 2048, 8), got {hidden_size}/{intermediate_size}/{top_k}"
