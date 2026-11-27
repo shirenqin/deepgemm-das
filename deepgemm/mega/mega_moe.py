@@ -145,6 +145,9 @@ _DECODE_PHASED_SHAPES = frozenset({
     (6, 5120, 2304),   # V4.1 topk6 decode
     (3, 5120, 2304),   # dspark-mark topk3 decode
 })
+# Keep in sync with kMaxExpertsPerRank in csrc/megamoe/kernels/params.h.
+# The decode kernel folds up to ceil(experts_per_rank / 64) experts per lane.
+_DECODE_MAX_EXPERTS_PER_RANK = 256
 _DECODE_PHASED_DEFAULT_THRESHOLD = 256
 _DECODE_PHASED_DEFAULT_MAX_CAP = 256
 _DECODE_PHASED_WARNED = set()
@@ -232,9 +235,10 @@ def decode_enabled_for_config(
     if num_ranks <= 0 or num_experts % num_ranks != 0:
         return False
     experts_per_rank = num_experts // num_ranks
-    # The decode kernel still indexes experts/ranks through one 64-lane warp,
-    # so generic and specialized topologies share this bound.
-    if not (0 < num_ranks <= 64 and 0 < experts_per_rank <= 64):
+    # Ranks stay within one 64-lane warp.  Experts may exceed 64: the kernel
+    # folds ceil(experts_per_rank/64) experts per lane, up to kMaxExpertsPerRank.
+    if not (0 < num_ranks <= 64 and
+            0 < experts_per_rank <= _DECODE_MAX_EXPERTS_PER_RANK):
         return False
     key = (int(num_topk), int(hidden), int(intermediate_hidden))
     return key in _DECODE_PHASED_SHAPES
@@ -272,7 +276,7 @@ def _weight_shape_is_decode_capable(l1_weights, l2_weights) -> bool:
     if l1_weights.dim() < 3 or l2_weights.dim() < 3:
         return False
     experts_per_rank = int(l1_weights.size(0))
-    if experts_per_rank <= 0 or experts_per_rank > 64:
+    if experts_per_rank <= 0 or experts_per_rank > _DECODE_MAX_EXPERTS_PER_RANK:
         return False
     hidden = int(l1_weights.numel()) // experts_per_rank // (2 * int(l2_weights.size(-1)))
     intermediate_hidden = int(l2_weights.size(-1))

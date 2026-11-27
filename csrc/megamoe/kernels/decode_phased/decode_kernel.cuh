@@ -136,22 +136,143 @@ struct PhaseGemmTile {
     uint32_t column;
 };
 
+// Per-expert bookkeeping is a single-wavefront model: lane L (of 64) holds
+// expert L's data.  experts_per_rank > 64 needs each lane to fold up to
+// kExpertsPerLane = ceil(experts_per_rank/64) experts into slots, where slot
+// s of lane L represents expert s*64+L (mirrors scheduler.cuh's
+// MegaMoEScheduler::kExpertsPerLane).  At kExpertsPerLane == 1 (every
+// specialized <=64-expert instance today) every loop below has exactly one
+// iteration with s=0, e=lane, so this folds back to the original single-lane
+// arithmetic bit-for-bit.
+//
+// ExpertRowFold scans a per-expert row COUNT (fan-out's padded pool offset,
+// quant's raw token offset); ExpertTileFold scans a per-expert GEMM TILE
+// count (G1/G2's dispatch).  Both compute a GLOBAL (across every expert, in
+// increasing id order) exclusive prefix sum via a running `carry` that is
+// folded in before moving to the next slot, so the per-slot ranges partition
+// [0, total) with no gaps or overlaps.
+
+template <uint32_t kExpertsPerLane>
+struct ExpertRowFold {
+    uint32_t count[kExpertsPerLane];        // this lane's raw count in slot s
+    uint32_t token_start[kExpertsPerLane];  // global exclusive prefix of count
+    uint32_t pool_start[kExpertsPerLane];   // global exclusive prefix of rows-padded count
+    uint32_t total_tokens;                  // grand total of count across all experts
+};
+
+template <uint32_t kExpertsPerLane, typename CountFn>
+__device__ __forceinline__ ExpertRowFold<kExpertsPerLane> decode_expert_row_fold(
+    uint32_t experts_per_rank, uint32_t rows, uint32_t lane, CountFn count_of) {
+    ExpertRowFold<kExpertsPerLane> f{};
+    uint32_t token_carry = 0, pool_carry = 0;
+    #pragma unroll
+    for (uint32_t s = 0; s < kExpertsPerLane; ++s) {
+        const uint32_t e = s * kWarpSize + lane;
+        const uint32_t count = (e < experts_per_rank) ? count_of(e) : 0;
+        const uint32_t incl = phase_inclusive_sum(count);
+        const uint32_t padded = ceil_div_u32(count, rows) * rows;
+        const uint32_t p_incl = phase_inclusive_sum(padded);
+        f.count[s] = count;
+        f.token_start[s] = token_carry + (incl - count);
+        f.pool_start[s] = pool_carry + (p_incl - padded);
+        token_carry += __shfl(incl, kWarpSize - 1, kWarpSize);
+        pool_carry += __shfl(p_incl, kWarpSize - 1, kWarpSize);
+    }
+    f.total_tokens = token_carry;
+    return f;
+}
+
+// Lookup by an ALREADY-KNOWN global expert id (fan-out's output_row).
+template <uint32_t kExpertsPerLane>
+__device__ __forceinline__ uint32_t expert_fold_lookup(
+    const uint32_t (&excl)[kExpertsPerLane], uint32_t expert) {
+    uint32_t result = 0;
+    #pragma unroll
+    for (uint32_t s = 0; s < kExpertsPerLane; ++s)
+        if (expert / kWarpSize == s)
+            result = __shfl(excl[s], expert % kWarpSize, kWarpSize);
+    return result;
+}
+
+// Search by a flat global row index to find which expert owns it (quant's
+// resolve_row); only the resolved pool row is needed, not the expert id.
+template <uint32_t kExpertsPerLane>
+__device__ __forceinline__ uint32_t decode_resolve_pool_row(
+    const ExpertRowFold<kExpertsPerLane>& f, uint32_t experts_per_rank,
+    uint32_t lane, uint32_t index) {
+    uint32_t result = 0;
+    #pragma unroll
+    for (uint32_t s = 0; s < kExpertsPerLane; ++s) {
+        const uint32_t e = s * kWarpSize + lane;
+        const uint64_t selected = __ballot(e < experts_per_rank && f.count[s] != 0 &&
+            index >= f.token_start[s] && index < f.token_start[s] + f.count[s]);
+        if (selected != 0) {
+            const uint32_t owner = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
+            result = __shfl(f.pool_start[s], owner, kWarpSize) + index -
+                     __shfl(f.token_start[s], owner, kWarpSize);
+        }
+    }
+    return result;
+}
+
+template <uint32_t kExpertsPerLane>
+struct ExpertTileFold {
+    uint32_t count[kExpertsPerLane];
+    uint32_t group_start[kExpertsPerLane];  // global exclusive prefix of groups=ceil(count,rows)
+    uint32_t tiles[kExpertsPerLane];        // groups * tile_columns for this slot
+    uint32_t tile_start[kExpertsPerLane];   // global exclusive prefix of tiles
+    uint32_t total_tiles;                   // grand total of tiles across all experts
+};
+
+template <uint32_t kExpertsPerLane, typename CountFn>
+__device__ __forceinline__ ExpertTileFold<kExpertsPerLane> decode_expert_tile_fold(
+    uint32_t experts_per_rank, uint32_t rows, uint32_t tile_columns, uint32_t lane,
+    CountFn count_of) {
+    ExpertTileFold<kExpertsPerLane> f{};
+    uint32_t group_carry = 0, tile_carry = 0;
+    #pragma unroll
+    for (uint32_t s = 0; s < kExpertsPerLane; ++s) {
+        const uint32_t e = s * kWarpSize + lane;
+        const uint32_t count = (e < experts_per_rank) ? count_of(e) : 0;
+        const uint32_t groups = ceil_div_u32(count, rows);
+        const uint32_t g_incl = phase_inclusive_sum(groups);
+        const uint32_t tiles = groups * tile_columns;
+        const uint32_t t_incl = phase_inclusive_sum(tiles);
+        f.count[s] = count;
+        f.group_start[s] = group_carry + (g_incl - groups);
+        f.tiles[s] = tiles;
+        f.tile_start[s] = tile_carry + (t_incl - tiles);
+        group_carry += __shfl(g_incl, kWarpSize - 1, kWarpSize);
+        tile_carry += __shfl(t_incl, kWarpSize - 1, kWarpSize);
+    }
+    f.total_tiles = tile_carry;
+    return f;
+}
+
+template <uint32_t kExpertsPerLane>
 __device__ __forceinline__ PhaseGemmTile phase_gemm_tile(
-    uint32_t index, uint32_t count, uint32_t group_start, uint32_t tile_start,
-    uint32_t experts_per_rank, uint32_t Columns, uint32_t Width, uint32_t Rows) {
+    uint32_t index, const ExpertTileFold<kExpertsPerLane>& f,
+    uint32_t experts_per_rank, uint32_t Columns, uint32_t Rows) {
     const uint32_t lane = threadIdx.x % kWarpSize;
-    const uint32_t groups = ceil_div_u32(count, Rows);
-    const uint32_t tile_columns = Width / Columns;
-    const uint64_t selected = __ballot(lane < experts_per_rank && index >= tile_start &&
-                                      index < tile_start + groups * tile_columns);
-    const uint32_t expert = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
-    const uint32_t expert_count = __shfl(count, expert, kWarpSize);
-    const uint32_t expert_groups = ceil_div_u32(expert_count, Rows);
-    const uint32_t local = index - __shfl(tile_start, expert, kWarpSize);
-    const uint32_t column = local / expert_groups;
-    const uint32_t m = local - column * expert_groups;
-    return {expert, (__shfl(group_start, expert, kWarpSize) + m) * Rows,
-            constexpr_min(Rows, expert_count - m * Rows), column * Columns};
+    uint32_t expert = 0, column = 0, pool_row = 0, valid_rows = 0;
+    #pragma unroll
+    for (uint32_t s = 0; s < kExpertsPerLane; ++s) {
+        const uint32_t e = s * kWarpSize + lane;
+        const uint64_t selected = __ballot(e < experts_per_rank &&
+            index >= f.tile_start[s] && index < f.tile_start[s] + f.tiles[s]);
+        if (selected != 0) {
+            const uint32_t owner = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
+            expert = s * kWarpSize + owner;   // global expert id, not the local lane
+            const uint32_t expert_count = __shfl(f.count[s], owner, kWarpSize);
+            const uint32_t expert_groups = ceil_div_u32(expert_count, Rows);
+            const uint32_t local = index - __shfl(f.tile_start[s], owner, kWarpSize);
+            column = local / expert_groups;
+            const uint32_t m = local - column * expert_groups;
+            pool_row = (__shfl(f.group_start[s], owner, kWarpSize) + m) * Rows;
+            valid_rows = constexpr_min(Rows, expert_count - m * Rows);
+        }
+    }
+    return {expert, pool_row, valid_rows, column * Columns};
 }
 
 // One persistent kernel with whole-grid phase boundaries.  Every CTA runs
@@ -183,6 +304,17 @@ void mega_moe_fp8_kernel_decode_phased(
     constexpr uint32_t rows = kBlockM;
     constexpr uint32_t Waves = 4;
     static_assert(rows == 16 || rows == 32);
+    // Per-lane expert fold (mirrors scheduler.cuh's MegaMoEScheduler): slot s
+    // of lane L represents expert s*64+L.  Specialized instances fold to the
+    // exact count (1 for every <=64-expert topology shipped today); the
+    // generic <0,0> fallback caps at kMaxExpertsPerLane, i.e. up to
+    // kMaxExpertsPerRank experts/rank.
+    constexpr uint32_t kExpertsPerLane =
+        (kNumExpertsPerRank != 0)
+            ? (kNumExpertsPerRank + kWarpSize - 1) / kWarpSize
+            : static_cast<uint32_t>(kMaxExpertsPerLane);
+    static_assert(kNumExpertsPerRank == 0 || kNumExpertsPerRank <= kMaxExpertsPerRank,
+                  "decode specialized instance exceeds kMaxExpertsPerRank");
     constexpr uint32_t CTAsPerCU = 3;
     // The decode path owns a dedicated single-scale L2 activation buffer, so
     // the group-wise l2_sf_layout used by the unified kernels is untouched.
@@ -289,10 +421,11 @@ void mega_moe_fp8_kernel_decode_phased(
     // Read a token once for this destination rank, then fan it out to all
     // matching local experts. Source metadata follows the compact row.
     {
-        const uint32_t count = lane < experts_per_rank
-            ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane)) : 0;
-        const uint32_t padded_count = ceil_div_u32(count, rows) * rows;
-        const uint32_t pool_start = phase_inclusive_sum(padded_count) - padded_count;
+        const auto fan_out_fold = decode_expert_row_fold<kExpertsPerLane>(
+            experts_per_rank, rows, lane,
+            [&](uint32_t e) {
+                return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
+            });
         using Vector = int32_t __attribute__((vector_size(16)));
         for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
             const auto source = phase_source_token(index, source_start, source_count, ranks);
@@ -319,7 +452,8 @@ void mega_moe_fp8_kernel_decode_phased(
                 if (destination == UINT64_MAX) continue;
                 const uint32_t expert = destination >> 32;
                 const uint32_t ordinal = static_cast<uint32_t>(destination);
-                const uint32_t output_row = __shfl(pool_start, expert, kWarpSize) + ordinal;
+                const uint32_t output_row =
+                    expert_fold_lookup<kExpertsPerLane>(fan_out_fold.pool_start, expert) + ordinal;
                 auto* output = reinterpret_cast<Vector*>(slices.l1_token_buffer.get_data_buffer(output_row));
                 #pragma unroll
                 for (uint32_t i = 0; i < hidden / (16 * kWarpSize); ++i)
@@ -339,14 +473,12 @@ void mega_moe_fp8_kernel_decode_phased(
 
     const uint64_t g1_begin = phase_profile_clock(profile);
     {
-        const uint32_t count = lane < experts_per_rank
-            ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane)) : 0;
-        const uint32_t groups = ceil_div_u32(count, rows);
-        const uint32_t group_start = phase_inclusive_sum(groups) - groups;
-        const uint32_t tiles = groups * (2 * intermediate / g1_columns);
-        const uint32_t prefix = phase_inclusive_sum(tiles);
-        const uint32_t start = prefix - tiles;
-        const uint32_t total = __shfl(prefix, kWarpSize - 1, kWarpSize);
+        const auto g1_fold = decode_expert_tile_fold<kExpertsPerLane>(
+            experts_per_rank, rows, 2 * intermediate / g1_columns, lane,
+            [&](uint32_t e) {
+                return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
+            });
+        const uint32_t total = g1_fold.total_tiles;
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
@@ -366,14 +498,14 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t wide_tasks = kSchedule == DecodeG1Schedule::WideWithNarrowTail && remaining <= kBlocks / 2
             ? total - remaining : total;
         for (uint32_t index = block; index < wide_tasks; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile(index, count, group_start, start,
-                experts_per_rank, g1_columns, 2 * intermediate, rows);
+            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                index, g1_fold, experts_per_rank, g1_columns, rows);
             run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
         }
         if constexpr (kSchedule == DecodeG1Schedule::WideWithNarrowTail) {
             if (block < 2 * (total - wide_tasks)) {
-                const auto gemm_tile = phase_gemm_tile(wide_tasks + block / 2, count, group_start, start,
-                                                       experts_per_rank, g1_columns, 2 * intermediate, rows);
+                const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                    wide_tasks + block / 2, g1_fold, experts_per_rank, g1_columns, rows);
                 constexpr uint32_t tail_columns = g1_columns / 2;
                 run_tile(std::integral_constant<uint32_t, tail_columns>{}, gemm_tile,
                          gemm_tile.column + block % 2 * tail_columns);
@@ -387,13 +519,12 @@ void mega_moe_fp8_kernel_decode_phased(
     phase_profile_stamp(profile, 3);
 
     {
-        const uint32_t count = lane < experts_per_rank
-            ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane)) : 0;
-        const uint32_t prefix = phase_inclusive_sum(count);
-        const uint32_t token_start = prefix - count;
-        const uint32_t total = __shfl(prefix, kWarpSize - 1, kWarpSize);
-        const uint32_t padded_count = ceil_div_u32(count, rows) * rows;
-        const uint32_t pool_start = phase_inclusive_sum(padded_count) - padded_count;
+        const auto quant_fold = decode_expert_row_fold<kExpertsPerLane>(
+            experts_per_rank, rows, lane,
+            [&](uint32_t e) {
+                return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
+            });
+        const uint32_t total = quant_fold.total_tokens;
         // One quant unit is kQuantLanes lanes.  A 64-lane wave carries one unit
         // for Step5 (ih % 512 == 0) and two for V4.1 (ih % 512 != 0), so the
         // loop must stride by units, not waves.  Gating on `wave` here would
@@ -401,11 +532,7 @@ void mega_moe_fp8_kernel_decode_phased(
         constexpr uint32_t kQuantRowsPerWave = kWarpSize / kQuantLanes;
         const uint32_t quant_half = lane / kQuantLanes;
         auto resolve_row = [&](uint32_t index) {
-            const uint64_t selected = __ballot(lane < experts_per_rank && count != 0 &&
-                index >= token_start && index < token_start + count);
-            const uint32_t expert = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
-            return __shfl(pool_start, expert, kWarpSize) + index -
-                   __shfl(token_start, expert, kWarpSize);
+            return decode_resolve_pool_row<kExpertsPerLane>(quant_fold, experts_per_rank, lane, index);
         };
         for (uint32_t base = (block + wave * kBlocks) * kQuantRowsPerWave;
              base < total; base += kBlocks * Waves * kQuantRowsPerWave) {
@@ -429,18 +556,16 @@ void mega_moe_fp8_kernel_decode_phased(
     phase_profile_stamp(profile, 4);
 
     {
-        const uint32_t count = lane < experts_per_rank
-            ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane)) : 0;
-        const uint32_t groups = ceil_div_u32(count, rows);
-        const uint32_t group_start = phase_inclusive_sum(groups) - groups;
-        const uint32_t tiles = groups * (hidden / g2_columns);
-        const uint32_t prefix = phase_inclusive_sum(tiles);
-        const uint32_t start = prefix - tiles;
-        const uint32_t total = __shfl(prefix, kWarpSize - 1, kWarpSize);
+        const auto g2_fold = decode_expert_tile_fold<kExpertsPerLane>(
+            experts_per_rank, rows, hidden / g2_columns, lane,
+            [&](uint32_t e) {
+                return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
+            });
+        const uint32_t total = g2_fold.total_tiles;
         uint64_t compute_ticks = 0, scatter_ticks = 0;
         for (uint32_t index = block; index < total; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile(index, count, group_start, start,
-                experts_per_rank, g2_columns, hidden, rows);
+            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                index, g2_fold, experts_per_rank, g2_columns, rows);
             const uint64_t compute_begin = phase_profile_clock(profile);
             constexpr uint32_t math_waves = g2_columns / 32 < Waves ? g2_columns / 32 : Waves;
             decode_pair32::tile<hidden, intermediate, g2_columns, false, false, math_waves,

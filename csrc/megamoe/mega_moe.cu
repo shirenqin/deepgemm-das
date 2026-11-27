@@ -533,7 +533,7 @@ static void fp8_mega_moe_launch(
     const int l1_dim = static_cast<int>(l1_sizes.size());
     const int l2_dim = static_cast<int>(l2_sizes.size());
 
-    int ep_r1, ih2, hid1, ep_r2, hid2, ih;
+    int64_t ep_r1, ih2, hid1, ep_r2, hid2, ih;
     // Weight layout detection: 3D / 6D = Marlin w6 (gate/up interleaved), 7D =
     // native pair32 (gate/up separated halves).  Only the 7D layout can feed
     // the decode phased kernel; both are produced by the same Python entry
@@ -543,7 +543,7 @@ static void fp8_mega_moe_launch(
         ep_r1 = l1_sizes[0]; ih2 = l1_sizes[1]; hid1 = l1_sizes[2];
     } else if (l1_dim == 6 || l1_dim == 7) {
         ep_r1 = l1_sizes[0];
-        ih2 = static_cast<int>(l1_weights.numel()) / ep_r1 / hidden;
+        ih2 = l1_weights.numel() / ep_r1 / hidden;
         hid1 = hidden;
     } else {
         TORCH_CHECK(false, "l1_weights must be 3D, 6D (w6) or 7D (pair32), got ", l1_dim, "D");
@@ -552,7 +552,7 @@ static void fp8_mega_moe_launch(
         ep_r2 = l2_sizes[0]; hid2 = l2_sizes[1]; ih = l2_sizes[2];
     } else if (l2_dim == 6 || l2_dim == 7) {
         ep_r2 = l2_sizes[0];
-        ih = static_cast<int>(l2_weights.numel()) / ep_r2 / hidden;
+        ih = l2_weights.numel() / ep_r2 / hidden;
         hid2 = hidden;
     } else {
         TORCH_CHECK(false, "l2_weights must be 3D, 6D (w6) or 7D (pair32), got ", l2_dim, "D");
@@ -817,7 +817,7 @@ static void fp8_mega_moe_launch(
         (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304);
     bool use_decode_phased = decode_requested && !is_int8 &&
         num_ranks > 0 && num_experts_per_rank > 0 &&
-        num_ranks <= kWarpSize && num_experts_per_rank <= kWarpSize &&
+        num_ranks <= kWarpSize && num_experts_per_rank <= kMaxExpertsPerRank &&
         decode_shape_ok && pair32_weights && decode_buffer;
     if (use_decode_phased && use_ring_buffer) {
         // The phased pool addressing assumes a full (non-ring) L1 staging area.
