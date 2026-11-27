@@ -290,6 +290,11 @@ class SymmBuffer:
 
     HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects HIP fabric
     handles for supernode runs. Both transports use uncached device memory.
+
+    W4A8_HANG_FIX=1, set on all ranks before construction, selects a separate
+    experimental BM64/NG3 entry for V4.1 EP4/EP8 (48 experts/rank). It uses
+    two complete workspaces and eager execution on one stream; graph capture
+    is unsupported. Unset/0 keeps the existing production entry.
     """
 
     def __init__(
@@ -305,7 +310,9 @@ class SymmBuffer:
         cuda_graph_max_tokens_per_rank: Optional[int] = None,
         peer_memory_mode: Optional[str] = None,
         mode: str = "w8a8",
+        _w4a8_hang_fix_slot: bool = False,
     ):
+        self._w4a8_hang_fix = None
         _require_mega_support()
         if not _is_hip_backend():
             raise RuntimeError("deepgemm.mega is the HIP/HCU MegaMoE package")
@@ -478,7 +485,21 @@ class SymmBuffer:
             self.l1_output = None
             self.l2_output = None
 
+        # Capture the opt-in once per buffer; never switch workspace lifetime
+        # in the middle of a run. Internal slots use the unchanged allocator.
+        if mode == "w4a8" and not _w4a8_hang_fix_slot:
+            hang_fix = os.environ.get("W4A8_HANG_FIX", "0")
+            if hang_fix not in ("0", "1"):
+                raise ValueError("W4A8_HANG_FIX must be 0 or 1")
+            if hang_fix == "1":
+                from ._w4a8_hang_fix import W4A8HangFix
+                self._w4a8_hang_fix = W4A8HangFix(self, _C)
+
     def destroy(self):
+        hang_fix = getattr(self, "_w4a8_hang_fix", None)
+        if hang_fix is not None:
+            hang_fix.destroy()
+            self._w4a8_hang_fix = None
         if self.handle is not None:
             torch.cuda.synchronize()
             close_handles = (
@@ -979,6 +1000,15 @@ def _w4a8_mega_moe(
             "transform_weights_for_mega_moe(mode='w4a8')"
         )
 
+    hang_fix = getattr(sym_buffer, "_w4a8_hang_fix", None)
+    if hang_fix is not None:
+        if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
+            raise ValueError("W4A8_HANG_FIX launch must match the buffer expert/topk configuration")
+        hang_fix.launch(y, l1_weights, l2_weights,
+                        _w4a8_sf_div16(l1_weights_sf), _w4a8_sf_div16(l2_weights_sf),
+                        activation_clamp, fast_math)
+        return
+
     _C.w4a8_mega_moe(
         y,
         l1_weights,
@@ -1177,6 +1207,11 @@ def mega_moe_preprocess(
                 "with mode='w4a8'; writing INT8 activations into the W8A8 "
                 "buffer would silently feed FP8-scaled data to the kernel."
             )
+        hang_fix = getattr(sym_buffer, "_w4a8_hang_fix", None)
+        if hang_fix is not None:
+            # Prepare waits for peer retirement before preprocessing overwrites
+            # this slot's inputs. Launch consumes the same selected slot.
+            sym_buffer = hang_fix.begin()
         _C.mega_moe_preprocess_int8(
             x_bf16,
             topk_idx,

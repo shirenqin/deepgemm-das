@@ -53,6 +53,7 @@
 #include "kernels/w4a8/buffer_layout_w4a8.cuh"
 #include "kernels/w4a8/mega_moe_kernel_split_w4a8_bm64.cuh"
 #include "kernels/w4a8/mega_moe_preprocess_int8.cuh"
+#include "mega_moe_w4a8_hang_fix.cuh"
 
 namespace deep_gemm::mega::w4a8 {
 
@@ -828,6 +829,7 @@ static pybind11::dict get_w4a8_control_layout(
 }
 
 void register_w4a8_bindings(pybind11::module& m) {
+    register_w4a8_hang_fix_bindings(m);
     m.def("get_w4a8_build_config", []() {
         pybind11::dict d;
         d["l1_opt"] = DG_W4A8_L1_OPT;

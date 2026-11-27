@@ -1,0 +1,106 @@
+"""Eager-only lifetime management for the opt-in W4A8_HANG_FIX=1 entry.
+
+Set the variable on every rank before constructing SymmBuffer. This path uses
+BM64/NG3, grid240/dispatch48, cached control and prefix chunks of 16 tokens.
+It supports V4.1 H5120/IH2304/topk6 with EP4/EP8 and 48 experts per rank.
+Default E/P is 8/16. Two complete workspaces protect late CTAs and peer reads;
+their memory cost is intentional and confined to this experimental entry.
+Calls must pair mega_moe_preprocess with fp8_mega_moe on one CUDA stream.
+Python epoch/slot selection cannot be replayed by a captured graph.
+"""
+import weakref
+
+import torch
+import torch.distributed as dist
+
+
+class W4A8HangFix:
+    def __init__(self, owner, native):
+        if not hasattr(native, "w4a8_mega_moe_hang_fix"):
+            raise RuntimeError("W4A8_HANG_FIX needs a rebuilt MegaMoE extension")
+        if (owner.hidden, owner.intermediate_hidden, owner.num_topk) != (5120, 2304, 6):
+            raise ValueError("W4A8_HANG_FIX supports H5120/IH2304/topk6")
+        if owner.group.size() not in (4, 8) or owner.num_experts != owner.group.size() * 48:
+            raise ValueError("W4A8_HANG_FIX supports EP4/EP8, 48 experts/rank")
+        if owner.handle.peer_memory_mode != "ipc":
+            raise ValueError("W4A8_HANG_FIX currently supports HIP IPC peer memory")
+        self.owner = weakref.ref(owner)
+        self.native = native
+        self.epoch = 0
+        self.pending = None
+        self.stream = None
+        self.controls = []
+        self.alternate = None
+        self.alternate = type(owner)(
+            owner.group, owner.num_experts, owner.num_max_tokens_per_rank,
+            owner.num_topk, owner.hidden, owner.intermediate_hidden,
+            peer_memory_mode=owner.handle.peer_memory_mode, mode="w4a8",
+            _w4a8_hang_fix_slot=True,
+        )
+        for _ in range(2):
+            tensor, pointer, handle = native.allocate_hip_ipc_buffer(
+                native.w4a8_hang_fix_context_size())
+            control = dict(tensor=tensor, pointer=pointer, peers=None)
+            self.controls.append(control)
+            handles = [None] * owner.group.size()
+            dist.all_gather_object(handles, handle, owner.group)
+            peers = native.open_hip_ipc_handles(handles, owner.group.rank())
+            peers[owner.group.rank()] = pointer
+            control["peers"] = peers
+            control["words"] = torch.zeros(
+                native.w4a8_hang_fix_control_words(), device=owner.buffer.device,
+                dtype=torch.int32)
+            native.w4a8_hang_fix_init(tensor, control["words"], peers)
+        torch.cuda.synchronize()
+        dist.barrier(group=owner.group)
+
+    def begin(self):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("W4A8_HANG_FIX supports eager execution only; disable it for graphs")
+        if self.pending is not None:
+            raise RuntimeError("W4A8_HANG_FIX requires one launch after each preprocess")
+        stream = torch.cuda.current_stream().cuda_stream
+        if self.stream is not None and stream != self.stream:
+            raise RuntimeError("Reuse each W4A8_HANG_FIX buffer on a single CUDA stream")
+        self.stream = stream
+        owner = self.owner()
+        self.epoch += 1
+        slot = (self.epoch - 1) % 2
+        target = owner if slot == 0 else self.alternate
+        control = self.controls[slot]
+        self.native.w4a8_hang_fix_prepare(
+            target.buffer, target.local_buffer, control["tensor"], self.epoch,
+            owner.group.size(), owner.num_max_tokens_per_rank)
+        self.pending = slot
+        return target
+
+    def launch(self, y, w1, w2, sf1_div16, sf2_div16, clamp, fast_math):
+        if self.pending is None:
+            raise RuntimeError("Call mega_moe_preprocess before the W4A8_HANG_FIX launch")
+        if torch.cuda.current_stream().cuda_stream != self.stream:
+            raise RuntimeError("W4A8_HANG_FIX preprocess and launch must use the same stream")
+        owner = self.owner()
+        slot = self.pending
+        target = owner if slot == 0 else self.alternate
+        control = self.controls[slot]
+        self.native.w4a8_mega_moe_hang_fix(
+            y, w1, w2, sf1_div16, sf2_div16, target.buffer, target.local_buffer,
+            control["tensor"], control["words"], self.epoch, owner.group.rank(),
+            owner.group.size(), owner.num_max_tokens_per_rank, clamp, fast_math)
+        self.pending = None
+
+    def destroy(self):
+        owner = self.owner()
+        torch.cuda.synchronize()
+        # Peer kernels must retire before any mailbox or workspace is freed.
+        dist.barrier(group=owner.group)
+        for control in self.controls:
+            if control["peers"] is not None:
+                self.native.close_hip_ipc_handles([
+                    ptr if i != owner.group.rank() else 0
+                    for i, ptr in enumerate(control["peers"])])
+            self.native.free_hip_ipc_buffer(control["pointer"])
+        self.controls.clear()
+        if self.alternate is not None:
+            self.alternate.destroy()
+            self.alternate = None
