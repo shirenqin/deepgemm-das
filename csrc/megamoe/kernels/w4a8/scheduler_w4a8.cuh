@@ -79,7 +79,7 @@ struct MegaMoEScheduler {
     // use eight waves and separate L1/L2 schedulers, so keep their original
     // count-based walks for both initialization and every lookup.
     static constexpr bool kUsePrefixScheduler =
-        BLOCK_M == 64 && kExpertsPerLaneCap == 1 && kPullRecvCounts;
+        BLOCK_M == 64 && kExpertsPerLaneCap >= 1 && kExpertsPerLaneCap <= 2 && kPullRecvCounts;
     uint32_t* smem_m_prefix = nullptr;
 
     __device__ uint32_t prefix_value(uint32_t i) const {
@@ -328,19 +328,27 @@ struct MegaMoEScheduler {
         syncwarp();
 #if DG_W4A8_SCHED_OPT
         if constexpr (kUsePrefixScheduler) {
-            // BM64 has four waves. Each wave owns its own 65-entry table;
-            // build it once after the existing recv-count acquire completes.
-            __shared__ uint32_t m_prefix[4][65];
-            smem_m_prefix=m_prefix[threadIdx.x/64];
-            const uint32_t lane=lane_id();
-            uint32_t inclusive=lane<epr ? ceil_div_u32(get_stored_expert_count(0),BLOCK_M) : 0;
+            // BM64 has four waves. Each wave owns its own (64*cap+1)-entry
+            // table; build it once after the existing recv-count acquire completes.
+            static constexpr uint32_t kMaxPrefixExperts = 64 * kExpertsPerLaneCap;
+            __shared__ uint32_t m_prefix[4][kMaxPrefixExperts + 1];
+            smem_m_prefix = m_prefix[threadIdx.x / 64];
+            const uint32_t lane = lane_id();
+            if (lane == 0) smem_m_prefix[0] = 0;
+            uint32_t carry = 0;
             #pragma unroll
-            for (uint32_t delta=1;delta<64;delta<<=1) {
-                const uint32_t prev=__shfl_up(inclusive,delta,64);
-                if (lane>=delta) inclusive+=prev;
+            for (uint32_t i = 0; i < kExpertsPerLaneCap; ++i) {
+                const uint32_t e = i * 64 + lane;
+                uint32_t inclusive =
+                    e < epr ? ceil_div_u32(get_stored_expert_count(i), BLOCK_M) : 0;
+                #pragma unroll
+                for (uint32_t delta = 1; delta < 64; delta <<= 1) {
+                    const uint32_t prev = __shfl_up(inclusive, delta, 64);
+                    if (lane >= delta) inclusive += prev;
+                }
+                smem_m_prefix[e + 1] = carry + inclusive;
+                carry += shfl_sync(inclusive, 63);
             }
-            smem_m_prefix[lane+1]=inclusive;
-            if (lane==0) smem_m_prefix[0]=0;
             syncwarp();
         }
 #endif
@@ -348,7 +356,7 @@ struct MegaMoEScheduler {
 #if DG_MEGAMOE_DBUG
         if (lane_id() == 0 && blockIdx.x == 0) {
             for (uint32_t e = 0; e < get_num_experts_per_rank(); ++e) {
-                uint32_t cnt = shfl_sync(get_stored_expert_count(0), e % 64);
+                uint32_t cnt = get_num_tokens(e);
                 DG_DBUG_PRINTF("[DBUG] SCHED blk=%d expert[%u] recv_count=%u\n",
                        blockIdx.x, e, cnt);
             }

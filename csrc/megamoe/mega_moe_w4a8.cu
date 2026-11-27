@@ -302,7 +302,7 @@ static void mega_moe_preprocess_int8_launch(
 // ============================================================================
 // Fused launch
 // ============================================================================
-template <int BM, bool Tile256>
+template <int TOPK, int BM, bool Tile256>
 static void w4a8_small_launch(
     torch::Tensor y, torch::Tensor w1, torch::Tensor w2,
     const float* sf1, const float* sf2, uint8_t* sym, uint8_t* local,
@@ -313,7 +313,7 @@ static void w4a8_small_launch(
     const size_t smem = ((count_bytes + 255) / 256) * 256
                       + BM * 512 * sizeof(hip_bfloat16);
     // Layout changes only the gate/up lookup, not per-token quantization.
-    auto kernel = mega_moe_w4a8_kernel_split<6, 5120, 2304, BM, grid, dispatch,
+    auto kernel = mega_moe_w4a8_kernel_split<TOPK, 5120, 2304, BM, grid, dispatch,
                                             8, 8, 2, 2, 512, 8, Tile256, kW4A8Watchdog>;
     int occupancy = 0;
     const auto error = hipOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -415,26 +415,33 @@ static void w4a8_mega_moe_launch(
     }
 
     const int intermediate_hidden = ih;
-    // Shape A: existing V4.1 instance (8 ranks, 48 experts/rank, topk 6).
+    // Shape A: V4.1 main MoE (topk=6, H=5120, IH=2304; EP8 48/rank or EP4 96/rank).
+    // Shape A2: V4.1 DSpark MoE (topk=3, H=5120, IH=2304; EP8 16/rank or EP4 32/rank).
     // Shape B: 16 ranks, 16 experts/rank, topk 8, H=6144, IH=2048.
     const bool shape_v41 = (hidden == 5120 && intermediate_hidden == 2304 &&
                             num_topk == 6);
+    const bool shape_v41_dspark = (hidden == 5120 && intermediate_hidden == 2304 &&
+                                   num_topk == 3);
+    const bool shape_v41_any = shape_v41 || shape_v41_dspark;
     const bool shape_v42 = (hidden == 6144 && intermediate_hidden == 2048 &&
                             num_topk == 8);
-    TORCH_CHECK(shape_v41 || shape_v42,
-                "W4A8 supports (topk=6, H=5120, IH=2304) and "
+    TORCH_CHECK(shape_v41_any || shape_v42,
+                "W4A8 supports (topk=6/3, H=5120, IH=2304) and "
                 "(topk=8, H=6144, IH=2048), got topk=", num_topk,
                 " hidden=", hidden, " intermediate_hidden=", intermediate_hidden);
     // Measured on V4.1 EP8: BM16 wins through T=96; BM64 wins at 128/256.
+    // On V4.1 EP4 (96 experts/rank), BM64 (grid=216, 3 CTA/CU) beats BM16
+    // (grid=64, 1 CTA/CU) even at T=32/128 (1.35 vs 1.87 ms, 1.51 vs 2.30 ms),
+    // so EP4 stays on BM64 by default (W4A8_BM=16/32 still overrides).
     // Use actual local rows, not the (often 4096-row) buffer capacity. Empty
     // ranks still launch the communication kernel. Mixed BMs share its protocol.
     const int default_block_m =
-        shape_v41 && num_ranks == 8 && num_experts == 384 && num_tokens <= 96 ? 16 : 64;
+        (shape_v41 && num_ranks == 8 && num_experts == 384 && num_tokens <= 96) ? 16 : 64;
     const int block_m = w4a8_env_int("W4A8_BM", default_block_m);
     TORCH_CHECK(block_m == 16 || block_m == 32 || block_m == 64,
                 "W4A8_BM must be 16, 32 or 64, got ", block_m);
-    TORCH_CHECK(block_m == 64 || shape_v41,
-                "W4A8_BM=16/32 currently supports only H=5120/IH=2304/topk=6");
+    TORCH_CHECK(block_m == 64 || shape_v41_any,
+                "W4A8_BM=16/32 currently supports only H=5120/IH=2304/topk=6|3");
     const char* layout_env = std::getenv("W4A8_L1_LAYOUT");
     const std::string layout = layout_env && layout_env[0] ? layout_env : "tile256";
     TORCH_CHECK(layout == "plain" || layout == "tile256",
@@ -546,16 +553,26 @@ static void w4a8_mega_moe_launch(
     if (block_m != 64) {
         TORCH_CHECK(w4a8_env_int("W4A8_BLOCK_TIMER", 0) == 0,
                     "W4A8_BLOCK_TIMER is only supported for BM64");
-#define SMALL_LAUNCH(BM, TILED) w4a8_small_launch<BM, TILED>(y, l1_weights, l2_weights, \
+#define SMALL_LAUNCH(TOPK, BM, TILED) w4a8_small_launch<TOPK, BM, TILED>(y, l1_weights, l2_weights, \
             l1_sf_ptr, l2_sf_ptr, sym_buf_ptr, local_buf_ptr, d_signal_ptrs, \
             rank_idx, num_experts_per_rank, num_ranks, num_max_tokens_per_rank, \
             activation_clamp, fast_math, stream)
-        if (block_m == 16) {
-            if (layout == "tile256") { SMALL_LAUNCH(16, true); }
-            else { SMALL_LAUNCH(16, false); }
+        if (shape_v41) {
+            if (block_m == 16) {
+                if (layout == "tile256") { SMALL_LAUNCH(6, 16, true); }
+                else { SMALL_LAUNCH(6, 16, false); }
+            } else {
+                if (layout == "tile256") { SMALL_LAUNCH(6, 32, true); }
+                else { SMALL_LAUNCH(6, 32, false); }
+            }
         } else {
-            if (layout == "tile256") { SMALL_LAUNCH(32, true); }
-            else { SMALL_LAUNCH(32, false); }
+            if (block_m == 16) {
+                if (layout == "tile256") { SMALL_LAUNCH(3, 16, true); }
+                else { SMALL_LAUNCH(3, 16, false); }
+            } else {
+                if (layout == "tile256") { SMALL_LAUNCH(3, 32, true); }
+                else { SMALL_LAUNCH(3, 32, false); }
+            }
         }
 #undef SMALL_LAUNCH
         if (l1_sf_div.defined() || w4a8_env_int("W4A8_HOST_SYNC", 0) != 0) {
@@ -576,7 +593,7 @@ static void w4a8_mega_moe_launch(
 
     int pre_e = 0, pre_p = 0;
     w4a8_prepull_from_env(&pre_e, &pre_p, num_tokens, plan.grid,
-                          num_experts_per_rank, shape_v41, num_ranks, l1_ngroup);
+                          num_experts_per_rank, shape_v41_any, num_ranks, l1_ngroup);
     // Pre-pull is available for both shapes. Shape/grid dependent upper
     // bounds are checked here because E/P are runtime kernel arguments.
     if (pre_e > 0) {
@@ -663,6 +680,9 @@ static void w4a8_mega_moe_launch(
     if (shape_v41) {
         if (l1_ngroup == 3) { BMZ_W4A8_LAUNCH(6, 5120, 2304, 3); }
         else { BMZ_W4A8_LAUNCH(6, 5120, 2304, 1); }
+    } else if (shape_v41_dspark) {
+        if (l1_ngroup == 3) { BMZ_W4A8_LAUNCH(3, 5120, 2304, 3); }
+        else { BMZ_W4A8_LAUNCH(3, 5120, 2304, 1); }
     } else {
         switch (l1_ngroup) {
             case 2: BMZ_W4A8_LAUNCH(8, 6144, 2048, 2); break;

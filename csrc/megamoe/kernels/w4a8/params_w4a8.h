@@ -92,11 +92,11 @@ static constexpr int kNumSMs = 64;  // default for BW1101
 static constexpr int kMaxExpertsPerRank = 256;
 static constexpr int kMaxExpertsPerLane  = (kMaxExpertsPerRank + 63) / 64;  // 4
 
-// W4A8 LL split only: cap the scheduler per-lane expert-count cache at 1 slot
-// (<=64 experts/rank; DeepSeek V4 has 48/rank). Saves kNumTotalWarps*64*3*4 B of
-// static LDS vs kMaxExpertsPerLane=4 (8 warps: 6 KB; 16 warps: 12 KB).
+// W4A8 scheduler per-lane expert-count cache cap: 2 slots/lane (<=128
+// experts/rank, covering DeepSeek V4.1 EP8 48/rank and EP4 96/rank + EPLB
+// 104/rank). Still saves half the static LDS vs kMaxExpertsPerLane=4.
 // Host w4a8_mega_moe_launch guards num_experts_per_rank <= 64 * this cap.
-static constexpr int kW4A8ExpertsPerLaneCap = 1;
+static constexpr int kW4A8ExpertsPerLaneCap = 2;
 static constexpr int kMaxRanks           = 128;
 static constexpr int kMaxRanksPerLane    = (kMaxRanks + 63) / 64;            // 2
 
