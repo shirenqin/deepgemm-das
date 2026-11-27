@@ -516,9 +516,12 @@ static void fp8_mega_moe_launch(
     const int hidden = static_cast<int>(y.size(1));
     const int num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     TORCH_CHECK(num_experts % num_ranks == 0,
-                "num_experts must be divisible by num_ranks");
+                "num_experts must be divisible by num_ranks: num_experts=",
+                num_experts, " num_ranks=", num_ranks,
+                " num_tokens=", num_tokens, " hidden=", hidden);
     TORCH_CHECK(hidden % 8 == 0,
-                "hidden must be divisible by 8 (vectorized bf16 access)");
+                "hidden must be divisible by 8 (vectorized bf16 access): hidden=",
+                hidden, " num_tokens=", num_tokens);
     const int num_experts_per_rank = num_experts / num_ranks;
 
     // Weights are Marlin w6 permuted [E, K/64, N/16, 4, 16, 16]; a flat 3D
@@ -556,14 +559,34 @@ static void fp8_mega_moe_launch(
     }
 
     const int intermediate_hidden = static_cast<int>(ih);
-    TORCH_CHECK(static_cast<int>(hid1) == hidden, "hidden mismatch");
-    TORCH_CHECK(static_cast<int>(ih2) == 2 * intermediate_hidden, "intermediate mismatch");
-    TORCH_CHECK(static_cast<int>(hid2) == hidden, "l2 hidden mismatch");
-    TORCH_CHECK(static_cast<int>(ep_r1) == num_experts_per_rank, "l1 expert count mismatch");
-    TORCH_CHECK(static_cast<int>(ep_r2) == num_experts_per_rank, "l2 expert count mismatch");
+    TORCH_CHECK(static_cast<int>(hid1) == hidden,
+                "hidden mismatch: l1_hidden=", hid1, " y_hidden=", hidden,
+                " num_tokens=", num_tokens, " num_experts=", num_experts,
+                " num_ranks=", num_ranks);
+    TORCH_CHECK(static_cast<int>(ih2) == 2 * intermediate_hidden,
+                "intermediate mismatch: l1_ih=", ih2,
+                " expected_2x_ih=", 2 * intermediate_hidden,
+                " num_tokens=", num_tokens, " num_experts=", num_experts,
+                " num_ranks=", num_ranks);
+    TORCH_CHECK(static_cast<int>(hid2) == hidden,
+                "l2 hidden mismatch: l2_hidden=", hid2, " y_hidden=", hidden,
+                " num_tokens=", num_tokens, " num_experts=", num_experts,
+                " num_ranks=", num_ranks);
+    TORCH_CHECK(static_cast<int>(ep_r1) == num_experts_per_rank,
+                "l1 expert count mismatch: l1_epr=", ep_r1,
+                " expected_epr=", num_experts_per_rank,
+                " num_experts=", num_experts, " num_ranks=", num_ranks,
+                " num_tokens=", num_tokens);
+    TORCH_CHECK(static_cast<int>(ep_r2) == num_experts_per_rank,
+                "l2 expert count mismatch: l2_epr=", ep_r2,
+                " expected_epr=", num_experts_per_rank,
+                " num_experts=", num_experts, " num_ranks=", num_ranks,
+                " num_tokens=", num_tokens);
     TORCH_CHECK(intermediate_hidden % kGroupQuantSize == 0,
-                "intermediate_hidden must be divisible by the l2 group-quant size (",
-                kGroupQuantSize, ")");
+                "intermediate_hidden must be divisible by the l2 group-quant size: ih=",
+                intermediate_hidden, " group_quant=", kGroupQuantSize,
+                " num_tokens=", num_tokens, " num_experts=", num_experts,
+                " num_ranks=", num_ranks);
 
     // 7D pair32 layout: [E, K/64, N/32, 2, 4, 16, 16].  Shape alone cannot
     // tell a pair32 tensor from a w6 one (same numel), so the leading dims are
@@ -695,7 +718,10 @@ static void fp8_mega_moe_launch(
     int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     if (!cu72_enabled) num_sms = 64;
     if (num_sms != 64 && num_sms != 72) {
-        TORCH_CHECK(false, "Unsupported CU count: ", num_sms, " (only 64 or 72 supported)");
+        TORCH_CHECK(false, "Unsupported CU count: ", num_sms,
+                    " (only 64 or 72 supported) num_tokens=", num_tokens,
+                    " max_tokens=", num_max_tokens_per_rank,
+                    " topk=", num_topk, " hidden=", hidden);
     }
     uint64_t* prof_ptr = mega_moe_prof_ptr(num_sms, y.options());
 
@@ -761,13 +787,17 @@ static void fp8_mega_moe_launch(
     //   step5:      64 (T32 BM16 wins by ~0.7%)
     //   V4.1 k6/k3: 96 (T32/T64 within noise; K3 below 32 was not swept,
     //                   so keep it on BM16 rather than extrapolating)
+    // Use the ACTUAL per-rank launch token count, not the capacity hint:
+    // the framework can allocate a large num_max_tokens_per_rank for prefill
+    // while decode batches stay tiny.  CUDA graph capture/replay must use the
+    // same actual-token-derived BM (the framework guarantees matching replay).
     // DG_MEGA_DECODE_BM=16/32 remains an explicit override for A/B.
     const char* decode_bm_env = std::getenv("DG_MEGA_DECODE_BM");
     const uint32_t decode_bm32_min_tokens =
         (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ? 64u : 96u;
     const bool decode_bm32 = decode_bm_env != nullptr
         ? std::atoi(decode_bm_env) != 16
-        : static_cast<uint32_t>(num_max_tokens_per_rank) >= decode_bm32_min_tokens;
+        : static_cast<uint32_t>(num_tokens) >= decode_bm32_min_tokens;
     const size_t smem_bytes_decode =
         decode_bm32 ? 32 * 256 * sizeof(hip_bfloat16) : smem_bytes_decode_16;
     // Advisory capacity bound only: the buffer tail and the pair32 weights are
@@ -800,6 +830,30 @@ static void fp8_mega_moe_launch(
         // produce the capacity warning below).
         use_ht = false;
     }
+    auto ring_decode_ctx = [&]() {
+        const char* ring_enable_env = std::getenv("DG_MEGA_ENABLE_RING");
+        const char* ring_disable_env = std::getenv("DG_MEGA_DISABLE_RING");
+        return std::string(" [rank=") + std::to_string(rank_idx) + "/" +
+               std::to_string(num_ranks) +
+               " tokens=" + std::to_string(num_tokens) +
+               " max_tokens=" + std::to_string(num_max_tokens_per_rank) +
+               " experts=" + std::to_string(num_experts) +
+               " epr=" + std::to_string(num_experts_per_rank) +
+               " topk=" + std::to_string(num_topk) +
+               " hidden=" + std::to_string(hidden) +
+               " ih=" + std::to_string(intermediate_hidden) +
+               " pool=" + std::to_string(num_max_pool_tokens) +
+               " ring=" + (use_ring_buffer ? "on" : "off") +
+               " ring_enable_env=" +
+                   (ring_enable_env ? ring_enable_env : "<unset>") +
+               " ring_disable_env=" +
+                   (ring_disable_env ? ring_disable_env : "<unset>") +
+               " decode_requested=" + (decode_requested ? "on" : "off") +
+               " decode_active=" + (use_decode_phased ? "on" : "off") +
+               " decode_buffer=" + (decode_buffer ? "on" : "off") +
+               " pair32=" + (pair32_weights ? "on" : "off") +
+               " int8=" + (is_int8 ? "on" : "off") + "]";
+    };
     if (use_decode_phased &&
         static_cast<int64_t>(num_max_tokens_per_rank) > decode_max_cap) {
         static bool cap_warned = false;
@@ -826,7 +880,8 @@ static void fp8_mega_moe_launch(
             "or the SymmBuffer was created without the decode tail. "
             "Set MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 and re-pack the weights ("
             "transform_weights_for_mega_moe then emits the w6 layout) to use "
-            "the unified path instead.");
+            "the unified path instead.",
+            ring_decode_ctx());
     }
 
     // Dispatch SM count. DG_MEGA_NDISP_SMS env override wins; otherwise a
@@ -1021,7 +1076,11 @@ static void fp8_mega_moe_launch(
     TORCH_CHECK(num_max_pool_tokens % block_m_ht == 0 &&
                 get_l1_ring_pool_tokens(num_sms) % block_m_ht == 0,
                 "HT BLOCK_M=", block_m_ht,
-                " must divide the pool/ring token capacity");
+                " must divide the pool/ring token capacity: pool=",
+                num_max_pool_tokens, " ring_pool=",
+                get_l1_ring_pool_tokens(num_sms),
+                " num_sms=", num_sms,
+                ring_decode_ctx());
     // 4-warp GEMM mode (DG_MEGA_HT_4W), BM128/BK64/BN256 only.
     bool use_4warp_gemm = std::getenv("DG_MEGA_HT_4W") &&
         std::atoi(std::getenv("DG_MEGA_HT_4W")) != 0;
@@ -1159,14 +1218,20 @@ static void fp8_mega_moe_launch(
     TORCH_CHECK(num_max_pool_tokens % block_m_tile == 0 &&
                 get_l1_ring_pool_tokens(num_sms) % block_m_tile == 0,
                 "LL BLOCK_M=", block_m_tile,
-                " must divide the pool/ring token capacity");
+                " must divide the pool/ring token capacity: pool=",
+                num_max_pool_tokens, " ring_pool=",
+                get_l1_ring_pool_tokens(num_sms),
+                " num_sms=", num_sms,
+                ring_decode_ctx());
     // Launch bounds (DG_MEGA_LL_LB): 768 = 12 warps default; 512/1024 env-only.
     const int ll_lb = std::getenv("DG_MEGA_LL_LB")
         ? std::atoi(std::getenv("DG_MEGA_LL_LB")) : 768;
     // Math warps for the split kernel (default 8, env DG_MEGA_SPLIT_NMATH).
     const int n_math = std::getenv("DG_MEGA_SPLIT_NMATH") ?
         std::atoi(std::getenv("DG_MEGA_SPLIT_NMATH")) : 8;
-    TORCH_CHECK(256 % (n_math * 16) == 0, "BLOCK_N/(n_math*16) must be integer, got 256/", n_math*16);
+    TORCH_CHECK(256 % (n_math * 16) == 0,
+                "BLOCK_N/(n_math*16) must be integer, got 256/", n_math * 16,
+                " n_math=", n_math, ring_decode_ctx());
     // PIPE_STAGE for L1/L2 GEMMs (default 4/4; envs DG_MEGA_L1_PIPE/_L2_PIPE,
     // L1>=8 selects the warp-K variant). Only (4,4) is instantiated.
     const int l1_pipe_env = std::getenv("DG_MEGA_L1_PIPE") ?
@@ -1788,7 +1853,8 @@ static void fp8_mega_moe_launch(
             } else { \
                 TORCH_CHECK(false, "no decode phased instance for " \
                             "(topk, hidden, ih, experts_per_rank, ranks) = (", \
-                            TOPK_, ", ", H_, ", ", IH_, ", ", EPR_, ", ", NR_, ")"); \
+                            TOPK_, ", ", H_, ", ", IH_, ", ", EPR_, ", ", NR_, ")", \
+                            ring_decode_ctx()); \
             } \
         } while (0)
 #else
@@ -1920,7 +1986,8 @@ static void fp8_mega_moe_launch(
                 DG_MEGA_DISPATCH_SHAPE(8, 4096, 1536, 44); \
             } else { \
                 TORCH_CHECK(false, "Unsupported (topk, hidden, ih) = (", \
-                            num_topk, ", ", hidden, ", ", intermediate_hidden, ")"); \
+                            num_topk, ", ", hidden, ", ", intermediate_hidden, ")", \
+                            ring_decode_ctx()); \
             } \
         } while (0)
 
