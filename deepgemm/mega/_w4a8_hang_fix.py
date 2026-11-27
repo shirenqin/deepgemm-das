@@ -1,9 +1,13 @@
 """Eager-only lifetime management for the opt-in W4A8_HANG_FIX=1 entry.
 
 Set the variable on every rank before constructing SymmBuffer. This path uses
-BM64/NG3, grid240/dispatch48, cached control and prefix chunks of 16 tokens.
-It supports V4.1 H5120/IH2304/topk6 with EP4/EP8 and 48 experts per rank.
-Default E/P is 8/16. Two complete workspaces protect late CTAs and peer reads;
+BM64/dispatch48, cached control and prefix chunks of 16 tokens. Supported shapes:
+H5120/IH2304/topk6 with EP4/EP8 (48 experts/rank) or EP16 (24 experts/rank),
+and H6144/IH2048/topk8 with EP16 (16 experts/rank). The first shape retains
+NG3 and E/P=8/16; the second uses the original NG1/2/4 and pre-pull policy.
+EP16 defaults to min(3 * CU, 240) CTAs; EP4/EP8 retain 240. W4A8_GRID overrides
+either within [49, 240]. IPC and fabric use the same transport as the owner.
+Two complete workspaces protect late CTAs and peer reads;
 their memory cost is intentional and confined to this experimental entry.
 Calls must pair mega_moe_preprocess with fp8_mega_moe on one CUDA stream.
 Python epoch/slot selection cannot be replayed by a captured graph.
@@ -18,12 +22,24 @@ class W4A8HangFix:
     def __init__(self, owner, native):
         if not hasattr(native, "w4a8_mega_moe_hang_fix"):
             raise RuntimeError("W4A8_HANG_FIX needs a rebuilt MegaMoE extension")
-        if (owner.hidden, owner.intermediate_hidden, owner.num_topk) != (5120, 2304, 6):
-            raise ValueError("W4A8_HANG_FIX supports H5120/IH2304/topk6")
-        if owner.group.size() not in (4, 8) or owner.num_experts != owner.group.size() * 48:
-            raise ValueError("W4A8_HANG_FIX supports EP4/EP8, 48 experts/rank")
-        if owner.handle.peer_memory_mode != "ipc":
-            raise ValueError("W4A8_HANG_FIX currently supports HIP IPC peer memory")
+        ranks = owner.group.size()
+        shape = (owner.hidden, owner.intermediate_hidden, owner.num_topk)
+        v41 = shape == (5120, 2304, 6) and (
+            (ranks in (4, 8) and owner.num_experts == ranks * 48) or
+            (ranks == 16 and owner.num_experts == 384))
+        v42 = shape == (6144, 2048, 8) and ranks == 16 and owner.num_experts == 256
+        if not (v41 or v42):
+            raise ValueError(
+                "W4A8_HANG_FIX supports H5120/IH2304/topk6 with EP4/EP8 "
+                "48 experts/rank or EP16 24 experts/rank, and "
+                "H6144/IH2048/topk8 with EP16 16 experts/rank")
+        use_fabric = owner.handle.peer_memory_mode == "fabric"
+        allocate_buffer = (native.allocate_hip_fabric_buffer if use_fabric
+                           else native.allocate_hip_ipc_buffer)
+        open_handles = (native.open_hip_fabric_handles if use_fabric
+                        else native.open_hip_ipc_handles)
+        self.close_handles = (native.close_hip_fabric_handles if use_fabric
+                              else native.close_hip_ipc_handles)
         self.owner = weakref.ref(owner)
         self.native = native
         self.epoch = 0
@@ -38,13 +54,13 @@ class W4A8HangFix:
             _w4a8_hang_fix_slot=True,
         )
         for _ in range(2):
-            tensor, pointer, handle = native.allocate_hip_ipc_buffer(
+            tensor, pointer, handle = allocate_buffer(
                 native.w4a8_hang_fix_context_size())
             control = dict(tensor=tensor, pointer=pointer, peers=None)
             self.controls.append(control)
             handles = [None] * owner.group.size()
             dist.all_gather_object(handles, handle, owner.group)
-            peers = native.open_hip_ipc_handles(handles, owner.group.rank())
+            peers = open_handles(handles, owner.group.rank())
             peers[owner.group.rank()] = pointer
             control["peers"] = peers
             control["words"] = torch.zeros(
@@ -70,7 +86,9 @@ class W4A8HangFix:
         control = self.controls[slot]
         self.native.w4a8_hang_fix_prepare(
             target.buffer, target.local_buffer, control["tensor"], self.epoch,
-            owner.group.size(), owner.num_max_tokens_per_rank)
+            owner.group.size(), owner.num_max_tokens_per_rank,
+            owner.num_experts // owner.group.size(), owner.num_topk,
+            owner.hidden, owner.intermediate_hidden)
         self.pending = slot
         return target
 
@@ -86,7 +104,8 @@ class W4A8HangFix:
         self.native.w4a8_mega_moe_hang_fix(
             y, w1, w2, sf1_div16, sf2_div16, target.buffer, target.local_buffer,
             control["tensor"], control["words"], self.epoch, owner.group.rank(),
-            owner.group.size(), owner.num_max_tokens_per_rank, clamp, fast_math)
+            owner.group.size(), owner.num_max_tokens_per_rank, owner.num_topk,
+            clamp, fast_math)
         self.pending = None
 
     def destroy(self):
@@ -96,7 +115,7 @@ class W4A8HangFix:
         dist.barrier(group=owner.group)
         for control in self.controls:
             if control["peers"] is not None:
-                self.native.close_hip_ipc_handles([
+                self.close_handles([
                     ptr if i != owner.group.rank() else 0
                     for i, ptr in enumerate(control["peers"])])
             self.native.free_hip_ipc_buffer(control["pointer"])

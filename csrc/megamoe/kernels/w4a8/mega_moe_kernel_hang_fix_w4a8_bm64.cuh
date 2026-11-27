@@ -16,7 +16,7 @@ enum W4A8HangFixWord : uint32_t {
 
 // Uncached IPC controls slot retirement; only this GPU accesses local words.
 struct W4A8HangFixMailbox {
-    W4A8HangFixMailbox* peers[8];
+    W4A8HangFixMailbox* peers[16];
     uint32_t* local;
     uint64_t retired_epoch;
 };
