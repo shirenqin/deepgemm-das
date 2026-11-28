@@ -282,7 +282,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kBlockM,
           DecodeG1Schedule kSchedule = DecodeG1Schedule::Narrow,
           bool kPackScatterRows = true, bool kFuseCompletion = true>
-__global__ __launch_bounds__(4 * kWarpSize, 3)
+__global__ __launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
+                              kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u)
 void mega_moe_fp8_kernel_decode_phased(
     hip_bfloat16* y, const char* l1_weights, const char* l2_weights,
     const float* l1_scales, const float* l2_scales,
@@ -302,8 +303,14 @@ void mega_moe_fp8_kernel_decode_phased(
         ? kNumRanks : static_cast<uint32_t>(num_ranks);
     constexpr uint32_t topk = kNumTopk;
     constexpr uint32_t rows = kBlockM;
-    constexpr uint32_t Waves = 4;
-    static_assert(rows == 16 || rows == 32);
+    // BM48's A-stage LDS layout needs 48/8=6 waves of 8-row groups minimum,
+    // and the G1/G2 tile width (128/256) must divide evenly by
+    // waves_per_partition*32 (decode_tile.cuh's `band_columns`) or columns get
+    // silently dropped -- 8 waves is the only value satisfying both (6 would
+    // make band_columns=192, which truncates g2's 256-wide tile to 1 band of
+    // 192 cols, losing the last 64).
+    constexpr uint32_t Waves = (rows == 48) ? 8u : 4u;
+    static_assert(rows == 16 || rows == 32 || rows == 48);
     // Per-lane expert fold (mirrors scheduler.cuh's MegaMoEScheduler): slot s
     // of lane L represents expert s*64+L.  Specialized instances fold to the
     // exact count (1 for every <=64-expert topology shipped today); the
@@ -315,7 +322,13 @@ void mega_moe_fp8_kernel_decode_phased(
             : static_cast<uint32_t>(kMaxExpertsPerLane);
     static_assert(kNumExpertsPerRank == 0 || kNumExpertsPerRank <= kMaxExpertsPerRank,
                   "decode specialized instance exceeds kMaxExpertsPerRank");
-    constexpr uint32_t CTAsPerCU = 3;
+    // BM48's dynamic scratch (BM*256*sizeof(bf16) = 24 KB) would need 72 KB
+    // across 3 resident CTAs/CU -- over the 64 KB/CU LDS budget that BM16/32
+    // fit inside at 3 CTAs/CU.  See kDecodeBM48CTAsPerCU (params.h) for why
+    // BM48 runs fewer CTAs/CU; this must track the host launch macro's grid
+    // size and occupancy check exactly, or the persistent-grid phase barriers
+    // (phase_grid_barrier) deadlock against CTAs that never get scheduled.
+    constexpr uint32_t CTAsPerCU = (rows == 48) ? kDecodeBM48CTAsPerCU : 3u;
     // The decode path owns a dedicated single-scale L2 activation buffer, so
     // the group-wise l2_sf_layout used by the unified kernels is untouched.
     constexpr uint32_t kSfStride = 1;

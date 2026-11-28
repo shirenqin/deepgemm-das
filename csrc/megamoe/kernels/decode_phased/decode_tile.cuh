@@ -185,9 +185,9 @@ __device__ __forceinline__ void tile(
     hip_bfloat16* const* peer_rows, float clamp, bool fast_math) {
     static_assert(Columns == 128 || Columns == 256 || Columns == 512 || Columns == 1024);
     static_assert(Waves == 4 || Waves == 8 || Waves == 16);
-    static_assert(Rows == 16 || Rows == 32);
-    static_assert(Rows == 16 || !WaveLocalA, "32-row tile only supports staged LDS A");
-    static_assert(Rows == 16 || !SplitK, "32-row tile does not support SplitK");
+    static_assert(Rows == 16 || Rows == 32 || Rows == 48);
+    static_assert(Rows == 16 || !WaveLocalA, "32/48-row tile only supports staged LDS A");
+    static_assert(Rows == 16 || !SplitK, "32/48-row tile does not support SplitK");
     static_assert(K % (2 * kStepK) == 0);
     static_assert(!SplitK || (GateUp && !WaveLocalA && Columns <= 512 && Waves == 8 &&
                               K % (4 * kStepK) == 0));
@@ -222,6 +222,8 @@ __device__ __forceinline__ void tile(
     const uint32_t a_second = lds + row * kStepK + ((panel + 4) ^ (row & 7)) * 16;
     const uint32_t a_first_hi = lds + (row + 16) * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second_hi = lds + (row + 16) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
+    const uint32_t a_first_third = lds + (row + 32) * kStepK + (panel ^ (row & 7)) * 16;
+    const uint32_t a_second_third = lds + (row + 32) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
     F32x4 acc[bands][row_halves][2]{};
     WeightPacket weights[2][bands];
     if constexpr (WaveLocalA) {
@@ -280,8 +282,10 @@ __device__ __forceinline__ void tile(
             if (math_wave) {
                 Fragment first[row_halves], second[row_halves];
                 read_activations<slot * activation_bytes>(a_first, a_second, first[0], second[0]);
-                if constexpr (row_halves == 2)
+                if constexpr (row_halves >= 2)
                     read_activations<slot * activation_bytes>(a_first_hi, a_second_hi, first[1], second[1]);
+                if constexpr (row_halves == 3)
+                    read_activations<slot * activation_bytes>(a_first_third, a_second_third, first[2], second[2]);
                 #pragma unroll
                 for (int rh = 0; rh < row_halves; ++rh) {
                     #pragma unroll

@@ -210,6 +210,18 @@ static constexpr int kMaxExpertsPerLane  = (kMaxExpertsPerRank + kWarpSize - 1) 
 static constexpr int kMaxRanks           = 128;
 static constexpr int kMaxRanksPerLane    = (kMaxRanks + kWarpSize - 1) / kWarpSize;            // 2
 
+// decode-phased BM48's dynamic scratch (BM*256*sizeof(bf16) = 24 KB) would
+// need 72 KB across 3 resident CTAs/CU -- over the 64 KB/CU LDS budget (BM16
+// = 24 KB, BM32 = 48 KB both fit at 3 CTAs/CU).  BM48 therefore runs fewer
+// CTAs/CU than BM16/32; this constant is shared by the host launch macro
+// (grid size, occupancy check) and the kernel's internal CTAsPerCU so the two
+// can't drift apart.  2 CTAs/CU keeps BM48's scratch at 48 KB (comfortable
+// margin) and is a rough-estimate choice, not a measured one -- if
+// hipOccupancyMaxActiveBlocksPerMultiprocessor still fails to find 2 resident
+// CTAs/CU on real hardware (VGPR pressure, not LDS, would be the cause),
+// drop this to 1.
+static constexpr uint32_t kDecodeBM48CTAsPerCU = 2;
+
 // Scatter-address fast path: LDS peer-delta table size for the runtime-fallback
 // (<0,0>) kernel instantiation, which has no compile-time kNumRanks.  It must
 // cover every runtime rank count (nr <= kMaxRanks); otherwise indexing with a
