@@ -708,7 +708,9 @@ def page_mqa_logits_sparse_mask_grouped_int8(
 
 来源：`op_test/test_mqa_logits.py`
 
-实现迁自 LightOp 的非分页 `mqa_logits` beta 版本。Q/K 使用连续存储，支持完整输出和按窗口压缩输出。计算各 head 的 QK 点积，经 ReLU 后按 Weights 加权求和；不包含 softmax 或 value 聚合。
+实现迁自 LightOp 的非分页 `mqa_logits`。Q/K 使用连续存储，支持完整输出和按窗口压缩输出。计算各 head 的 QK 点积，经 ReLU 后按 Weights 加权求和；不包含 softmax 或 value 聚合。
+
+完整输出（dense）使用 Tensor 参数。
 
 ```python
 def mqa_logits(
@@ -720,8 +722,6 @@ def mqa_logits(
     kv_scale: Optional[torch.Tensor] = None,
     clean_logit: bool = True,
     D_out: Optional[torch.Tensor] = None,
-    *,
-    max_seqlen_k: Optional[int] = None,
 ) -> torch.Tensor:
 ```
 
@@ -736,7 +736,6 @@ def mqa_logits(
 - `clean_logit=True` 时，完整输出中窗口外的位置填为 `-inf`；`False` 时只保证窗口内结果有效，窗口外不保证初始化或保留原值。
 - `D_out` 为可选的 FP32 输出缓冲区，仅用于完整输出。须为二维，大小至少覆盖 `[M, N]`，列步长为 `1`、行步长不小于 `N`，输出使用的区域不能与任何输入重叠。
   传入更大的缓冲区时返回其前 `[M, N]` 区域的视图；未传入时由算子分配输出。
-- `max_seqlen_k=None` 使用完整输出；传入正整数 `W` 时使用压缩输出，范围为 `[1, 2**31-1]`，不接受布尔值。压缩模式的约束见下文。
 
 支持组合：
 
@@ -777,21 +776,59 @@ logits = deepgemm.mqa_logits(
 )
 ```
 
-压缩输出（`max_seqlen_k=W`）：
+压缩输出（compact）统一用 `mqa_logits` 的 `(data, scale)` tuple 参数。接口按 Q/K dtype 和 KV scale 格式分发到 BF16、INT8、FP8 或下文的 packed FP4 实现。
 
+- `max_seqlen_k=W` 指定输出宽度，接受 `[1, INT32_MAX]` 内的非 bool 整数。`schedule_meta` 传 `None`。
+- `q=(Q, None)`。普通量化 Q 的 scale 预先乘入 `weights`。`kv=(K, kv_scale)` 的 scale 格式见上表。
 - 返回 FP32 `[M, W]`，行步长为 `ceil(W/256)*256` 个元素，因此返回值可能不连续。
 - 令 `L[m]=max(e[m]-s[m], 0)`，第 `m` 行的第 `j` 列对应原始 KV 位置 `s[m]+j`；仅 `0 <= j < L[m]` 的前缀有效。
 - 调用方必须保证 `W >= L[m]` 对所有行成立。接口不会在主机端读取窗口来检查容量，Graph 回放时也须满足该约束。
-- 输出由算子分配，不接受 `D_out`；`clean_logit` 在此模式下不起作用。有效前缀后的区域不保证初始化，不能作为有效 logits 使用。
-- 完整输出和压缩输出使用各自的内核选择器。FP8 的 grouped M16 仅用于完整输出，压缩输出使用普通 M16、M64 或 QH 内核。
+- BF16、INT8、FP8 和 packed FP4 compact 输出由算子分配，有效前缀后的区域不做填充，内容未指定。`clean_logits` 接受但忽略，`D_out` 只适用于 dense。
+- BF16 的完整输出及压缩输出均使用固定 32×256 tile，仅按尾块与写回模式特化。INT8 和 FP8 的完整输出及压缩输出均使用 64×256 tile，按输入和输出模式选择尾块和写回特化。
 
 ```python
 # W 由调用方提供，须覆盖所有行裁剪后的窗口长度。
 logits_compact = deepgemm.mqa_logits(
-    Q, K, Weights, ks, ke,
-    kv_scale=kv_scale, max_seqlen_k=W,
+    q=(Q, None),
+    kv=(K, kv_scale),
+    weights=Weights,
+    cu_seq_len_k_start=ks,
+    cu_seq_len_k_end=ke,
+    max_seqlen_k=W,
+    schedule_meta=None,
 )
 ```
 
+原先以 Tensor 参数传入 `max_seqlen_k=W` 的调用需迁移到上述 tuple 写法。
+
 单测：`python3 -m pytest -q op_test/test_mqa_logits.py`。
 正确性与测速：`python3 op_test/test_mqa_logits.py`，直接输出逐用例的正确性及计时结果；更多选项见 `--help`。
+
+##### BF16 Q / packed FP4 K
+
+BF16 Q 和 packed FP4 K 使用同一组 compact 参数，KV tuple 提供 E2M1 打包数据及 UE8M0 打包 scale。
+
+```python
+logits = deepgemm.mqa_logits(
+    q=(Q, None),
+    kv=(packed_K, packed_scales),
+    weights=Weights,
+    cu_seq_len_k_start=ks,
+    cu_seq_len_k_end=ke,
+    max_seqlen_k=W,
+    schedule_meta=None,
+)
+```
+
+- `Q`：连续 BF16 `[T,H,128]`；`packed_K`：连续 int8 `[L,64]`，每个字节按低、高 nibble 存储两个 E2M1 元素。Q/K 指针须 4 字节对齐。
+- `packed_scales`：连续 int32 `[L]`，每个元素包含四个 UE8M0 scale 字节，每个 scale 对应 32 个 K 元素。Weights 为连续 FP32 `[T,H]`。
+- `ks/ke`：同设备连续 int32 `[T]`。调用方保证 `0 <= ks <= ke <= L` 且 `ke-ks <= W`。第 `j` 列对应 `ks[row]+j`，仅窗口内的有效前缀有定义。
+- `W` 是第六个位置参数，支持 `[1,INT32_MAX]` 内的非 bool 整数。输出为 FP32 `[T,W]`，行步长为 `align(W,256)`；也支持奇数 W。tuple 的 `clean_logits` 默认为 False，接受但忽略；`schedule_meta` 仅支持 None。
+- 支持 gfx936/gfx938、当前 stream 与 Graph capture/replay。Q 须为 BF16。
+
+FP4 编译单元沿用公共的 `-mllvm -support-768-vgprs=true` 编译参数。构建入口优先选择 AICC，可显式指定：
+
+```bash
+AICC=/opt/dtk/bin/aicc PYTORCH_ROCM_ARCH=gfx938 python3 setup.py bdist_wheel
+python3 -m pytest -q op_test/test_mqa_logits_api.py op_test/test_mqa_logits_fp4.py
+```

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// Adapted from tensor_scores/csrc/tensor_ops/backends/score_api.cu.
+// Dispatch non-paged MQA to the dtype-specific Tensor adapters.
 #include "mqa_logits/dispatch.h"
-#include "mqa_logits/bf16.h"
-#include "mqa_logits/int8.h"
-#include "mqa_logits/fp8.h"
+#include "mqa_logits/common/backend.hpp"
 
 namespace deepgemm {
 torch::Tensor mqa_logits(
@@ -43,6 +41,16 @@ torch::Tensor mqa_logits_compact(
     const torch::Tensor &ks, const torch::Tensor &ke, int m, int n, int h, int d,
     const torch::optional<torch::Tensor> &kv_scale, int64_t max_seqlen_k) {
     TORCH_CHECK(q.defined() && k.defined(), "mqa_logits requires defined Q and K");
+    if (q.scalar_type() == torch::kBFloat16 && k.scalar_type() == torch::kInt8) {
+#if defined(DEEPGEMM_ENABLE_GFX936) || defined(DEEPGEMM_ENABLE_GFX938)
+        TORCH_CHECK(kv_scale.has_value() && kv_scale->defined(),
+                    "mqa_logits BF16/FP4 requires packed UE8M0 int32 scales");
+        return mqa::bf16_fp4::mqa_logits_bf16_fp4(
+            q, k, weights, ks, ke, *kv_scale, max_seqlen_k);
+#else
+        TORCH_CHECK(false, "mqa_logits BF16/FP4 was not built; enable gfx936 or gfx938");
+#endif
+    }
     TORCH_CHECK(q.scalar_type() == k.scalar_type(), "mqa_logits Q/K dtype must match");
     if (q.scalar_type() == torch::kFloat8_e4m3fn) {
 #if defined(DEEPGEMM_ENABLE_GFX938)

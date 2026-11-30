@@ -66,3 +66,12 @@ __device__ __forceinline__ TileWindow small_window(const Params &p, int64_t m0, 
 }
 
 } // namespace deepgemm::mqa::common
+
+namespace deepgemm::mqa::fp8 {
+using common::tail_rows;
+using common::load_window;
+using common::TileWindow;
+using common::Window;
+using common::classify_window;
+using common::small_window;
+} // namespace deepgemm::mqa::fp8

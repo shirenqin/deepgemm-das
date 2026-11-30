@@ -4,18 +4,162 @@
 #pragma once
 
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
-#include "../../utils/compute.hpp"
-#include "../../utils/load.hpp"
-#include "../../utils/m64_epilogue.hpp"
-#include "../../utils/window.hpp"
+#include "mqa_logits_fp8_arch.hpp"
+#include "mqa_logits/common/epilogue.hpp"
 #include "mqa_logits/common/params.hpp"
 #include <type_traits>
-#include "../../utils/compact_store.hpp"
-namespace deepgemm::mqa::fp8::compact {
+namespace deepgemm::mqa {
+namespace fp8 {
+
+using common::I2;
+using common::I4;
+using common::F2;
+using common::F4;
+using arch::wait_vm;
+using arch::wait_vm_barrier;
+using arch::barrier;
+using arch::finish_kv_half;
+using arch::finish_weight;
+using arch::finish_scales;
+using MLS64x32B8 = arch::MLSAccessor<arch::MLSKind::B8_64x32_T1_F1>;
+using MLS128x16B8 = arch::MLSAccessor<arch::MLSKind::B8_128x16_T1_F0>;
+using MLS64x16B8 = arch::MLSAccessor<arch::MLSKind::B8_64x16_T1_F0>;
+using arch::shuffle_weight;
+using arch::relu;
+
+__device__ __forceinline__ F2 pk_add(F2 a, F2 b) {
+    return __builtin_hcu_pk_add_f32(a, b);
+}
+
+__device__ __forceinline__ F2 pk_fma(F2 a, F2 b, F2 c) {
+    return __builtin_hcu_pk_fma_f32(a, b, c);
+}
+
+__device__ __forceinline__ F4 pk_mul(F4 a, F4 b) {
+    F4 result;
+    result.xy = __builtin_hcu_pk_mul_f32(a.xy, b.xy);
+    result.zw = __builtin_hcu_pk_mul_f32(a.zw, b.zw);
+    return result;
+}
+
+// Keep a scheduling boundary before the paired MMAC results are consumed.
+// gfx938 packed FMA has no op_sel broadcast: both weight lanes are explicit.
+__device__ __forceinline__ F4 accumulate_relu_ready(F4 sum, F4 dot, F2 weight) {
+    // The paired-dot caller issues four independent MMACs before consuming
+    // its first dot, then four independent maxes before consuming the second.
+    __builtin_hcu_sched_barrier(0);
+    F4 activated;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        activated[j] = relu(dot[j]);
+    sum.xy = pk_fma(activated.xy, weight, sum.xy);
+    sum.zw = pk_fma(activated.zw, weight, sum.zw);
+    return sum;
+}
+
+// Shared by the dense and compact QH kernels.
+__device__ __forceinline__ F4 qh_accumulate(F4 sum, F4 dot, F4 weight) {
+    __builtin_hcu_sched_barrier(0);
+    F4 activated;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        activated[j] = relu(dot[j]);
+    sum.xy = pk_fma(activated.xy, weight.xy, sum.xy);
+    sum.zw = pk_fma(activated.zw, weight.zw, sum.zw);
+    return sum;
+}
+
+template <int Pair> __device__ __forceinline__ F4 mmac(I4 a, I4 b, F4 c) {
+    static_assert(Pair == 0 || Pair == 1);
+    const I2 av = {a[2 * Pair], a[2 * Pair + 1]};
+    const I2 bv = {b[2 * Pair], b[2 * Pair + 1]};
+    return arch::mmac<arch::MMADataType::FP8E4M3FN, true, false,
+                          arch::MMAEmitMode::Builtin>(av, bv, c);
+}
+
+__device__ __forceinline__ F4 dot128(I4 a0, I4 a1, I4 b0, I4 b1, F4 zero) {
+    F4 d = mmac<0>(a0, b0, zero);
+    d = mmac<1>(a0, b0, d);
+    d = mmac<0>(a1, b1, d);
+    return mmac<1>(a1, b1, d);
+}
+
+using ScalarBufferLoad = arch::BufferLoadAccessor<4>;
+// The three-argument overload adds the head offset while preserving masked rows.
+// finish_weight waits for pending memory operations at the head boundary.
+using WeightBufferLoad = ScalarBufferLoad;
+
+// Assemble four adjacent scales using the widest fully valid buffer requests.
+// Each issued request is either entirely valid or uses the OOB sentinel.
+template <int AlignN, bool EvenN>
+__device__ __forceinline__ common::F4 load_scale_buffer(common::I4 descriptor, int col,
+                                                           int valid_n) {
+    static_assert(AlignN == 4 || AlignN == 2 || AlignN == 1);
+    common::F4 value;
+#pragma unroll
+    for (int j = 0; j < 4; j += AlignN) {
+        uint32_t offset = uint32_t(col + j) * 4;
+        if constexpr (!EvenN)
+            offset = col + j < valid_n ? offset : ScalarBufferLoad::kOOBOffset;
+        if constexpr (AlignN == 4) {
+            value = arch::BufferLoadAccessor<16>::load(
+                descriptor, offset);
+        } else if constexpr (AlignN == 2) {
+            const common::F2 pair =
+                arch::BufferLoadAccessor<8>::load(
+                    descriptor, offset);
+            value[j] = pair[0];
+            value[j + 1] = pair[1];
+        } else {
+            value[j] = ScalarBufferLoad::load(descriptor, offset);
+        }
+    }
+    return value;
+}
+
+// Read the same XOR-swizzled LDS tile with a lane grid matching store width.
+// Align2: two rows per wave, 32 lanes/row. Align1: one row, 64 lanes/row.
+// This avoids issuing four sparse scalar store passes over an Align4 lane grid.
+template <int AlignN, bool EvenM>
+__device__ __forceinline__ void store_logits_narrow(const MqaFp8Params &p, uint32_t shared_base,
+                                                    int64_t m0, int64_t n0, int m16, int valid_m,
+                                                    int valid_n, int wave, int lane) {
+    static_assert(AlignN == 2 || AlignN == 1);
+    using LdsF2 = F2 __attribute__((address_space(3)));
+    using LdsF1 = float __attribute__((address_space(3)));
+#pragma unroll
+    for (int r = 0; r < 16 / AlignN; ++r) {
+        const int row = AlignN * r + lane / (64 / AlignN);
+        const int col = AlignN * (lane % (64 / AlignN));
+        const int lds_index = wave * 1024 + row * 64 + (col ^ (row << 2));
+        bool valid = wave * 64 + col < valid_n;
+        if constexpr (!EvenM)
+            valid = valid && m16 * 16 + row < valid_m;
+        if (valid) {
+            float *out = p.out + (m0 + m16 * 16 + row) * p.out_stride_m + n0 + wave * 64 + col;
+            if constexpr (AlignN == 2) {
+                const F2 value = reinterpret_cast<LdsF2 *>(uintptr_t(shared_base))[lds_index / 2];
+                // Only 4-byte destination alignment is guaranteed for a
+                // caller-owned view. LLVM can emit dwordx2 without asserting
+                // an 8-byte-aligned C++ vector pointer or duplicating this path.
+                __builtin_memcpy(out, &value, sizeof(value));
+            } else {
+                const float value = reinterpret_cast<LdsF1 *>(uintptr_t(shared_base))[lds_index];
+                store1(out, value);
+            }
+        }
+    }
+}
+
+#ifndef MQA_WINDOW_FULL_BYPASS
+#define MQA_WINDOW_FULL_BYPASS 1
+#endif
 
 // One implementation; the host selects compile-time M/N alignment.
-template <bool is_even_m, bool is_even_n, int AlignN, bool UnitScale>
+template <bool Compact, bool is_even_m, bool is_even_n, int AlignN,
+          bool CleanLogits, bool UnitScale>
 __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
+    static_assert(!Compact || !CleanLogits);
     constexpr int64_t HeadDim = 128;
     __shared__ __align__(256) uint8_t shared[16384];
     const uint32_t shared_base = uint32_t(reinterpret_cast<uintptr_t>(shared));
@@ -34,8 +178,18 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
     bool tile_full = false;
     RowWindow cached_window;
     {
-        const TileWindow tile = compact_window(p, m0, n0, valid_m, valid_n, lane, cached_window);
-        if (!tile.any) return;
+        TileWindow tile;
+        if constexpr (Compact) {
+            tile = compact_window(p, m0, n0, valid_m, valid_n, lane, cached_window);
+        } else {
+            tile = classify_window<is_even_m, CleanLogits && MQA_WINDOW_FULL_BYPASS>(
+                p, m0, n0, valid_m, valid_n, lane);
+        }
+        if (!tile.any) {
+            if constexpr (CleanLogits)
+                fill_empty_tile<AlignN>(p, m0, n0, valid_m, valid_n, wave, lane);
+            return;
+        }
         tile_full = tile.full;
     }
     I4 kv[4][2];
@@ -149,6 +303,12 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
             const F2 weight_pair = {weights[current & 1], weights[current & 1]};
             auto compute_dot = [&](int n16) {
                 F4 dot = {};
+                // Keep the first peeled dot behind a scheduling boundary; the MMAC
+                // builtin exposes its zero-C input dependency to the compiler.
+                if constexpr (CleanLogits && !prefetch && m16 == 0) {
+                    if (n16 == 0)
+                        __builtin_hcu_sched_barrier(0);
+                }
                 dot = mmac<0>(queries[current][0], kv[n16][0], dot);
                 dot = mmac<1>(queries[current][0], kv[n16][0], dot);
                 dot = mmac<0>(queries[current][1], kv[n16][1], dot);
@@ -197,6 +357,9 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
         // finish compiler-owned LDS requests before epilogue scratch reuse.
         if constexpr (!prefetch)
             __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        // Keep one scheduling boundary before the final window branches.
+        if constexpr (CleanLogits && !prefetch)
+            __builtin_amdgcn_sched_barrier(0);
         // Tail still releases Q read by all waves before output reuses LDS.
         barrier();
         if constexpr (prefetch)
@@ -212,6 +375,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
     compute_head(std::false_type{}, heads - 1, (heads - 1) & 1);
 
     finish_scales(scales);
+    const bool vector_out = !Compact && output_vector_aligned<AlignN>(p.out, p.out_stride_m);
     // Reuse 16 KiB only after the final Q/W handoff. Each wave owns 4 KiB.
     // F4-aligned XOR swizzle redistributes the MMAC ownership into consecutive
     // lane stores. Four M16 stages cover the full 64 KiB CTA output.
@@ -221,37 +385,64 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
 #pragma unroll
     for (int m16 = 0; m16 < 4; ++m16) {
         const int producer_row = lane % 16;
+        Window bounds{0, p.n};
+        if constexpr (CleanLogits) {
+            if (!tile_full && (is_even_m || m16 * 16 + producer_row < valid_m))
+                bounds = load_window(p.ks, p.ke, p.n, m0 + m16 * 16 + producer_row);
+        }
 #pragma unroll
         for (int n16 = 0; n16 < 4; ++n16) {
             const int producer_col = n16 * 16 + 4 * (lane / 16);
             const int swizzled_col = producer_col ^ (producer_row << 2);
             F4 result = pk_mul(sums[m16][n16], scales[n16]);
+            if constexpr (CleanLogits) {
+                if (!tile_full) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int64_t col = n0 + wave * 64 + producer_col + j;
+                        result[j] =
+                            bounds.start <= col && col < bounds.end ? result[j] : -__builtin_inff();
+                    }
+                }
+            }
             output_lds[wave * 256 + producer_row * 16 + swizzled_col / 4] = result;
         }
         // This wave owns its 4 KiB region. Drain writes before cross-lane reads.
         __builtin_hcu_sched_barrier(0);
         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
         __builtin_hcu_sched_barrier(0);
+        if constexpr (Compact || AlignN == 4) {
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int consumer_row = 4 * r + lane / 16;
-            const int consumer_col = 4 * (lane % 16);
-            const int swizzled_col = consumer_col ^ (consumer_row << 2);
-            const F4 result = output_lds[wave * 256 + consumer_row * 16 + swizzled_col / 4];
-            const int64_t row = m0 + m16 * 16 + consumer_row;
-            const int64_t col = n0 + wave * 64 + consumer_col;
-            bool valid = true;
-            if constexpr (!is_even_m)
-                valid = m16 * 16 + consumer_row < valid_m;
-            if constexpr (!is_even_n)
-                valid = valid && wave * 64 + consumer_col < valid_n;
-            // Uniform row-group guard: do not broadcast for four rows
-            // that are all outside M; participating waves stay converged.
-            if (is_even_m || m16 * 16 + 4 * r < valid_m) {
-                const RowWindow w = compact_shuffle(cached_window, m16 * 16 + consumer_row, tile_full);
-                if (valid)
-                    compact_store4(p, row, col, result, w, tile_full);
+            for (int r = 0; r < 4; ++r) {
+                const int consumer_row = 4 * r + lane / 16;
+                const int consumer_col = 4 * (lane % 16);
+                const int swizzled_col = consumer_col ^ (consumer_row << 2);
+                const F4 result = output_lds[wave * 256 + consumer_row * 16 + swizzled_col / 4];
+                const int64_t row = m0 + m16 * 16 + consumer_row;
+                const int64_t col = n0 + wave * 64 + consumer_col;
+                bool valid = true;
+                if constexpr (!is_even_m)
+                    valid = m16 * 16 + consumer_row < valid_m;
+                if constexpr (!is_even_n)
+                    valid = valid && wave * 64 + consumer_col < valid_n;
+                if constexpr (Compact) {
+                    // Uniform row-group guard: do not broadcast for four rows
+                    // that are all outside M; participating waves stay converged.
+                    if (is_even_m || m16 * 16 + 4 * r < valid_m) {
+                        const RowWindow w = compact_shuffle(cached_window, m16 * 16 + consumer_row, tile_full);
+                        if (valid)
+                            fp8::compact_store4(p, row, col, result, w, tile_full);
+                    }
+                } else {
+                    if (valid) {
+                        float *out = p.out + row * p.out_stride_m + col;
+                        store_logits4(out, result, vector_out);
+                    }
+                }
             }
+        } else {
+            store_logits_narrow<AlignN, is_even_m>(p, shared_base, m0, n0, m16, valid_m, valid_n,
+                                                   wave, lane);
         }
         // Complete all reads before the next M16 overwrites this scratch.
         __builtin_hcu_sched_barrier(0);
@@ -260,10 +451,12 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
     }
 }
 
-template <bool EvenM, bool EvenN, int AlignN, bool UnitScale>
+template <bool Compact, bool EvenM, bool EvenN, int AlignN, bool CleanLogits,
+          bool UnitScale>
 __global__ __launch_bounds__(256) void mqa_fp8_64x256_kernel(MqaFp8Params p) {
-    mqa_fp8_body<EvenM, EvenN, AlignN, UnitScale>(p);
+    mqa_fp8_body<Compact, EvenM, EvenN, AlignN, CleanLogits, UnitScale>(p);
 }
 
-} // namespace deepgemm::mqa::fp8::compact
+} // namespace fp8
+} // namespace deepgemm::mqa
 #endif

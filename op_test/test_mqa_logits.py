@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Non-paged MQA correctness and performance checks.
 
 Run the regression tests with pytest, or run a correctness/timing matrix directly:
@@ -27,7 +27,7 @@ import statistics
 import pytest
 import torch
 
-# Adapted from tensor_scores/tests/test_correctness.py.
+# Regression checks for the non-paged MQA adapters and kernels.
 @pytest.fixture(autouse=True)
 def supported_device(request):
     if not torch.version.hip:
@@ -47,6 +47,13 @@ def supported_device(request):
 def call_mqa_logits(*args, **kwargs):
     from deepgemm import mqa_logits
     return mqa_logits(*args, **kwargs)
+
+
+def compact_call_args(args, width):
+    q, k, weights, ks, ke, kv_scale = args
+    return dict(q=(q, None), kv=(k, kv_scale), weights=weights,
+                cu_seq_len_k_start=ks, cu_seq_len_k_end=ke,
+                max_seqlen_k=width, schedule_meta=None)
 
 
 DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn, "int8": torch.int8}
@@ -121,7 +128,7 @@ def test_bf16_smallkv_scheduling_boundaries(h, n, output):
     # N65 checks the tail route, which retains its original accumulation order.
     args = inputs(1, n, h, 'bf16', signed=True)
     if output == 'compact':
-        result = call_mqa_logits(*args, max_seqlen_k=n)
+        result = call_mqa_logits(**compact_call_args(args, n))
         check_compact(result, args, n)
     else:
         clean = output == 'dense_clean'
@@ -179,6 +186,51 @@ def test_rejects_invalid_contract():
         call_mqa_logits(q, k.float(), w, ks, ke)
 
 
+@pytest.mark.parametrize("dtype", ["bf16", "fp8", "int8"])
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("input_index", [0, 1], ids=["Q", "K"])
+def test_rejects_misaligned_qk(dtype, compact, input_index):
+    args = list(inputs(4, 64, 8, dtype))
+    tensor = args[input_index]
+    # BF16's four-byte offset meets the other dtypes' requirement but not its
+    # own sixteen-byte requirement. INT8/FP8 exercise their four-byte boundary.
+    offset = 2 if dtype == "bf16" else 1
+    args[input_index] = tensor.new_empty(tensor.numel() + offset)[offset:].view_as(tensor)
+    alignment = 16 if dtype == "bf16" else 4
+    with pytest.raises(RuntimeError, match=rf"mqa_logits .*{alignment}-byte pointer alignment"):
+        if compact:
+            call_mqa_logits(**compact_call_args(args, 64))
+        else:
+            call_mqa_logits(*args)
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp8", "int8"])
+@pytest.mark.parametrize("aliased_input", ["Q", "weights"])
+def test_rejects_output_alias(dtype, aliased_input):
+    q, k, w, ks, ke, scale = inputs(4, 64, 8, dtype)
+    if aliased_input == "Q":
+        out = q.view(torch.float32).reshape(-1)[:4 * 64].view(4, 64)
+    else:
+        storage = torch.empty(4 * 64, device=q.device, dtype=torch.float32)
+        w = storage[:4 * 8].view(4, 8)
+        out = storage.view(4, 64)
+    with pytest.raises(RuntimeError, match=rf"mqa_logits .*: D_out overlaps {aliased_input}"):
+        call_mqa_logits(q, k, w, ks, ke, scale, D_out=out)
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp8", "int8"])
+def test_accepts_disjoint_output_in_shared_storage(dtype):
+    q, k, w, ks, ke, scale = inputs(4, 64, 8, dtype)
+    storage = torch.empty(4 * 8 + 4 * 64, device=q.device, dtype=torch.float32)
+    weights = storage[:4 * 8].view(4, 8).copy_(w)
+    out = storage[4 * 8:].view(4, 64)
+    args = q, k, weights, ks, ke, scale
+    expected, valid = reference(*args)
+    result = call_mqa_logits(*args, D_out=out)
+    assert result.data_ptr() == out.data_ptr()
+    check(result, expected, valid)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_rejects_removed_dtype(dtype):
     q, k, w, ks, ke, _ = inputs(16, 64, 8, "bf16")
@@ -231,7 +283,7 @@ def test_shared_dispatch_short_n_and_tails(dtype, shape, output):
     args = inputs(*shape, dtype, signed=True)
     if output == "compact":
         width = shape[1]
-        result = call_mqa_logits(*args, max_seqlen_k=width)
+        result = call_mqa_logits(**compact_call_args(args, width))
         check_compact(result, args, width)
     else:
         clean = output == "dense_clean"
@@ -245,15 +297,15 @@ def test_shared_dispatch_short_n_and_tails(dtype, shape, output):
 @pytest.mark.parametrize('clean', [False, True])
 def test_compact_signed_windows_and_tail(dtype, h, clean):
     args = inputs(17, 257, h, dtype, signed=True)
-    result = call_mqa_logits(*args, clean_logit=clean, max_seqlen_k=259)
+    result = call_mqa_logits(**compact_call_args(args, 259), clean_logits=clean)
     check_compact(result, args, 259)
 
 
 @pytest.mark.parametrize('dtype', DTYPES)
 def test_compact_rejects_d_out(dtype):
     args = inputs(17, 257, 8, dtype)
-    with pytest.raises(ValueError, match='D_out is unsupported'):
-        call_mqa_logits(*args, D_out=torch.empty(17, 257, device='cuda'), max_seqlen_k=257)
+    with pytest.raises(TypeError, match='D_out'):
+        call_mqa_logits(**compact_call_args(args, 257), D_out=torch.empty(17, 257, device='cuda'))
 
 
 @pytest.mark.parametrize('dtype', DTYPES)
@@ -261,18 +313,19 @@ def test_compact_rejects_d_out(dtype):
 @pytest.mark.parametrize('clean', [False, True])
 def test_graph_replay_reads_updated_device_windows(dtype, compact, clean):
     args = inputs(17, 257, 8, dtype, signed=True)
-    options = {'clean_logit': clean}
     if compact:
-        options['max_seqlen_k'] = 257
+        call = partial(call_mqa_logits, **compact_call_args(args, 257), clean_logits=clean)
+    else:
+        call = partial(call_mqa_logits, *args, clean_logit=clean)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):
-            call_mqa_logits(*args, **options)
+            call()
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        result = call_mqa_logits(*args, **options)
+        result = call()
     args[3].fill_(0)
     args[4].fill_(257)
     graph.replay()
@@ -289,15 +342,16 @@ def test_graph_replay_reads_updated_device_windows(dtype, compact, clean):
 def test_bf16_compact_window_reload_edges(m, n):
     # Cover every M/N tail specialization of the grouped M16/BN64 path.
     args = inputs(m, n, 8, 'bf16', signed=True)
+    kwargs = compact_call_args(args, n)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):
-            call_mqa_logits(*args, max_seqlen_k=n)
+            call_mqa_logits(**kwargs)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        result = call_mqa_logits(*args, max_seqlen_k=n)
+        result = call_mqa_logits(**kwargs)
     graph.replay()
     torch.cuda.synchronize()
     check_compact(result, args, n)
@@ -505,10 +559,10 @@ def benchmark_call(call, actual, args, output, clean, timing, warmup, rounds, it
 @pytest.mark.parametrize('output,clean', [('dense', True), ('dense', False), ('compact', False)])
 def test_quantized_matrix_reference(dtype, shape, window, output, clean):
     args, width = matrix_inputs(*shape, dtype, window, seed=17)
-    options = dict(clean_logit=clean)
     if output == 'compact':
-        options['max_seqlen_k'] = width
-    actual = call_mqa_logits(*args, **options)
+        actual = call_mqa_logits(**compact_call_args(args, width))
+    else:
+        actual = call_mqa_logits(*args, clean_logit=clean)
     check_matrix_output(actual, args, output, clean, width)
 
 
@@ -517,8 +571,10 @@ def test_quantized_matrix_reference(dtype, shape, window, output, clean):
 def test_fp8_optional_scale(dtype, output):
     args = inputs(17, 65, 8, dtype, signed=True)
     args = args[:-1] + (None,)
-    options = dict(max_seqlen_k=65) if output == 'compact' else {}
-    actual = call_mqa_logits(*args, **options)
+    if output == 'compact':
+        actual = call_mqa_logits(**compact_call_args(args, 65))
+    else:
+        actual = call_mqa_logits(*args)
     check_matrix_output(actual, args, output, True, 65)
 
 
@@ -583,12 +639,14 @@ def main(argv=None):
             args, width = matrix_inputs(m, n, h, dtype, window, seed)
             for output in layouts:
                 clean = options.clean_logit == 'true' if output == 'dense' else False
-                kwargs = dict(clean_logit=clean)
                 if output == 'compact':
-                    kwargs['max_seqlen_k'] = width
-                elif options.reuse_output:
-                    kwargs['D_out'] = torch.empty((m, n), device=args[0].device)
-                call = partial(mqa_logits, *args, **kwargs)
+                    kwargs = compact_call_args(args, width)
+                    call = partial(mqa_logits, **kwargs)
+                else:
+                    kwargs = dict(clean_logit=clean)
+                    if options.reuse_output:
+                        kwargs['D_out'] = torch.empty((m, n), device=args[0].device)
+                    call = partial(mqa_logits, *args, **kwargs)
                 actual = call()
                 context = '{} {} M={} N={} H={} window={}'.format(dtype, output, m, n, h, window)
                 try:
