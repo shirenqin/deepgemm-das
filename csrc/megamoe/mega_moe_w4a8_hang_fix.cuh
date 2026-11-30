@@ -57,13 +57,28 @@ static bool w4a8_hang_fix_check_config(int ranks, int experts_per_rank,
     const bool v41 = hidden == 5120 && ih == 2304 && topk == 6 &&
         (((ranks == 4 || ranks == 8) && experts_per_rank == 48) ||
          (ranks == 16 && experts_per_rank == 24));
-    const bool v42 = ranks == 16 && experts_per_rank == 16 &&
+    const bool v42 = ranks == 16 &&
+        (experts_per_rank == 16 || experts_per_rank == 17) &&
         hidden == 6144 && ih == 2048 && topk == 8;
     TORCH_CHECK(v41 || v42,
                 "W4A8_HANG_FIX supports H5120/IH2304/topk6 with EP4/EP8 "
                 "48 experts/rank or EP16 24 experts/rank, and "
-                "H6144/IH2048/topk8 with EP16 16 experts/rank");
+                "H6144/IH2048/topk8 with EP16 16 or 17 experts/rank");
     return v42;
+}
+
+static void w4a8_hang_fix_check_buffers(const torch::Tensor& sym,
+                                        const torch::Tensor& local,
+                                        int ranks, int experts_per_rank,
+                                        int capacity, int topk,
+                                        int hidden, int ih) {
+    const uint64_t need_sym = get_total_ipc_buffer_bytes(
+        ranks, ranks * experts_per_rank, capacity, topk, hidden, ih);
+    const uint64_t need_local = get_local_buffer_total_bytes(
+        ranks, ranks * experts_per_rank, capacity, topk, hidden, ih);
+    TORCH_CHECK(static_cast<uint64_t>(sym.numel()) * static_cast<uint64_t>(sym.element_size()) == need_sym &&
+                static_cast<uint64_t>(local.numel()) * static_cast<uint64_t>(local.element_size()) == need_local,
+                "W4A8_HANG_FIX buffer dimensions do not match the model");
 }
 
 static void w4a8_hang_fix_check_tensor(const torch::Tensor& t,
@@ -104,6 +119,8 @@ static void w4a8_hang_fix_prepare(torch::Tensor sym, torch::Tensor local,
     w4a8_hang_fix_check_config(ranks, experts_per_rank, topk, hidden, intermediate_hidden);
     w4a8_hang_fix_check_tensor(sym, local);
     w4a8_hang_fix_check_tensor(mailbox, local);
+    w4a8_hang_fix_check_buffers(sym, local, ranks, experts_per_rank, capacity,
+                                topk, hidden, intermediate_hidden);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     w4a8_hang_fix_check_stream(stream);
     w4a8_hang_fix_prepare_kernel<<<1, 256, 0, stream>>>(
@@ -136,6 +153,7 @@ static void w4a8_hang_fix_launch(torch::Tensor y, torch::Tensor w1, torch::Tenso
     TORCH_CHECK(sf1_div16.scalar_type() == torch::kFloat32 && sf1_div16.numel() == epr * 2 * ih &&
                 sf2_div16.scalar_type() == torch::kFloat32 && sf2_div16.numel() == epr * hidden,
                 "W4A8_HANG_FIX requires pre-divided FP32 per-channel scales");
+    w4a8_hang_fix_check_buffers(sym, local, ranks, epr, capacity, topk, hidden, ih);
     // Keep the existing EP4/EP8 policy. EP16 follows the original launcher's
     // CU-based grid and shape-dependent NGROUP/prepull policy.
     const auto* props = at::cuda::getCurrentDeviceProperties();

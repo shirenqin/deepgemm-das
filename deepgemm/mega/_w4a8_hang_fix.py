@@ -3,7 +3,7 @@
 Set the variable on every rank before constructing SymmBuffer. This path uses
 BM64/dispatch48, cached control and prefix chunks of 16 tokens. Supported shapes:
 H5120/IH2304/topk6 with EP4/EP8 (48 experts/rank) or EP16 (24 experts/rank),
-and H6144/IH2048/topk8 with EP16 (16 experts/rank). The first shape retains
+and H6144/IH2048/topk8 with EP16 (16 or 17 experts/rank). The first shape retains
 NG3 and E/P=8/16; the second uses the original NG1/2/4 and pre-pull policy.
 EP16 defaults to min(3 * CU, 240) CTAs; EP4/EP8 retain 240. W4A8_GRID overrides
 either within [49, 240]. IPC and fabric use the same transport as the owner.
@@ -27,12 +27,13 @@ class W4A8HangFix:
         v41 = shape == (5120, 2304, 6) and (
             (ranks in (4, 8) and owner.num_experts == ranks * 48) or
             (ranks == 16 and owner.num_experts == 384))
-        v42 = shape == (6144, 2048, 8) and ranks == 16 and owner.num_experts == 256
+        v42 = (shape == (6144, 2048, 8) and ranks == 16 and
+               owner.num_experts in (ranks * 16, ranks * 17))
         if not (v41 or v42):
             raise ValueError(
                 "W4A8_HANG_FIX supports H5120/IH2304/topk6 with EP4/EP8 "
                 "48 experts/rank or EP16 24 experts/rank, and "
-                "H6144/IH2048/topk8 with EP16 16 experts/rank")
+                "H6144/IH2048/topk8 with EP16 16 or 17 experts/rank")
         use_fabric = owner.handle.peer_memory_mode == "fabric"
         allocate_buffer = (native.allocate_hip_fabric_buffer if use_fabric
                            else native.allocate_hip_ipc_buffer)
@@ -98,6 +99,10 @@ class W4A8HangFix:
         if torch.cuda.current_stream().cuda_stream != self.stream:
             raise RuntimeError("W4A8_HANG_FIX preprocess and launch must use the same stream")
         owner = self.owner()
+        epr = owner.num_experts // owner.group.size()
+        if w1.size(0) != epr or w2.size(0) != epr:
+            raise ValueError(
+                "W4A8_HANG_FIX weight expert count must match the buffer configuration")
         slot = self.pending
         target = owner if slot == 0 else self.alternate
         control = self.controls[slot]
