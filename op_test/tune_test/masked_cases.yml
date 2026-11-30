@@ -23,6 +23,8 @@ shapes:
   # w8a8_int8 (参考 unified_test/masked_cases.py)
   - [2048, 6144]     # masked_up
   - [6144, 1024]     # masked_down
+  - [3072, 4096]
+  - [4096, 1536]
 
 # 每个 shape 下要枚举的 expected_m 列表
 expected:

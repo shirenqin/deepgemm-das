@@ -72,28 +72,28 @@ struct Params {
 };
 
 __device__ __forceinline__ void block_barrier() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_barrier\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_global() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lds() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 template <int Pending>
 __device__ __forceinline__ void wait_lds_pending() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(Pending) : "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
@@ -320,9 +320,9 @@ __device__ __forceinline__ void consumer_body(
     const uint64_t initial_a_address = reinterpret_cast<uint64_t>(a_base)
         + static_cast<uint64_t>(consumer_id * kProducerRows) * params.size_k;
     uint32x4 a_resource{
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(initial_a_address))),
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(initial_a_address >> 32))),
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(params.size_k))), 1u << 16};
+        static_cast<uint32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(initial_a_address))),
+        static_cast<uint32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(initial_a_address >> 32))),
+        static_cast<uint32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(params.size_k))), 1u << 16};
     auto load_next_a = [&](int stage) {
         if (consumer_id * kProducerRows < valid_rows) {
             load_a_stage(shared, a_resource, consumer_id, stage, valid_rows);
@@ -472,13 +472,13 @@ template <typename Activation>
 __global__ __launch_bounds__(kThreads, 1)
 void w8a8_fp8_masked_cooperative_bm128_persistent(Params params) {
     extern __shared__ int8_t shared[];
-    const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
+    const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / kWaveSize);
     const int lane_id = threadIdx.x & (kWaveSize - 1);
     int task_id = blockIdx.x;
     int expert_task_begin = 0;
     const int n_tiles = static_cast<uint32_t>(params.size_n) / kBlockN;
     for (int expert = 0; expert < params.experts; ++expert) {
-        int valid_m = __builtin_amdgcn_readfirstlane(params.masked_m[expert]);
+        int valid_m = __builtin_hcu_readfirstlane(params.masked_m[expert]);
         valid_m = max(0, min(valid_m, params.size_m));
         const int m_tiles = valid_m / kBlockM + (valid_m % kBlockM != 0);
         const int expert_task_end = expert_task_begin + m_tiles * n_tiles;

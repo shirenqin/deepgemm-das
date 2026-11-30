@@ -17,6 +17,7 @@
 
 namespace gfx936_gfx938_shared::m_grouped_int8_gemm_nt_contiguous_wasp_pair32_bm256_bn256_nloop4{
 
+
 using bhalf_t   = __hip_bfloat16;
 
 struct DeepGemm_params {
@@ -78,6 +79,18 @@ struct GemmTraitsPC {
 };
 
 
+template <typename T>
+__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
+    static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
+    T result;
+    asm volatile(
+        "ds_bpermute_b32 %0, %1, %2\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : "=v"(result)
+        : "v"(source_byte_index), "v"(value));
+    return result;
+}
+
 __device__ constexpr int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
 __device__ __forceinline__ int pair32_lane_id_after_vgpr_resize() {
@@ -115,13 +128,6 @@ __forceinline__ __device__ void wait_lds_data_arrived(int wait_count = 0) {
 }
 
 
-template<int PRIO>
-__forceinline__ __device__ void set_prio() {
-    static_assert(PRIO >= 0 && PRIO <= 3, "s_setprio operand must be 0..3");
-    __builtin_hcu_sched_barrier(0);
-    asm volatile("s_setprio %0" :: "n"(PRIO));
-    __builtin_hcu_sched_barrier(0);
-}
 
 }
 
@@ -170,34 +176,6 @@ __device__ __forceinline__ buffer_rsrc_t make_buffer_rsrc(const void* ptr, int s
 }
 
 
-__device__ __forceinline__ void buffer_load_dwordx4_x8_to_lds(
-    buffer_rsrc_t rsrc,
-    uint32_t voff0, uint32_t voff1, uint32_t voff2, uint32_t voff3,
-    uint32_t voff4, uint32_t voff5, uint32_t voff6, uint32_t voff7,
-    uint32_t lds_m0, uint32_t s_col_base) {
-    asm volatile(
-        "s_mov_b32 m0, %8\n\t"
-        "buffer_load_dwordx4 %0, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %1, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %2, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %3, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %4, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %5, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %6, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %7, %9, %10 offen lds\n"
-        :
-        : "v"(voff0), "v"(voff1), "v"(voff2), "v"(voff3),
-          "v"(voff4), "v"(voff5), "v"(voff6), "v"(voff7),
-          "s"(lds_m0), "s"(rsrc), "s"(s_col_base)
-        : "memory", "m0");
-}
 
 
 __device__ __forceinline__ void buffer_load_dwordx4_x8_to_lds_soff(
@@ -238,22 +216,6 @@ __device__ __forceinline__ void load_b_scalar(dword4_t& value, uint32_t lane,
                  : "=v"(value) : "v"(lane), "s"(resource), "s"(scalar_offset), "n"(Offset) : "memory");
 }
 
-__forceinline__ __device__ void buffer_load_i32x4_pair32(
-    const char* base, dword4_t& value, int byte_offset) {
-    __builtin_hcu_sched_barrier(0);
-    using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
-    intx4 resource;
-    *reinterpret_cast<uint64_t*>(&resource) = reinterpret_cast<uint64_t>(base);
-    resource[1] += 0x40800000;
-    resource[2] = 0x80000000;
-    resource[3] = 0x00020000;
-    asm volatile(
-        "s_nop 2\n\t"
-        "buffer_load_dwordx4 %0,%1,%2,0, offen offset:0\n"
-        : "=v"(value), "+v"(byte_offset), "+s"(resource)
-        :
-        : "memory");
-}
 
 
 template<int EXTRA = 0>
@@ -391,7 +353,7 @@ __device__ __forceinline__ void pair32_writeback_bf16(
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int packed = __builtin_bit_cast(int, out_bits.pair[r]);
-            const int shuffled = __builtin_amdgcn_ds_bpermute(source_byte_index, packed);
+            const int shuffled = ds_bpermute(source_byte_index, packed);
             out_bits.pair[r] = __builtin_bit_cast(vec2_bf16, shuffled);
         }
         // lane 0..3 -> row 0, lane 4..7 -> row 1, ...; 8 BF16/lane.

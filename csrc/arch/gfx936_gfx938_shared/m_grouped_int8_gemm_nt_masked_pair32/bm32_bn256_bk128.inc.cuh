@@ -1,5 +1,5 @@
-// Adapted from DeepGEMM gfx938 FP8 pair32_v2 BM32. INT8 pair32 B;
-// XOR-swizzled buffer_load-to-LDS A and ds_read_b128, matching try_2 BM128.
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
 #include <torch/extension.h>
 
 #include <ATen/hip/HIPContext.h>
@@ -66,29 +66,41 @@ struct Params {
     bool enable_overlap;
 };
 
+template <typename T>
+__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
+    static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
+    T result;
+    asm volatile(
+        "ds_bpermute_b32 %0, %1, %2\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : "=v"(result)
+        : "v"(source_byte_index), "v"(value));
+    return result;
+}
+
 __device__ __forceinline__ void block_barrier() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_barrier\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_global() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lds() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 template <int Pending>
 __device__ __forceinline__ void wait_lds_pending() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(Pending) : "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
@@ -117,7 +129,7 @@ __device__ __forceinline__ void load_a_stage(
         stage_id * kBlockK + k_panel;
     int8_t* destination = shared + stage_offset + producer_id * kASlabBytes +
                           panel * 1024;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         resource,
         (__attribute__((address_space(3))) int*)destination,
         16, global_offset, 0, 0, 0);
@@ -230,9 +242,7 @@ __device__ __forceinline__ void pair32_writeback_bf16(
         for (int pair = 0; pair < 4; ++pair) {
             const uint32_t packed = static_cast<uint32_t>(result[pair * 2])
                                   | (static_cast<uint32_t>(result[pair * 2 + 1]) << 16);
-            const uint32_t shuffled = __builtin_bit_cast(uint32_t,
-                __builtin_amdgcn_ds_bpermute(source_byte_index,
-                    __builtin_bit_cast(int, packed)));
+            const uint32_t shuffled = ds_bpermute(source_byte_index, packed);
             result[pair * 2] = static_cast<uint16_t>(shuffled);
             result[pair * 2 + 1] = static_cast<uint16_t>(shuffled >> 16);
         }
@@ -370,13 +380,13 @@ __device__ __forceinline__ void process_tile(
 __global__ __launch_bounds__(kThreads, 1)
 void w8a8_int8_masked_bm32_bn256_expert_group(Params params) {
     extern __shared__ int8_t shared[];
-    const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
+    const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / kWaveSize);
     const int lane_id = threadIdx.x & (kWaveSize - 1);
     int task_id = blockIdx.x;
     int expert_task_begin = 0;
     const int n_tiles = static_cast<uint32_t>(params.size_n) / kBlockN;
     for (int expert = 0; expert < params.experts; ++expert) {
-        int valid_m = __builtin_amdgcn_readfirstlane(params.masked_m[expert]);
+        int valid_m = __builtin_hcu_readfirstlane(params.masked_m[expert]);
         valid_m = max(0, min(valid_m, params.size_m));
         const int m_tiles = valid_m / kBlockM + (valid_m % kBlockM != 0);
         const int expert_task_end = expert_task_begin + m_tiles * n_tiles;

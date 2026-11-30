@@ -4,6 +4,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <type_traits>
 #include <c10/core/DeviceGuard.h>
 
 #include <cstdint>
@@ -57,29 +58,47 @@ struct Params {
   int size_k;
 };
 
+template <typename T>
+__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
+  static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
+  T result;
+  asm volatile(
+      "ds_bpermute_b32 %0, %1, %2\n\t"
+      "s_waitcnt lgkmcnt(0)"
+      : "=v"(result)
+      : "v"(source_byte_index), "v"(value));
+  return result;
+}
+
+template <int Priority>
+__device__ __forceinline__ void set_wave_priority() {
+  static_assert(Priority >= 0 && Priority <= 3);
+  asm volatile("s_setprio %0" : : "n"(Priority));
+}
+
 __device__ __forceinline__ void block_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_barrier\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_global() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lds() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 template <int Pending>
 __device__ __forceinline__ void wait_lds_pending() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(Pending) : "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
@@ -101,7 +120,7 @@ __device__ __forceinline__ void load_a_stage(
     if (producer_row + panel * 8 >= valid_rows) break;
     const uint32_t global_offset = lane_global_base + panel * 8 * size_k;
     int8_t* destination = producer_shared + stage_offset + panel * 1024;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         resource, (__attribute__((address_space(3))) int*)destination,
         16, global_offset, stage_global, 0, 0);
   }
@@ -210,7 +229,9 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     packed_pairs pairs = __builtin_bit_cast(packed_pairs, result);
 #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
-      pairs[pair] = __builtin_amdgcn_ds_bpermute(source_byte_index, pairs[pair]);
+      const uint32_t packed = pairs[pair];
+      const uint32_t shuffled = ds_bpermute(source_byte_index, packed);
+      pairs[pair] = shuffled;
     }
     result = __builtin_bit_cast(bf16x8, pairs);
     const int output_row = subtile * 16 + read_row;
@@ -230,9 +251,9 @@ __device__ __forceinline__ void consumer_body(
     int col_base, int valid_m, int consumer_id, int lane_id) {
   // A-loader waves also compute; keep them one priority level above peers.
   if (consumer_id < kALoaderWaves) {
-    __builtin_amdgcn_s_setprio(1);
+    set_wave_priority<1>();
   } else {
-    __builtin_amdgcn_s_setprio(0);
+    set_wave_priority<0>();
   }
   const int row_in_tile = lane_id & 15;
   const int col_group = lane_id >> 4;
@@ -321,19 +342,19 @@ __device__ __forceinline__ void consumer_body(
   pair32_writeback_bf16<kActiveM>(
       params, expert, row_base, col_base, valid_rows,
       consumer_id, lane_id, accumulators, scales);
-  __builtin_amdgcn_s_setprio(0);
+  set_wave_priority<0>();
 }
 
 __global__ __launch_bounds__(kThreads, 1)
 void w8a8_int8_masked_cooperative_bm128_persistent(Params params) {
   extern __shared__ int8_t shared[];
-  const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
+  const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / kWaveSize);
   const int lane_id = threadIdx.x & (kWaveSize - 1);
   int task_id = blockIdx.x;
   int expert_task_begin = 0;
   const int n_tiles = static_cast<uint32_t>(params.size_n) / kBlockN;
   for (int expert = 0; expert < params.experts; ++expert) {
-    int valid_m = __builtin_amdgcn_readfirstlane(params.masked_m[expert]);
+    int valid_m = __builtin_hcu_readfirstlane(params.masked_m[expert]);
     valid_m = max(0, min(valid_m, params.size_m));
     const int m_tiles = valid_m / kBlockM + (valid_m % kBlockM != 0);
     const int expert_task_end = expert_task_begin + m_tiles * n_tiles;
