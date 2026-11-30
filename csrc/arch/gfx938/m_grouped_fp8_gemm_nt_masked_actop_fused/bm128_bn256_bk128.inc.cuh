@@ -124,13 +124,21 @@ __device__ __forceinline__ void load_a_stage(
     if (row >= valid_rows) return;
     const uint32_t lds_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared))
         + stage_offset + row * kBlockK;
+    // nm_filter counts invalid trailing rows in each 16-row load.
+    // Preserve cache_swizzle_enable and every other descriptor field.
+    uint32x4 filtered_resource = resource;
+    const uint32_t descriptor_flags = resource[3] & ~0x0000ff00u;
+    const uint32_t nm_filter0 = static_cast<uint32_t>(max(0, min(16, row + 16 - valid_rows)));
+    filtered_resource[3] = descriptor_flags | (nm_filter0 << 8);
     const uint32_t soffset0 = lds_base | 0x80000000u;
     asm volatile("matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n"
-                 :: "s"(resource), "s"(soffset0) : "memory");
+                 :: "s"(filtered_resource), "s"(soffset0) : "memory");
     if (row + 16 < valid_rows) {
+        const uint32_t nm_filter1 = static_cast<uint32_t>(max(0, min(16, row + 32 - valid_rows)));
+        filtered_resource[3] = descriptor_flags | (nm_filter1 << 8);
         const uint32_t soffset1 = (lds_base + 16 * kBlockK) | 0x80000000u;
         asm volatile("matrix_load_128x16_b8 %0, %1, moffset:16 t lds\n"
-                     :: "s"(resource), "s"(soffset1) : "memory");
+                     :: "s"(filtered_resource), "s"(soffset1) : "memory");
     }
 }
 
