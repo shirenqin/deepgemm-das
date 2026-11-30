@@ -170,6 +170,60 @@ __device__ __forceinline__ uint16_t bf16_bits(float value) {
   return static_cast<uint16_t>(converted.bits >> 16);
 }
 
+// Scale in accumulator-owner lanes, then permute for contiguous BF16 stores.
+// Keep all lanes in the exchange and mask only the original source/store paths.
+template <int kActiveM>
+__device__ __forceinline__ void pair32_writeback_bf16(
+    const Params& params, int expert, int row_base, int col_base,
+    int valid_rows, int consumer_id, int lane_id,
+    const int32x4 (&accumulators)[kMSubtiles][2], const float* scales) {
+  const int row_in_tile = lane_id & 15;
+  const int col_group = lane_id >> 4;
+  const int local_col = consumer_id * 32 + col_group * 8;
+  float weight_scales[8];
+#pragma unroll
+  for (int column = 0; column < 8; ++column) {
+    weight_scales[column] = scales[kBlockM + local_col + column];
+  }
+#pragma unroll
+  for (int subtile = 0; subtile < kActiveM; ++subtile) {
+    const int local_row = subtile * 16 + row_in_tile;
+    bf16x8 result = {};
+    // Only valid source rows load scales and perform conversion. Reconverge
+    // before bpermute so every destination can read its original owner lane.
+    if (local_row < valid_rows) {
+      const float row_scale = scales[local_row];
+#pragma unroll
+      for (int column = 0; column < 4; ++column) {
+        result[column * 2] = bf16_bits(
+            static_cast<float>(accumulators[subtile][0][column]) *
+            row_scale * weight_scales[column * 2]);
+        result[column * 2 + 1] = bf16_bits(
+            static_cast<float>(accumulators[subtile][1][column]) *
+            row_scale * weight_scales[column * 2 + 1]);
+      }
+    }
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
+    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
+    packed_pairs pairs = __builtin_bit_cast(packed_pairs, result);
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+      pairs[pair] = __builtin_amdgcn_ds_bpermute(source_byte_index, pairs[pair]);
+    }
+    result = __builtin_bit_cast(bf16x8, pairs);
+    const int output_row = subtile * 16 + read_row;
+    if (output_row < valid_rows) {
+      const int output_col = consumer_id * 32 + read_group * 8;
+      const int64_t output_offset =
+          (static_cast<int64_t>(expert) * params.size_m + row_base + output_row) *
+          params.size_n + col_base + output_col;
+      *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
+    }
+  }
+}
+
 template <int kActiveM>
 __device__ __forceinline__ void consumer_body(
     const Params& params, int8_t* shared, int expert, int row_base,
@@ -264,49 +318,9 @@ __device__ __forceinline__ void consumer_body(
   block_barrier();
   const float* scales = reinterpret_cast<const float*>(
       shared + (stage_count & 1) * kAStageBytes);
-  const int local_col = consumer_id * 32 + col_group * 8;
-  float weight_scales[8];
-#pragma unroll
-  for (int column = 0; column < 8; ++column) {
-    weight_scales[column] = scales[kBlockM + local_col + column];
-  }
-#pragma unroll
-  for (int subtile = 0; subtile < kActiveM; ++subtile) {
-    const int local_row = subtile * 16 + row_in_tile;
-    bf16x8 result = {};
-    // Only valid source rows load scales and perform conversion. Reconverge
-    // before bpermute so every destination can read its original owner lane.
-    if (local_row < valid_rows) {
-      const float row_scale = scales[local_row];
-#pragma unroll
-      for (int column = 0; column < 4; ++column) {
-        result[column * 2] = bf16_bits(
-            static_cast<float>(accumulators[subtile][0][column]) *
-            row_scale * weight_scales[column * 2]);
-        result[column * 2 + 1] = bf16_bits(
-            static_cast<float>(accumulators[subtile][1][column]) *
-            row_scale * weight_scales[column * 2 + 1]);
-      }
-    }
-    const int read_row = lane_id >> 2;
-    const int read_group = lane_id & 3;
-    const int source_byte_index = (read_row + 16 * read_group) * 4;
-    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
-    packed_pairs pairs = __builtin_bit_cast(packed_pairs, result);
-#pragma unroll
-    for (int pair = 0; pair < 4; ++pair) {
-      pairs[pair] = __builtin_amdgcn_ds_bpermute(source_byte_index, pairs[pair]);
-    }
-    result = __builtin_bit_cast(bf16x8, pairs);
-    const int output_row = subtile * 16 + read_row;
-    if (output_row < valid_rows) {
-      const int output_col = consumer_id * 32 + read_group * 8;
-      const int64_t output_offset =
-          (static_cast<int64_t>(expert) * params.size_m + row_base + output_row) *
-          params.size_n + col_base + output_col;
-      *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
-    }
-  }
+  pair32_writeback_bf16<kActiveM>(
+      params, expert, row_base, col_base, valid_rows,
+      consumer_id, lane_id, accumulators, scales);
   __builtin_amdgcn_s_setprio(0);
 }
 

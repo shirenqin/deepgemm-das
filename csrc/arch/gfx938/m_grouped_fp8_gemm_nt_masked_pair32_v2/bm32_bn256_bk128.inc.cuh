@@ -317,12 +317,67 @@ __device__ __forceinline__ int output_column(int col_base, int tile_col) {
     return col_base + tile_col;
 }
 
+// Scale and convert in accumulator-owner lanes, then permute for contiguous stores.
+// Every lane participates in the exchange; only valid destination rows are stored.
+template <int kActiveM>
+__device__ __forceinline__ void pair32_writeback_bf16(
+    const Params& params, int expert, int row_base, int col_base,
+    int valid_rows, int consumer_id, int lane_id,
+    const floatx4 (&accumulators)[kMSubtiles][2], const float* scales) {
+    const int row_in_tile = lane_id & 15;
+    const int col_group = lane_id >> 4;
+    const int local_col = consumer_id * 32 + col_group * 8;
+    float weight_scales[8];
+    #pragma unroll
+    for (int column = 0; column < 8; ++column) {
+        weight_scales[column] = scales[kBlockM + local_col + column];
+    }
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
+    #pragma unroll
+    for (int subtile = 0; subtile < kActiveM; ++subtile) {
+        const int local_row = subtile * 16 + row_in_tile;
+        bf16x8 result = {};
+        if (local_row < valid_rows) {
+            const float row_scale = scales[local_row];
+            #pragma unroll
+            for (int column = 0; column < 4; ++column) {
+                result[column * 2] = bf16_bits(
+                    accumulators[subtile][0][column] * row_scale * weight_scales[column * 2]);
+                result[column * 2 + 1] = bf16_bits(
+                    accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1]);
+            }
+        }
+        // All 64 lanes participate, including zero-filled masked source rows.
+        // Keep the exchange outside the valid-row branch; index is in bytes.
+        #pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const uint32_t packed = static_cast<uint32_t>(result[pair * 2])
+                                  | (static_cast<uint32_t>(result[pair * 2 + 1]) << 16);
+            const uint32_t shuffled = __builtin_bit_cast(uint32_t,
+                __builtin_amdgcn_ds_bpermute(source_byte_index,
+                    __builtin_bit_cast(int, packed)));
+            result[pair * 2] = static_cast<uint16_t>(shuffled);
+            result[pair * 2 + 1] = static_cast<uint16_t>(shuffled >> 16);
+        }
+        // lane 0..3 -> first row, lane 4..7 -> second row; eight BF16 per lane.
+        const int output_local_row = subtile * 16 + read_row;
+        if (output_local_row < valid_rows) {
+            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m
+                                     + row_base + output_local_row;
+            const int64_t offset = output_row * params.size_n + col_base
+                                 + consumer_id * 32 + read_group * 8;
+            *reinterpret_cast<bf16x8*>(params.output + offset) = result;
+        }
+    }
+
+}
+
 template <int kActiveM>
 __device__ __forceinline__ void consumer_body(
     const Params& params, int8_t* shared, int expert, int row_base,
     int col_base, int valid_m, int consumer_id, int lane_id) {
-    const int row_in_tile = lane_id & 15;
-    const int col_group = lane_id >> 4;
     const int size_k = params.size_k;
     const int size_n = params.size_n;
     const int stage_count = static_cast<uint32_t>(size_k) / kBlockK;
@@ -417,51 +472,9 @@ __device__ __forceinline__ void consumer_body(
     block_barrier();
     const float* scales = reinterpret_cast<const float*>(
         shared + kScaleOffset);
-    const int local_col = consumer_id * 32 + col_group * 8;
-    float weight_scales[8];
-    #pragma unroll
-    for (int column = 0; column < 8; ++column) {
-        weight_scales[column] = scales[kBlockM + local_col + column];
-    }
-    const int read_row = lane_id >> 2;
-    const int read_group = lane_id & 3;
-    const int source_byte_index = (read_row + 16 * read_group) * 4;
-    #pragma unroll
-    for (int subtile = 0; subtile < kActiveM; ++subtile) {
-        const int local_row = subtile * 16 + row_in_tile;
-        bf16x8 result = {};
-        if (local_row < valid_rows) {
-            const float row_scale = scales[local_row];
-            #pragma unroll
-            for (int column = 0; column < 4; ++column) {
-                result[column * 2] = bf16_bits(
-                    accumulators[subtile][0][column] * row_scale * weight_scales[column * 2]);
-                result[column * 2 + 1] = bf16_bits(
-                    accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1]);
-            }
-        }
-        // All 64 lanes participate, including zero-filled masked source rows.
-        // Keep the exchange outside the valid-row branch; index is in bytes.
-        #pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const uint32_t packed = static_cast<uint32_t>(result[pair * 2])
-                                  | (static_cast<uint32_t>(result[pair * 2 + 1]) << 16);
-            const uint32_t shuffled = __builtin_bit_cast(uint32_t,
-                __builtin_amdgcn_ds_bpermute(source_byte_index,
-                    __builtin_bit_cast(int, packed)));
-            result[pair * 2] = static_cast<uint16_t>(shuffled);
-            result[pair * 2 + 1] = static_cast<uint16_t>(shuffled >> 16);
-        }
-        // lane 0..3 -> first row, lane 4..7 -> second row; eight BF16 per lane.
-        const int output_local_row = subtile * 16 + read_row;
-        if (output_local_row < valid_rows) {
-            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m
-                                     + row_base + output_local_row;
-            const int64_t offset = output_row * params.size_n + col_base
-                                 + consumer_id * 32 + read_group * 8;
-            *reinterpret_cast<bf16x8*>(params.output + offset) = result;
-        }
-    }
+    pair32_writeback_bf16<kActiveM>(
+        params, expert, row_base, col_base, valid_rows,
+        consumer_id, lane_id, accumulators, scales);
     // The next persistent tile reuses these LDS addresses.
     block_barrier();
 }
