@@ -189,6 +189,7 @@ torch::Tensor compute_dense_output(const torch::Tensor &Q, const torch::Tensor &
     return result;
 }
 
+// Compact [M,W] output has align(W,256) row stride and no padding fill.
 template <class DeviceProps>
 torch::Tensor compute_packed_output(const torch::Tensor &Q, const torch::Tensor &K,
                                     const torch::Tensor &weights, const torch::Tensor &ks,

@@ -259,7 +259,7 @@ __device__ __forceinline__ floatx4 mmac_bf16_inline(
                  : "=&v"(d) : "v"(a), "v"(b), "v"(c));
     return d;
 #else
-    // Lightop also builds code objects for other architectures. The host
+    // Multi-architecture builds also emit code for other targets. The host
     // dispatch rejects those devices before launching this kernel.
     return c;
 #endif

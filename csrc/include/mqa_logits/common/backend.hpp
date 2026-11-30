@@ -9,7 +9,7 @@
 namespace deepgemm::mqa::bf16 {
 // Internal Tensor adapter; unsupported architectures raise a validation error.
 // Without max_seqlen_k: dense [M,N] output (optional D_out, clean_logits).
-// With max_seqlen_k=W: compact [M,align(W,256)] output returned as [:,:W];
+// With max_seqlen_k=W: compact [M,W] output with align(W,256) row stride;
 // D_out must be absent and clean_logits is ignored.
 torch::Tensor mqa_logits_bf16(
     const torch::Tensor &q, const torch::Tensor &k, const torch::Tensor &weights,

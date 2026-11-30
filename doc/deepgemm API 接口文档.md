@@ -830,5 +830,5 @@ FP4 编译单元沿用公共的 `-mllvm -support-768-vgprs=true` 编译参数。
 
 ```bash
 AICC=/opt/dtk/bin/aicc PYTORCH_ROCM_ARCH=gfx938 python3 setup.py bdist_wheel
-python3 -m pytest -q op_test/test_mqa_logits_api.py op_test/test_mqa_logits_fp4.py
+python3 -m pytest -q op_test/test_mqa_logits.py
 ```

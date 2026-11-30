@@ -149,7 +149,7 @@ torch::Tensor compute_dense_output(
     return result;
 }
 
-// Compact [M,align(W,256)] output after the shared checks; returns [:,:W].
+// Compact [M,W] output with align(W,256) row stride, after shared checks.
 template <class DeviceProps>
 torch::Tensor compute_packed_output(
     const torch::Tensor &Q, const torch::Tensor &K, const torch::Tensor &weights,

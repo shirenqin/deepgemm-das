@@ -57,7 +57,7 @@ __device__ __forceinline__ F4 accumulate_relu_ready(F4 sum, F4 dot, F2 weight) {
     return sum;
 }
 
-// Shared by the dense and compact QH kernels.
+// Accumulate head fragments for both dense and compact output modes.
 __device__ __forceinline__ F4 qh_accumulate(F4 sum, F4 dot, F4 weight) {
     __builtin_hcu_sched_barrier(0);
     F4 activated;

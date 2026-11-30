@@ -92,18 +92,17 @@ FP4 使用 `q=(BF16_Q, None)`、`kv=(packed_K, packed_scales)`，其中 K 存为
 | [`csrc/include/mqa_logits/common/`](csrc/include/mqa_logits/common/) | 后端声明、参数结构、输出分配、窗口与写回辅助函数 |
 | [`csrc/arch/gfx936_gfx938_shared/mqa_logits/`](csrc/arch/gfx936_gfx938_shared/mqa_logits/) | `mqa_logits_bf16.cu` / `mqa_logits_bf16_impl.hpp`（BF16）、`mqa_logits_int8.cu` / `mqa_logits_int8_impl.hpp`（INT8）、`mqa_logits_bf16_fp4.cu` / `mqa_logits_bf16_fp4_utils.hpp`（BF16/FP4） |
 | [`csrc/arch/gfx938/mqa_logits/`](csrc/arch/gfx938/mqa_logits/) | `mqa_logits_fp8.cu` / `mqa_logits_fp8_impl.hpp`（FP8），指令封装在 `mqa_logits_fp8_arch.hpp` |
-| [`op_test/test_mqa_logits.py`](op_test/test_mqa_logits.py) | 普通 dtype 的正确性、窗口、输出内存和 Graph 回归，也提供测速入口 |
-| [`op_test/test_mqa_logits_api.py`](op_test/test_mqa_logits_api.py) | 无需原生扩展的 Python 参数绑定测试 |
-| [`op_test/test_mqa_logits_fp4.py`](op_test/test_mqa_logits_fp4.py) | FP4 解码、有效前缀、边界和 Graph 回归 |
+| [`op_test/test_mqa_logits.py`](op_test/test_mqa_logits.py) | 官方 MQA shape / 因果与 CP 窗口适配，含 BF16/INT8/FP8/BF16-FP4 数值误差、偏移和 Graph 回归 |
 
 安装后运行回归测试。
 
 ```bash
-python3 -m pytest -q op_test/test_mqa_logits_api.py op_test/test_mqa_logits.py op_test/test_mqa_logits_fp4.py
+python3 -m pytest -q op_test/test_mqa_logits.py
 ```
 
-需要逐形状检查正确性和计时时，可运行
-`python3 op_test/test_mqa_logits.py --dtype bf16 --output both`。
+用例沿用官方 `tests/test_attention.py` 的 M=2048/8192、N=8192/65536、H=32/64 和因果 / CP 窗口，按当前后端的 D=128、FP32 输出及格式适配。
+附加用例覆盖非零窗口起点、存储偏移、非对齐输出、尾块、非有限值和 Graph replay。
+可用 `-k official` / `-k offsets` 分别筛选官方矩阵和偏移回归；设置 `MQA_TEST_REPORT` 可导出逐用例数值误差。
 
 
 

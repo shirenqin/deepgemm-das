@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// Device helpers retained from the validated even-wrap MQA logits prototype.
+// Device helpers for BF16/FP4 MQA loads, MMAC fragments and output packing.
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -451,10 +451,15 @@ __device__ __forceinline__ floatx4 pack_c_contig4(floatx4 c, const PackC4Plan& p
   return floatx4{tmp0, tmp1, tmp2, tmp3};
 }
 
-// Force single-instruction ReLU: v_max with 0.
+// gfx936 v_max selects zero for NaNs; ordered comparison preserves them.
+// gfx938 retains its validated single-instruction ReLU path.
 __device__ __forceinline__ float relu0_f32(float x) {
+#if defined(__gfx936__)
+  return x < 0.0f ? 0.0f : x;
+#else
   float y;
   asm volatile("v_max_f32_e32 %0, 0, %1" : "=v"(y) : "v"(x));
   return y;
+#endif
 }
 }  // namespace deepgemm::mqa::bf16_fp4::detail
