@@ -415,12 +415,15 @@ __device__ __forceinline__ void consumer_body(
     for (int column = 0; column < 8; ++column) {
         weight_scales[column] = scales[kBlockM + local_col + column];
     }
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
     #pragma unroll
-    for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
+    for (int subtile = 0; subtile < kActiveM; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
+        bf16x8 result = {};
         if (local_row < valid_rows) {
             const float row_scale = scales[local_row];
-            bf16x8 result;
             #pragma unroll
             for (int column = 0; column < 4; ++column) {
                 result[column * 2] = bf16_bits(
@@ -428,8 +431,26 @@ __device__ __forceinline__ void consumer_body(
                 result[column * 2 + 1] = bf16_bits(
                     accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1]);
             }
-            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m + row_base + local_row;
-            const int64_t offset = output_row * size_n + col_base + local_col;
+        }
+        // All 64 lanes participate, including zero-filled masked source rows.
+        // Keep the exchange outside the valid-row branch; index is in bytes.
+        #pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const uint32_t packed = static_cast<uint32_t>(result[pair * 2])
+                                  | (static_cast<uint32_t>(result[pair * 2 + 1]) << 16);
+            const uint32_t shuffled = __builtin_bit_cast(uint32_t,
+                __builtin_amdgcn_ds_bpermute(source_byte_index,
+                    __builtin_bit_cast(int, packed)));
+            result[pair * 2] = static_cast<uint16_t>(shuffled);
+            result[pair * 2 + 1] = static_cast<uint16_t>(shuffled >> 16);
+        }
+        // lane 0..3 -> first row, lane 4..7 -> second row; eight BF16 per lane.
+        const int output_local_row = subtile * 16 + read_row;
+        if (output_local_row < valid_rows) {
+            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m
+                                     + row_base + output_local_row;
+            const int64_t offset = output_row * params.size_n + col_base
+                                 + consumer_id * 32 + read_group * 8;
             *reinterpret_cast<bf16x8*>(params.output + offset) = result;
         }
     }

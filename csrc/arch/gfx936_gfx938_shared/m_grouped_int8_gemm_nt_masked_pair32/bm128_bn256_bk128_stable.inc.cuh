@@ -140,19 +140,16 @@ __device__ __forceinline__ void load_b_packet(
     int size_n, int consumer_id, int col_base, int lane_id) {
   const int n32_count = size_n / 32;
   const int n32_band = col_base / 32 + consumer_id;
-  const int row = lane_id & 15;
-  const int col_group = lane_id >> 4;
+  const uint32_t lane_offset = lane_id * 16;
 #pragma unroll
-  for (int fragment = 0; fragment < 4; ++fragment) {
-    const int k64_tile = stage_id * 2 + fragment / 2;
-    const int pair = fragment & 1;
-    const int offset =
-        (((((k64_tile * n32_count + n32_band) * 2 + pair) * 4 +
-            col_group) * 16 + row) * 16);
-    asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen offset:0\n"
-                 : "=v"(packet.fragment[fragment].words)
-                 : "v"(offset), "s"(resource)
-                 : "memory");
+  for (int half = 0; half < 2; ++half) {
+    const uint32_t scalar_offset = ((stage_id*2+half)*n32_count+n32_band)*2048;
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
+                 : "=v"(packet.fragment[half*2].words)
+                 : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:1024\n"
+                 : "=v"(packet.fragment[half*2+1].words)
+                 : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
   }
 }
 
@@ -281,10 +278,14 @@ __device__ __forceinline__ void consumer_body(
   }
 #pragma unroll
   for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
+    // Uniform across the wave: skip completely masked M16 subtiles.
+    if (subtile * 16 >= valid_rows) break;
     const int local_row = subtile * 16 + row_in_tile;
+    bf16x8 result = {};
+    // Only valid source rows load scales and perform conversion. Reconverge
+    // before bpermute so every destination can read its original owner lane.
     if (local_row < valid_rows) {
       const float row_scale = scales[local_row];
-      bf16x8 result;
 #pragma unroll
       for (int column = 0; column < 4; ++column) {
         result[column * 2] = bf16_bits(
@@ -294,9 +295,23 @@ __device__ __forceinline__ void consumer_body(
             static_cast<float>(accumulators[subtile][1][column]) *
             row_scale * weight_scales[column * 2 + 1]);
       }
+    }
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
+    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
+    packed_pairs pairs = __builtin_bit_cast(packed_pairs, result);
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+      pairs[pair] = __builtin_amdgcn_ds_bpermute(source_byte_index, pairs[pair]);
+    }
+    result = __builtin_bit_cast(bf16x8, pairs);
+    const int output_row = subtile * 16 + read_row;
+    if (output_row < valid_rows) {
+      const int output_col = consumer_id * 32 + read_group * 8;
       const int64_t output_offset =
-          (static_cast<int64_t>(expert) * params.size_m + row_base + local_row) *
-          params.size_n + col_base + local_col;
+          (static_cast<int64_t>(expert) * params.size_m + row_base + output_row) *
+          params.size_n + col_base + output_col;
       *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
     }
   }

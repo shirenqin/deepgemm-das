@@ -235,6 +235,8 @@ def m_grouped_int8_gemm_nt_masked_pair32(
     config: Optional[Dict[str, Any]] = None
 ) -> torch.Tensor:
 
+    # Shared gfx936/gfx938 modes: 1000 BM64, 1001 BM128, 1002 BM256,
+    # 1003 BM128 stable, 1004 BM32 (try_8). Explicit config can select BM32.
     experts = int(a[0].shape[0])
     matrix_a, a_scale = a
     matrix_b, b_scale = b

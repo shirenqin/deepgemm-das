@@ -287,6 +287,7 @@ union union_vec16_dword {
     dword4_t   d4[4];
     vec8_int8  v8[8];
     float      f[16];
+    vec2_fp32  f32x2[8];
 };
 
 
@@ -349,35 +350,45 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     float alpha) {
     static_assert(sizeof(Element_O) == 2,
                   "pair32 WASP currently writes a 2-byte output");
-    const int lane_row = lane_id & 15;
-    const int lane_group = lane_id >> 4;
-    const int col = col_base + consumer_id * GemmTraitsPC::kWaveN
-                  + lane_group * 8;
     (void)M;
     (void)N;
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    // Original owner: lane = row + 16 * eight-column group.
+    // ds_bpermute takes a byte address, not a lane number.
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
 
 #pragma unroll
     for (int m_loop = 0; m_loop < GemmTraitsPC::kBlockM / 16; ++m_loop) {
-        const int row = row_base + m_loop * 16 + lane_row;
         const float row_scale = scale_regs[0].f[m_loop];
         bf16x8_pair_bits out_bits;
         const vec2_fp32 row_alpha = {row_scale * alpha, row_scale * alpha};
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            vec2_fp32 scaled = {
+            // Old v2 accumulators hold alternating columns: gather the pair.
+            const vec2_fp32& acc_pair = vec2_fp32{
                 acc_o[m_loop * 2].f32[r],
                 acc_o[m_loop * 2 + 1].f32[r],
             };
-            const vec2_fp32 col_scale = {
-                scale_regs[1].f[2 * r],
-                scale_regs[1].f[2 * r + 1],
-            };
-            scaled = scaled * row_alpha;
+            const vec2_fp32& col_scale = scale_regs[1].f32x2[r];
+            vec2_fp32 scaled = acc_pair * row_alpha;
             scaled = scaled * col_scale;
             out_bits.pair[r] = DownCastPair_f32_bf16(scaled);
         }
+        // All 64 lanes exchange four packed BF16 pairs within this wave.
+        // Scaling/conversion happen in the original owner before permutation.
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int packed = __builtin_bit_cast(int, out_bits.pair[r]);
+            const int shuffled = __builtin_amdgcn_ds_bpermute(source_byte_index, packed);
+            out_bits.pair[r] = __builtin_bit_cast(vec2_bf16, shuffled);
+        }
+        // lane 0..3 -> row 0, lane 4..7 -> row 1, ...; 8 BF16/lane.
+        const int output_row = row_base + m_loop * 16 + read_row;
+        const int output_col = col_base + consumer_id * GemmTraitsPC::kWaveN
+                             + read_group * 8;
         *reinterpret_cast<bf16x8_bits*>(
-            output + static_cast<int64_t>(row) * ldd + col) = out_bits.u16x8;
+            output + static_cast<int64_t>(output_row) * ldd + output_col) = out_bits.u16x8;
         __builtin_hcu_sched_barrier(0);
     }
 }
@@ -914,8 +925,6 @@ torch::Tensor run(
 
     if (M == 0 || N == 0) return output;
     TORCH_CHECK(K > 0, "WASP pair32 requires K > 0");
-    const dim3 grid(N / GemmTraitsPC::kBlockN,
-                    M / GemmTraitsPC::kBlockM, 1);
     const dim3 block(GemmTraitsPC::kNThreads, 1, 1);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
     int device_id = 0;
@@ -923,7 +932,8 @@ torch::Tensor run(
     TORCH_CHECK(hipGetDevice(&device_id) == hipSuccess &&
                     hipGetDeviceProperties(&properties, device_id) == hipSuccess,
                 "failed to query HIP device properties");
-    const int64_t tasks = static_cast<int64_t>(grid.x) * grid.y;
+    const int64_t tasks = static_cast<int64_t>(N / GemmTraitsPC::kBlockN)
+                        * (M / GemmTraitsPC::kBlockM);
     const unsigned int blocks = static_cast<unsigned int>(
         std::min<int64_t>(tasks, properties.multiProcessorCount));
     hipLaunchKernelGGL((fp8_pair32_wasp_persistent_kernel<bhalf_t>),
