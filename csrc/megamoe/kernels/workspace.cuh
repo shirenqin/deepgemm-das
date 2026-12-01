@@ -61,9 +61,10 @@ struct HCUMegaMoeWorkspace {
         else return num_experts;
     }
 
-    // 16 bytes for grid sync counters: 3 barriers x 1 x uint32_t
-    // (packed count+epoch word), padded to 16 for u64 alignment.
-    static constexpr uint64_t kNumGridSyncBytes = 16;
+    // 32 bytes for grid sync counters & dynamic cursors (16B aligned):
+    //   [0..2]: grid sync counters (packed count+epoch word)
+    //   [3]:    dispatch work-conserving chunk cursor
+    static constexpr uint64_t kNumGridSyncBytes = 32;
     static constexpr uint32_t kNumMaxGridSyncCounters = 3;
 
     __host__ __device__
@@ -146,8 +147,8 @@ struct HCUMegaMoeWorkspace {
         uint64_t n = 0;
         n += kNumGridSyncBytes;                                                // grid sync counters
         n += get_recv_count_bytes();                                            // recv count + sum
-        n += l1_sync_words * sizeof(uint32_t);                                 // l1_arrival_count
-        n += l1_sync_words * (has_l1_ring ? 3 : 0) * sizeof(uint32_t);         // ready/cons/gate
+        n += l1_sync_words * sizeof(uint32_t);                                 // l1_arrival_count / l1_full_count
+        n += l1_sync_words * (has_l1_ring ? 1 : 0) * sizeof(uint32_t);         // l1_empty_count
         n += static_cast<uint64_t>(num_max_pool_blocks) * sizeof(uint64_t);    // l2_arrival_mask
         n += static_cast<uint64_t>(num_max_pool_blocks) * sizeof(int32_t);     // l2_quant_done
         n += static_cast<uint64_t>(num_max_pool_tokens) * sizeof(TokenSrcMetadata); // token_src_metadata
@@ -173,35 +174,35 @@ struct HCUMegaMoeWorkspace {
         return static_cast<uint32_t*>(local_base) + kIndex;
     }
 
+    // Dynamic work-conserving dispatch chunk cursor
+    // (slot 3 inside kNumGridSyncBytes = 32; zeroed on init & cleanup).
+    __device__ uint32_t* get_dispatch_chunk_cursor_ptr() const {
+        return static_cast<uint32_t*>(local_base) + 3;
+    }
+
     // L1 arrival count: [align(num_l1_pool_blocks, 2)] uint32_t — local region.
-    // In ring mode this counts tokens of the in-flight generation; the last
-    // consumer of a generation resets it before publishing the gate.
+    // In ring mode this serves as the monotonic l1_full_count counter.
     __device__ uint32_t* get_l1_arrival_count_ptr(const uint32_t pool_block_idx = 0) const {
         return reinterpret_cast<uint32_t*>(
             static_cast<uint8_t*>(local_base) + kNumGridSyncBytes +
             get_recv_count_bytes()) + pool_block_idx;
     }
 
-    // Ring sync arrays (allocated only when has_l1_ring):
-    //   ready_gen  — last fully produced generation (producer -> consumer)
-    //   cons_units — cumulative consumed L1 tiles (consumer bookkeeping)
-    //   gate_gen   — last freed generation incl. the arrival reset
-    //                (consumer -> producer)
-    __device__ uint32_t* get_l1_ready_gen_ptr(const uint32_t ring_block = 0) const {
+    // Monotonic 2-counter ring sync arrays (allocated when has_l1_ring):
+    //   l1_full_count  — cumulative padded tokens produced (multiple of BLOCK_M per gen)
+    //   l1_empty_count — cumulative L1 N-tiles consumed (kNumL1BlockNs per gen)
+    __device__ uint32_t* get_l1_full_count_ptr(const uint32_t ring_block = 0) const {
+        return get_l1_arrival_count_ptr(ring_block);
+    }
+    __device__ uint32_t* get_l1_empty_count_ptr(const uint32_t ring_block = 0) const {
         return get_l1_arrival_count_ptr(align_u32(num_l1_pool_blocks, 2u)) + ring_block;
-    }
-    __device__ uint32_t* get_l1_cons_units_ptr(const uint32_t ring_block = 0) const {
-        return get_l1_ready_gen_ptr(align_u32(num_l1_pool_blocks, 2u)) + ring_block;
-    }
-    __device__ uint32_t* get_l1_gate_gen_ptr(const uint32_t ring_block = 0) const {
-        return get_l1_cons_units_ptr(align_u32(num_l1_pool_blocks, 2u)) + ring_block;
     }
 
     // L2 arrival mask: [num_max_pool_blocks] uint64_t — local region.
     __device__ uint64_t* get_l2_arrival_mask_ptr(const uint32_t pool_block_idx = 0) const {
         const auto l1_slots = align_u32(num_l1_pool_blocks, 2u);
         const auto base_ptr = get_l1_arrival_count_ptr(
-            l1_slots * (has_l1_ring ? 4 : 1));
+            l1_slots * (has_l1_ring ? 2 : 1));
         return reinterpret_cast<uint64_t*>(base_ptr) + pool_block_idx;
     }
 
