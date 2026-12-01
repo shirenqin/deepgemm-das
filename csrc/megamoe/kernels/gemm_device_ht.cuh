@@ -1523,6 +1523,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         row_scale_cache[m_loc] = row_ok ? matrixA_scale[row] : 0.0f;
     }
     if constexpr (kHalfWavePair) {
+        const bool fast_math_u = __builtin_amdgcn_readfirstlane(
+            static_cast<int>(fast_math)) != 0;
         #pragma unroll
         for (int p = 0; p < kSiluSlots; ++p) {
             const int col_base0 = n_block_start +
@@ -1537,7 +1539,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 const int m_loop = mh * kMHalf + m_loc;
                 if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
                 const float row_scale = row_scale_cache[m_loc];
-                uint64_t sv;
+                float g4[kMmacVgprs], u4[kMmacVgprs];
                 #pragma unroll
                 for (int i = 0; i < kMmacVgprs; ++i) {
                     const float v0 = MmaT::to_float(acc[m_loop][2 * p][i]) * row_scale * c0[i];
@@ -1546,9 +1548,33 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                     const float recv_v = __shfl_xor(send_v, 32);
                     const float g = (lane_group < 2) ? v0 : recv_v;
                     const float u = (lane_group < 2) ? recv_v : v1;
-                    const float s = swiglu_nv(g, u, activation_clamp, fast_math);
-                    part[m_loc] = fmaxf(part[m_loc], fabsf(s));
-                    reinterpret_cast<hip_bfloat16*>(&sv)[i] = hip_bfloat16(s);
+                    g4[i] = fminf(g, activation_clamp);
+                    u4[i] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
+                }
+                // Keep fast_math branch per-row (only 4 floats live across the
+                // diamond, preventing acc/silu_pk register spills) and block
+                // SimplifyCFG from speculatively executing expf() on the hot path.
+                float s4[kMmacVgprs];
+                if (__builtin_expect(fast_math_u, 1)) {
+                    asm volatile("");
+                    #pragma unroll
+                    for (int i = 0; i < kMmacVgprs; ++i) {
+                        const float denom = 1.0f + __expf(-g4[i]);
+                        s4[i] = (g4[i] * __frcp_rn(denom)) * u4[i];
+                    }
+                } else {
+                    asm volatile("");
+                    #pragma unroll
+                    for (int i = 0; i < kMmacVgprs; ++i) {
+                        const float denom = 1.0f + expf(-g4[i]);
+                        s4[i] = (g4[i] / denom) * u4[i];
+                    }
+                }
+                uint64_t sv;
+                #pragma unroll
+                for (int i = 0; i < kMmacVgprs; ++i) {
+                    part[m_loc] = fmaxf(part[m_loc], fabsf(s4[i]));
+                    reinterpret_cast<hip_bfloat16*>(&sv)[i] = hip_bfloat16(s4[i]);
                 }
                 silu_pk[m_loc][p] = sv;
             }
