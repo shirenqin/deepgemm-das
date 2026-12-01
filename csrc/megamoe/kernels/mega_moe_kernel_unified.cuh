@@ -327,12 +327,6 @@ void mega_moe_fp8_kernel_unified(
     // 768/2 = 3 x 128; the 256-wide tail emits one).
     constexpr uint32_t kHTGroupSize =
         (kHTGroupSizeArg != 0) ? kHTGroupSizeArg : (kL1BlockN / 2);
-    // The L2 boundary-ratio table overlays smem_silu_result
-    // (kIntermediateHidden floats); with kHTGroupSize = 128 this is exactly
-    // BLOCK_M * ih/128 == ih for BM128, i.e. full -- guard the equality.
-    static_assert(kLLGemm || (BLOCK_M > 128) ||
-                  (BLOCK_M * (L2_SHAPE_K / kHTGroupSize) <= kIntermediateHidden),
-                  "L2 boundary-ratio table must fit the silu_result SMEM region");
     constexpr uint32_t kL2Groups = L2_SHAPE_K / kHTGroupSize;
     static_assert(kL1BlockN % (kNumMathWarps * 16) == 0,
                   "L1 tile width must divide evenly by the L1 math-warp count * 16");
@@ -505,17 +499,27 @@ void mega_moe_fp8_kernel_unified(
     __shared__ uint32_t smem_count_amax[(BLOCK_M >= 256) ? 2048 : 1];
 
     // SiLU intermediate result buffer (static SMEM, epilogue blocks only)
-    // Fused L1: repurposed as the per-tile L2 boundary-ratio table
-    // [BLOCK_M x kL2Groups] floats. Sized for the larger of the two uses
-    // (BM=128: 128*24*4 = 12KB = 2*3072*2; BM>128 needs more).
-    // BM256 reads boundary ratios straight from GMEM instead, so this is
-    // only a stub there.
+    // Repurposed for: (a) L1 row-amax partials [kNumMathWarps * BLOCK_M] floats
+    // (disjoint from a_lds_ht, saving 1 barrier/tile), and (b) per-tile L2
+    // boundary-ratio table [BLOCK_M x (kL2Groups + 1)] floats (+1 stride avoids
+    // LDS bank conflicts). BM256 reads boundary ratios straight from GMEM.
+    constexpr uint32_t kL2ScaleTableFloats = BLOCK_M * (kL2Groups + 1);
+    constexpr uint32_t kMathAmaxFloats = kNumMathWarps * BLOCK_M;
+    constexpr uint32_t kSiluNeededElems =
+        (kL2ScaleTableFloats > kMathAmaxFloats)
+            ? (kL2ScaleTableFloats * 2) : (kMathAmaxFloats * 2);
     constexpr uint32_t kSiluResultElems =
         kLLGemm ? 16u :
         (BLOCK_M >= 256) ? 16u :
-        ((BLOCK_M * kL2Groups * 2 > 2 * kIntermediateHidden)
-            ? BLOCK_M * kL2Groups * 2 : 2 * kIntermediateHidden);
+        ((kSiluNeededElems > 2 * kIntermediateHidden)
+            ? kSiluNeededElems : 2 * kIntermediateHidden);
     __shared__ __align__(16) hip_bfloat16 smem_silu_result[kSiluResultElems];
+    static_assert(kLLGemm || (BLOCK_M >= 256) ||
+                  (kSiluResultElems * sizeof(hip_bfloat16) >= kL2ScaleTableFloats * sizeof(float)),
+                  "L2 boundary-ratio table must fit smem_silu_result");
+    static_assert(kLLGemm || (BLOCK_M >= 256) ||
+                  (kSiluResultElems * sizeof(hip_bfloat16) >= kMathAmaxFloats * sizeof(float)),
+                  "L1 row-amax partials must fit smem_silu_result");
 
     // Per-expert token counters for the dispatch pull loop.  Live only
     // during the dispatch phase, so the table shares smem_silu_result
@@ -549,31 +553,18 @@ void mega_moe_fp8_kernel_unified(
         kLLGemm ? kBlockMTile * (kIntermediateHidden / kGroupQuantSize + 1) : 1];
 
     // Row-amax partials for the fused L1 SwiGLU+quant epilogue (FP8 path).
-    // For BLOCK_M > 128 this scratch is overlaid on smem_silu_result: the
-    // boundary-ratio table is only written after the whole L1 phase (guarded
-    // by the __syncthreads at the L1/L2 boundary), so the region is dead
-    // while the L1 epilogues run. Saves kNumMathWarps*BLOCK_M*4 bytes.
+    // For HT (BLOCK_M <= 192), amax lives in smem_silu_result (completely
+    // disjoint from a_lds_ht, so no pre-amax LDS drain barrier is needed).
     // BM256 uses smem_count_amax as a [BLOCK_M] atomic-max table (1KB).
-    // amax lives on the (dead) a_lds region whenever it is overlaid --
-    // either because NMATH>8 needs 8KB (NMATH16) or because BM128 runs
-    // the 4-stage pipeline and the extra 4KB would overflow the 64KB
-    // budget.  The device-side WAR barrier before the writes is gated by
-    // the same predicate.
-    // LL instantiations always use a dedicated storage table
-    // (kNumMathWarps*BLOCK_M floats) as in the original split kernel.
-    constexpr bool kAmaxOnALds =
-        (!kLLGemm) && (BLOCK_M <= 128) && (kNumMathWarps > 8 || kAStagesHT > 3);
+    // LL instantiations keep their dedicated storage table.
+    constexpr bool kAmaxOnALds = false;
     __shared__ __align__(16) float smem_math_amax_storage[
-        (!kLLGemm && (BLOCK_M > 128 || kAmaxOnALds)) ? 1 : kNumMathWarps * BLOCK_M];
+        kLLGemm ? (kNumMathWarps * BLOCK_M) : 1];
     float* const smem_math_amax =
         kLLGemm ? smem_math_amax_storage
         : (BLOCK_M >= 256)
             ? reinterpret_cast<float*>(smem_count_amax)
-            : ((BLOCK_M > 128)
-                    ? reinterpret_cast<float*>(smem_silu_result)
-                    : kAmaxOnALds
-                            ? reinterpret_cast<float*>(a_lds_ht)
-                            : smem_math_amax_storage);
+            : reinterpret_cast<float*>(smem_silu_result);
 
     // Subset barrier state for HT GEMM (only kNumMathWarps warps participate)
     __shared__ uint32_t smem_bar_count;
@@ -1427,14 +1418,16 @@ void mega_moe_fp8_kernel_unified(
                     // epilogue drains included).  The fused variant adds one
                     // more (row-amax reduction).
                     constexpr int kL1GemmStageBars = L1_SHAPE_K / BLOCK_K;
-                    // The fused epilogue runs its amax->quant sequence in
-                    // two row-half rounds when BLOCK_M/16 > 4 (BM128), so it
-                    // executes one row-amax barrier per round.  A further +1
-                    // when the amax table overlays a_lds (the epilogue first
-                    // drains pending LDS stage reads with an extra barrier).
-                    constexpr int kEpiRounds = (BLOCK_M / 16 > 4) ? 2 : 1;
-                    constexpr int kL1BarriersPerCall =
-                        kL1GemmStageBars + kEpiRounds + (kAmaxOnALds ? 1 : 0);
+                    constexpr int kMirrorTileFrags = kL1Mixed
+                        ? (kNarrowL1BlockN / (8 * 16))
+                        : (kL1HasTail ? (kL1TailN / (8 * 16))
+                                      : (kL1BlockN / (kNumMathWarps * 16)));
+                    constexpr bool kMirrorHalfWave = ((kMirrorTileFrags % 2) == 0);
+                    constexpr int kEpiRounds = (BLOCK_M / 16 <= 4) ? 1
+                        : (kMirrorHalfWave
+                              ? ((kRegOptTileKernel && (kRegOptMask & 2)) ? 2 : 1)
+                              : ((kRegOptTileKernel && (kRegOptMask & 2)) ? 4 : 2));
+                    constexpr int kL1BarriersPerCall = kL1GemmStageBars + kEpiRounds;
                     for (int i = 0; i < kL1BarriersPerCall; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
                 }
@@ -1682,8 +1675,9 @@ void mega_moe_fp8_kernel_unified(
                 }
                 __syncthreads();
             } else if constexpr (BLOCK_M < 256) {
-                // HT layout: [BLOCK_M x kL2Groups] flat table reusing
-                // smem_silu_result storage.
+                // HT layout: [BLOCK_M x (kL2Groups + 1)] padded table reusing
+                // smem_silu_result storage (+1 stride avoids LDS bank conflicts).
+                constexpr uint32_t kL2ScaleStrideHT = kL2Groups + 1;
                 const float* sf_row_base =
                     slices.l2_sf_buffer.get_data_buffer<float>(0) +
                     static_cast<int64_t>(m_idx) * kL2Groups;
@@ -1695,9 +1689,9 @@ void mega_moe_fp8_kernel_unified(
                     if (row < valid_m) {
                         const float* srow = sf_row_base + row * kL2Groups;
                         v = (g == 0) ? srow[kL2Groups - 1]
-                                     : srow[g - 1] / srow[g];
+                                     : srow[g - 1] * __frcp_rn(srow[g]);
                     }
-                    smem_l2_scale[i] = v;
+                    smem_l2_scale[row * kL2ScaleStrideHT + g] = v;
                 }
                 __syncthreads();
 #ifdef DG_MEGA_W12P_DBG
