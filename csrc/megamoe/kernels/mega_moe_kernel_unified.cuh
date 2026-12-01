@@ -2179,68 +2179,95 @@ void mega_moe_fp8_kernel_unified(
     DG_PHASE(32, 0);
 
     // Combine: y[token] = sum_k(topk_weights[k] * combine[k, token, :])
+    // Explicit global_load_dwordx4 + vmcnt(kNumTopk) 2-stage ping-pong
+    // pipeline eliminates flat_load + vmcnt(0) stalls and streams y via
+    // nontemporal stores to avoid L2 write-allocate traffic.
     {
         constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(hip_bfloat16);
         constexpr uint32_t kNumChunkUint4 = kNumHiddenBytes / 16;
         constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / kWarpSizeLocal;
         constexpr uint32_t kNumBF16PerUint4 = 16 / sizeof(hip_bfloat16);
+        using vec4i = __attribute__((__vector_size__(16))) int32_t;
+
+        auto gload_vec4 = [](uint64_t addr, vec4i& dst) __attribute__((always_inline)) {
+            asm volatile("global_load_dwordx4 %0, %1, off\n\t"
+                         : "=v"(dst)
+                         : "v"(addr));
+        };
+        auto gstore_nt_vec4 = [](uint64_t addr, const vec4i& val) __attribute__((always_inline)) {
+            asm volatile("global_store_dwordx4 %0, %1, off slc\n\t"
+                         :
+                         : "v"(addr), "v"(val));
+        };
 
         for (int token_idx = sm_idx * kNumTotalWarps + static_cast<int>(warp_idx);
              token_idx < num_tokens;
              token_idx += kNumSMs * static_cast<int>(kNumTotalWarps)) {
 
-            // Hoist per-token top-k weights and source pointers out of inner loop.
+            // Hoist per-token top-k weights and base byte addresses.
             float weights[kNumTopk];
-            const int4* src_ptrs[kNumTopk];
+            uint64_t src_addr[kNumTopk];
             #pragma unroll
             for (uint32_t k = 0; k < kNumTopk; ++k) {
                 weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx)[k];
-                src_ptrs[k] = reinterpret_cast<const int4*>(
-                    slices.combine_token_buffer.get_data_buffer(token_idx, k));
+                src_addr[k] = reinterpret_cast<uint64_t>(
+                    slices.combine_token_buffer.get_data_buffer(token_idx, k)) +
+                    static_cast<uint64_t>(lane) * 16ull;
             }
+            const uint64_t dst_addr0 =
+                reinterpret_cast<uint64_t>(y + static_cast<int64_t>(token_idx) * kHidden) +
+                static_cast<uint64_t>(lane) * 16ull;
+            constexpr uint64_t kStepBytes = static_cast<uint64_t>(kWarpSizeLocal) * 16ull;
 
-            auto* dst_base = reinterpret_cast<int4*>(y + token_idx * kHidden);
-
-            int4 vals[kNumTopk];
-            #pragma unroll
-            for (uint32_t k = 0; k < kNumTopk; ++k) {
-                vals[k] = src_ptrs[k][lane];
-            }
-
-            for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
-                int4 vals_next[kNumTopk];
-                if (j + 1 < kNumUint4PerLane) {
-                    #pragma unroll
-                    for (uint32_t k = 0; k < kNumTopk; ++k) {
-                        vals_next[k] = src_ptrs[k][(j + 1) * kWarpSizeLocal + lane];
-                    }
+            auto issue_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
+                const uint64_t off = static_cast<uint64_t>(j_idx) * kStepBytes;
+                #pragma unroll
+                for (uint32_t k = 0; k < kNumTopk; ++k) {
+                    gload_vec4(src_addr[k] + off, buf[k]);
                 }
-
+            };
+            auto accum_and_store = [&](uint32_t j_idx, const vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
                 float acc[kNumBF16PerUint4] = {};
                 #pragma unroll
                 for (uint32_t k = 0; k < kNumTopk; ++k) {
                     const float weight = weights[k];
-                    auto* bf16_vals = reinterpret_cast<const hip_bfloat16*>(&vals[k]);
+                    const auto* bf16_vals = reinterpret_cast<const hip_bfloat16*>(&buf[k]);
                     #pragma unroll
                     for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
                         acc[l] += weight * static_cast<float>(bf16_vals[l]);
                     }
                 }
-
-                int4 out;
+                vec4i out;
                 auto* out_bf16 = reinterpret_cast<hip_bfloat16*>(&out);
                 #pragma unroll
                 for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
                     out_bf16[l] = hip_bfloat16(acc[l]);
                 }
-                dst_base[j * kWarpSizeLocal + lane] = out;
+                gstore_nt_vec4(dst_addr0 + static_cast<uint64_t>(j_idx) * kStepBytes, out);
+            };
 
-                if (j + 1 < kNumUint4PerLane) {
-                    #pragma unroll
-                    for (uint32_t k = 0; k < kNumTopk; ++k) {
-                        vals[k] = vals_next[k];
-                    }
-                }
+            vec4i buf0[kNumTopk], buf1[kNumTopk];
+            issue_loads(0, buf0);
+
+            uint32_t j = 0;
+            for (; j + 2 < kNumUint4PerLane; j += 2) {
+                issue_loads(j + 1, buf1);
+                asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                accum_and_store(j, buf0);
+
+                issue_loads(j + 2, buf0);
+                asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                accum_and_store(j + 1, buf1);
+            }
+            if (j + 1 < kNumUint4PerLane) {
+                issue_loads(j + 1, buf1);
+                asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                accum_and_store(j, buf0);
+                asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                accum_and_store(j + 1, buf1);
+            } else {
+                asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                accum_and_store(j, buf0);
             }
         }
     }
