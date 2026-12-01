@@ -370,6 +370,104 @@ expert_idx, nr,
         }
     }
 
+    // Dynamic work-stealing L1 iteration (HT): all active epilogue SMs pull
+    // monotonic global_tile indices from `cursor`, decoding exact grouped
+    // (m_group, n, m_in_group) coordinates while advancing experts monotonically
+    // in O(1) amortized time.
+    template <typename Func>
+    __device__ void for_each_l1_block_dynamic(uint32_t* cursor,
+                                              uint32_t* smem_tile_id,
+                                              Func&& func) {
+        fetch_expert_recv_count();
+        set_expert_idx(0);
+        next_phase = BlockPhase::Linear1;
+        const uint32_t wave_end = get_wave_expert_end_idx();
+        uint32_t expert_tile_base = 0;
+        while (current_local_expert_idx < wave_end) {
+            if (threadIdx.x == 0) {
+                *smem_tile_id = __hip_atomic_fetch_add(
+                    cursor, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            __syncthreads();
+            const uint32_t global_tile = *smem_tile_id;
+            bool found = false;
+            while (current_local_expert_idx < wave_end) {
+                const uint32_t num_m_blocks = get_current_num_m_blocks();
+                if (num_m_blocks == 0) {
+                    advance_expert_idx();
+                    continue;
+                }
+                const uint32_t total_tiles = num_m_blocks * kNumL1BlockNs;
+                const uint32_t rem_tile = global_tile - expert_tile_base;
+                if (rem_tile < total_tiles) {
+                    if constexpr (BLOCK_M >= 64) {
+                        constexpr uint32_t kGroupM =
+                            (kNumSMs / kNumL1BlockNs >= 1) ? (kNumSMs / kNumL1BlockNs) : 1u;
+                        constexpr uint32_t kGroupTiles = kGroupM * kNumL1BlockNs;
+                        const uint32_t group_id = rem_tile / kGroupTiles;
+                        const uint32_t m_start = group_id * kGroupM;
+                        const uint32_t m_in_group = constexpr_min(kGroupM, num_m_blocks - m_start);
+                        const uint32_t rem = rem_tile - group_id * kGroupTiles;
+                        n_block_idx = rem / m_in_group;
+                        m_block_idx = m_start + (rem - n_block_idx * m_in_group);
+                    } else {
+                        n_block_idx = rem_tile / num_m_blocks;
+                        m_block_idx = rem_tile - n_block_idx * num_m_blocks;
+                    }
+                    found = true;
+                    break;
+                }
+                expert_tile_base += total_tiles;
+                advance_expert_idx();
+            }
+            if (!found)
+                break;
+            func(current_local_expert_idx, kNumL1BlockKs, m_block_idx, n_block_idx);
+        }
+    }
+
+    // Dynamic work-stealing L2 iteration (HT, chunk=1): eliminates dispatch-SM
+    // vs epilogue-SM tail imbalance while keeping consecutive m_blks shared
+    // across SMs so 1.77 MB W2 weight tiles stay resident in L2 cache.
+    template <typename Func>
+    __device__ void for_each_l2_block_dynamic(uint32_t* cursor,
+                                              uint32_t* smem_tile_id,
+                                              Func&& func) {
+        set_expert_idx(0);
+        next_phase = BlockPhase::Linear2;
+        const uint32_t wave_end = get_wave_expert_end_idx();
+        uint32_t expert_tile_base = 0;
+        while (current_local_expert_idx < wave_end) {
+            if (threadIdx.x == 0) {
+                *smem_tile_id = __hip_atomic_fetch_add(
+                    cursor, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            __syncthreads();
+            const uint32_t global_tile = *smem_tile_id;
+            bool found = false;
+            while (current_local_expert_idx < wave_end) {
+                const uint32_t num_m_blocks = get_current_num_m_blocks();
+                if (num_m_blocks == 0) {
+                    advance_expert_idx();
+                    continue;
+                }
+                const uint32_t total_tiles = num_m_blocks * kNumL2BlockNs;
+                const uint32_t rem_tile = global_tile - expert_tile_base;
+                if (rem_tile < total_tiles) {
+                    n_block_idx = rem_tile / num_m_blocks;
+                    m_block_idx = rem_tile - n_block_idx * num_m_blocks;
+                    found = true;
+                    break;
+                }
+                expert_tile_base += total_tiles;
+                advance_expert_idx();
+            }
+            if (!found)
+                break;
+            func(current_local_expert_idx, kNumL2BlockKs, m_block_idx, n_block_idx);
+        }
+    }
+
 #if 0
     // Readiness-aware L2 iteration: defer-and-revisit to eliminate
     // head-of-line blocking. Disabled: 8-card benchmarks showed no

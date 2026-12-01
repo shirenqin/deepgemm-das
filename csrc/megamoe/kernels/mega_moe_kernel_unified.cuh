@@ -575,6 +575,7 @@ void mega_moe_fp8_kernel_unified(
     // Subset barrier state for HT GEMM (only kNumMathWarps warps participate)
     __shared__ uint32_t smem_bar_count;
     __shared__ uint32_t smem_bar_sense;
+    __shared__ uint32_t smem_tile_id;
 
     // Debug: count scatter writes per (token, topk) slot
     // Only for small token counts to avoid flooding
@@ -631,18 +632,16 @@ void mega_moe_fp8_kernel_unified(
     l2_scheduler.block_idx = sm_idx;  // all blocks use their global SM index
 
     // =====================================================================
-    // DISPATCH BLOCKS: all 16 warps do dispatch work
+    // ALL BLOCKS: Dispatch Stage 1 (count+meta push) + barrier + pull counts
+    // Running metadata push & pull_send_count across all kNumSMs removes the
+    // idle crossrole stall on epilogue SMs (~250-330us at 16K).
     // =====================================================================
-    if (is_dispatch_block) {
-        DG_DBUG_PRINTF_IF(thread_idx == 0 && dispatch_sm_idx == 0,
-                          "[DBUG] DSP-SPLIT r=%d entered dispatch, dsms=%u\n",
-                          rank_idx, kNumDispatchSMs);
-
+    {
         auto read_topk_idx = [&](auto process) {
             #pragma unroll
-            for (uint32_t i = (dispatch_sm_idx * kNumTotalWarps + warp_idx) * kNumTokensPerWarp;
+            for (uint32_t i = (sm_idx * kNumTotalWarps + warp_idx) * kNumTokensPerWarp;
                  i < static_cast<uint32_t>(num_tokens);
-                 i += kNumDispatchSMs * kNumTotalWarps * kNumTokensPerWarp) {
+                 i += kNumSMs * kNumTotalWarps * kNumTokensPerWarp) {
                 int expert_idx = -1;
                 if (i + (lane / kNumTopk) < static_cast<uint32_t>(num_tokens) && lane < kNumActivateLanes) {
                     expert_idx = static_cast<int>(
@@ -650,7 +649,6 @@ void mega_moe_fp8_kernel_unified(
                     if (expert_idx >= 0)
                         process(i * kNumTopk + lane, expert_idx);
                 }
-                // __syncwarp();
             }
         };
 
@@ -659,18 +657,22 @@ void mega_moe_fp8_kernel_unified(
             __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
                                    __ATOMIC_RELAXED, __memory_scope_work_group);
         });
-        // __syncwarp();
         __syncthreads();  // replaced sync_dispatch("D#1")
-        DG_PROF_TS(1);  // dsp: t_count_done
+        if (is_dispatch_block) {
+            DG_PROF_TS(1);  // dsp: t_count_done
+        }
         DG_PHASE(2, 0);
 
-        // #Stake out per-expert SM offsets
+        // #Stake out per-expert SM offsets (skip empty experts on non-0 SMs)
         for (uint32_t i = thread_idx; i < ne; i += kNumThreads) {
-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
-            smem_expert_count[i] = static_cast<uint32_t>(
-                __hip_atomic_fetch_add(reinterpret_cast<volatile unsigned long long*>(
-                    workspace.get_expert_send_count_ptr(i)), send_value,
-                    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
+            const uint32_t cnt = smem_expert_count[i];
+            if (cnt != 0u || sm_idx == 0u) {
+                const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(cnt);
+                smem_expert_count[i] = static_cast<uint32_t>(
+                    __hip_atomic_fetch_add(reinterpret_cast<volatile unsigned long long*>(
+                        workspace.get_expert_send_count_ptr(i)), send_value,
+                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
+            }
         }
         __syncthreads();  // replaced sync_dispatch("D#2")
 
@@ -685,75 +687,51 @@ void mega_moe_fp8_kernel_unified(
             *static_cast<uint32_t*>(sym.map(const_cast<uint32_t*>(dst_ptr), dst_rank_idx)) = token_topk_idx;
         });
 
-        // #grid_sync (dispatch blocks only).
-        // Every block drains its OWN remote writes BEFORE the arrival.  The
-        // grid_sync below is agent-scope, so it does not order block 1..N-1's
-        // system-scope stores; without the pre-arrival fence block 0 could
-        // signal rank_barrier while a sibling's src_token_topk_idx pushes are
-        // still in flight and a peer would read stale slots.  Cost is zero:
-        // the fences were already concurrent, and now they overlap the
-        // grid_sync wait instead of running after it.
+        // Drain this block's remote stores BEFORE all-SM grid_sync + rank_barrier.
         __syncthreads();
         __threadfence_system();
         grid_sync(workspace.template get_grid_sync_count_ptr<kSplitDispatchGridSyncIndex>(),
-                  kNumDispatchSMs);
-        // grid_sync only blocks thread0; barrier the whole block so non-zero
-        // threads can't race ahead and read partially-staked send_count below.
+                  kNumSMs);
         __syncthreads();
-        DG_PROF_TS(2);  // dsp: t_meta_done
+        if (is_dispatch_block) {
+            DG_PROF_TS(2);  // dsp: t_meta_done
+        }
         DG_PHASE(3, 0);
 
-        // (removed): recv counts are no longer PUSHED to peer ranks. Peers
-        // pull them from this rank's expert_send_count after the before-pull
-        // barrier (see below), so the count path carries no remote writes —
-        // a dropped remote store/atomic can no longer hang fetch_recv.
-        DG_PROF_TS(3);  // dsp: t_bcast_done
+        if (is_dispatch_block) {
+            DG_PROF_TS(3);  // dsp: t_bcast_done
+        }
         DG_PHASE(4, 0);
 
-        // The grid_sync above (end of the broadcast section) already fences
-        // all dispatch blocks' send_count stakes + remote pushes.
-        // -> sm0 rank_barrier -> grid_sync (dispatch) -> pull counts ->
-        // grid_sync (all).
-        // One rank_barrier per rank: only dispatch block 0 signals/waits.
-        // (All-blocks rank_barrier would pile kNumDispatchSMs arrivals onto
-        // every peer slot -- 36x tag traffic and an all-blocks-of-all-ranks
-        // barrier, much stronger than intended and a known hang amplifier.)
-        if (dispatch_sm_idx == 0) {
+        if (sm_idx == 0) {
             rank_barrier(signal_buffers, rank_idx, nr, kSplitBeforePullBarrierTag);
         }
-        // Hold the other dispatch blocks until block0's cross-rank barrier
-        // completes, then barrier the whole block so no thread reads
-        // pre-barrier peer send_count state.
         grid_sync(workspace.template get_grid_sync_count_ptr<kSplitDispatchGridSyncIndex>(),
-                  kNumDispatchSMs);
+                  kNumSMs);
         __syncthreads();
 
-        // Pull expert counts: remote-read each source rank's
-        // expert_send_count slice for this rank (final after the barrier —
-        // hi32 != 0 once the source rank's dispatch SMs started contributing;
-        // completeness is guaranteed by the rank_barrier ordering, NOT by the
-        // marker value, so peer ranks may launch different dispatch counts)
-        // and locally rebuild this rank's recv_count rows + recv_sum. Entries
-        // are re-read until the marker lands, so a transiently-stale remote
-        // read heals instead of hanging fetch_recv; a permanently-zeroed
-        // source surfaces as a loud spin timeout (DG_HANG_MARK site 9).
-        for (uint32_t src = dispatch_sm_idx;
-             src < nr; src += kNumDispatchSMs) {
-            const auto* src_send = reinterpret_cast<volatile const uint64_t*>(
-                sym.map(const_cast<uint64_t*>(workspace.get_expert_send_count_ptr(
-                            static_cast<uint32_t>(sym.rank_idx) *
-                            epr)),
-                        static_cast<int>(src)));
-            for (uint32_t e = thread_idx;
-                 e < epr;
-                 e += kNumThreads) {
+        // Pull expert counts across all kNumSMs blocks.
+        {
+            const uint32_t total_send_entries = nr * epr;
+            const uint32_t sm_chunk = ceil_div_u32(total_send_entries, kNumSMs);
+            const uint32_t idx_start = sm_idx * sm_chunk;
+            const uint32_t idx_end = constexpr_min(total_send_entries, idx_start + sm_chunk);
+            for (uint32_t idx = idx_start + thread_idx;
+                 idx < idx_end;
+                 idx += kNumThreads) {
+                const uint32_t src = idx / epr;
+                const uint32_t e = idx % epr;
+                const auto* src_send = reinterpret_cast<volatile const uint64_t*>(
+                    sym.map(const_cast<uint64_t*>(workspace.get_expert_send_count_ptr(
+                                static_cast<uint32_t>(sym.rank_idx) * epr + e)),
+                            static_cast<int>(src)));
                 uint64_t ent;
 #if DG_HANG_DIAG
                 const auto t0 = clock64();
                 bool printed = false;
 #endif
                 while (true) {
-                    ent = __hip_atomic_load(src_send + e, __ATOMIC_ACQUIRE,
+                    ent = __hip_atomic_load(src_send, __ATOMIC_ACQUIRE,
                                             __HIP_MEMORY_SCOPE_SYSTEM);
                     if (static_cast<uint32_t>(ent >> 32) != 0)
                         break;
@@ -776,13 +754,6 @@ void mega_moe_fp8_kernel_unified(
                         workspace.get_expert_recv_count_ptr(src, e)),
                     ent & 0xffffffffull, __ATOMIC_RELEASE,
                     __HIP_MEMORY_SCOPE_AGENT);
-                // Add one arrival marker per source rank (not the peer's
-                // own hi32 contribution count) so fetch_expert_recv_count
-                // can expect exactly num_ranks markers regardless of how
-                // many dispatch SMs each peer launched with.
-                // Rank-local now (L2-cached local region) -> agent scope, with
-                // RELEASE so the recv_count store above is visible to the
-                // ACQUIRE spin in fetch_expert_recv_count.
                 __hip_atomic_fetch_add(
                     reinterpret_cast<unsigned long long*>(
                         workspace.get_expert_recv_count_sum_ptr(e)),
@@ -792,9 +763,15 @@ void mega_moe_fp8_kernel_unified(
         }
         __syncthreads();
 
-        // Cross-role sync: dispatch blocks signal "ready to pull" to epilogue blocks
+        // Cross-role sync: all blocks finished pulling send_counts; split roles.
         grid_sync(workspace.template get_grid_sync_count_ptr<kSplitCrossRoleGridSyncIndex>(), kNumSMs);
         __syncthreads();
+    }
+
+    // =====================================================================
+    // DISPATCH BLOCKS: O2b/O5 chunk pull of FP8 tokens
+    // =====================================================================
+    if (is_dispatch_block) {
         DG_PROF_TS(4);  // dsp: t_pull_start
         DG_PHASE(5, 0);
 
@@ -1037,12 +1014,9 @@ void mega_moe_fp8_kernel_unified(
 #endif
     }
     // =====================================================================
-    // EPILOGUE BLOCKS: wait for dispatch, then do L1 GEMM
+    // EPILOGUE BLOCKS: L1 GEMM
     // =====================================================================
     if (!is_dispatch_block) {
-        // Cross-role sync: wait for dispatch blocks to finish broadcast + rank_barrier
-        grid_sync(workspace.template get_grid_sync_count_ptr<kSplitCrossRoleGridSyncIndex>(), kNumSMs);
-        __syncthreads();  // grid_sync is thread0-only; hold all threads until done
         DG_PROF_TS(1);  // epi: t_crossrole_done
         DG_PHASE(10, 0);
 
@@ -1060,10 +1034,10 @@ void mega_moe_fp8_kernel_unified(
         uint32_t prof_l1_tiles = 0;
 #endif
 
-        // L1 GEMM only (epilogue blocks). L2 will be done by ALL blocks.
-        scheduler.for_each_l1_block([&](uint32_t expert_idx,
-                                         uint32_t num_k_blocks,
-                                         uint32_t m_blk, uint32_t n_blk) {
+        // L1 GEMM only (epilogue blocks). Dynamic work-stealing for HT.
+        auto run_l1_tile = [&](uint32_t expert_idx,
+                               uint32_t num_k_blocks,
+                               uint32_t m_blk, uint32_t n_blk) {
             const uint32_t valid_m = scheduler.get_valid_m();
             const uint32_t pool_block_idx = broadcast_lane0(
                 scheduler.get_current_pool_block_offset() + m_blk);
@@ -1469,7 +1443,13 @@ void mega_moe_fp8_kernel_unified(
                         __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
             }
-        });
+        };
+        if constexpr (kLLGemm) {
+            scheduler.for_each_l1_block(run_l1_tile);
+        } else {
+            scheduler.for_each_l1_block_dynamic(
+                workspace.get_l1_tile_cursor_ptr(), &smem_tile_id, run_l1_tile);
+        }
         __syncthreads();  // L1 done for this epilogue block
         DG_PROF_TS(2);  // epi: t_l1_done
         DG_PHASE(12, 0);
@@ -1489,7 +1469,8 @@ void mega_moe_fp8_kernel_unified(
     // =====================================================================
     {
         // Both dispatch and epilogue blocks already fetched recv counts into
-        // `scheduler` — copy its per-lane register cache directly (zero memory traffic).
+        // `scheduler` (dispatch at L809, epilogue via for_each_l1_block) —
+        // copy its per-lane register cache directly (zero memory traffic).
         l2_scheduler.copy_expert_counts_from(scheduler);
 
         // Subset barrier state is only used by BM256 HT GEMM.
@@ -1567,10 +1548,10 @@ void mega_moe_fp8_kernel_unified(
             }
         };
 
-        // L2 GEMM: SiLU+quant + L2 GEMM + scatter
-        l2_scheduler.for_each_l2_block([&](uint32_t expert_idx,
-                                            uint32_t num_k_blocks,
-                                            uint32_t m_blk, uint32_t n_blk) {
+        // L2 GEMM: SiLU+quant + L2 GEMM + scatter (dynamic work-stealing for HT)
+        auto run_l2_tile = [&](uint32_t expert_idx,
+                               uint32_t num_k_blocks,
+                               uint32_t m_blk, uint32_t n_blk) {
             const uint32_t valid_m = l2_scheduler.get_valid_m();
             const uint32_t pool_block_idx = broadcast_lane0(
                 l2_scheduler.get_current_pool_block_offset() + m_blk);
@@ -1958,7 +1939,13 @@ void mega_moe_fp8_kernel_unified(
                 ++prof_l2_tiles;
             }
 #endif
-        });
+        };
+        if constexpr (kLLGemm) {
+            l2_scheduler.for_each_l2_block(run_l2_tile);
+        } else {
+            l2_scheduler.for_each_l2_block_dynamic(
+                workspace.get_l2_tile_cursor_ptr(), &smem_tile_id, run_l2_tile);
+        }
 
         __syncthreads();  // all blocks done with L2
         DG_PROF_TS(12);  // t_l2_done
@@ -2076,6 +2063,8 @@ void mega_moe_fp8_kernel_unified(
             }
             if (sm_idx == 0 && thread_idx == 0) {
                 *workspace.get_dispatch_chunk_cursor_ptr() = 0u;
+                *workspace.get_l1_tile_cursor_ptr() = 0u;
+                *workspace.get_l2_tile_cursor_ptr() = 0u;
             }
         }
     }
@@ -2119,24 +2108,38 @@ void mega_moe_fp8_kernel_unified(
              token_idx < num_tokens;
              token_idx += kNumSMs * static_cast<int>(kNumTotalWarps)) {
 
-            // Hoist per-token top-k weights out of the inner loop (LL already does this)
+            // Hoist per-token top-k weights and source pointers out of inner loop.
             float weights[kNumTopk];
+            const int4* src_ptrs[kNumTopk];
             #pragma unroll
             for (uint32_t k = 0; k < kNumTopk; ++k) {
                 weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx)[k];
+                src_ptrs[k] = reinterpret_cast<const int4*>(
+                    slices.combine_token_buffer.get_data_buffer(token_idx, k));
             }
 
             auto* dst_base = reinterpret_cast<int4*>(y + token_idx * kHidden);
 
-            for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
-                float acc[kNumBF16PerUint4] = {};
+            int4 vals[kNumTopk];
+            #pragma unroll
+            for (uint32_t k = 0; k < kNumTopk; ++k) {
+                vals[k] = src_ptrs[k][lane];
+            }
 
+            for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
+                int4 vals_next[kNumTopk];
+                if (j + 1 < kNumUint4PerLane) {
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k) {
+                        vals_next[k] = src_ptrs[k][(j + 1) * kWarpSizeLocal + lane];
+                    }
+                }
+
+                float acc[kNumBF16PerUint4] = {};
+                #pragma unroll
                 for (uint32_t k = 0; k < kNumTopk; ++k) {
                     const float weight = weights[k];
-                    const auto* src = reinterpret_cast<const int4*>(
-                        slices.combine_token_buffer.get_data_buffer(token_idx, k));
-                    int4 val = src[j * kWarpSizeLocal + lane];
-                    auto* bf16_vals = reinterpret_cast<const hip_bfloat16*>(&val);
+                    auto* bf16_vals = reinterpret_cast<const hip_bfloat16*>(&vals[k]);
                     #pragma unroll
                     for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
                         acc[l] += weight * static_cast<float>(bf16_vals[l]);
@@ -2150,6 +2153,13 @@ void mega_moe_fp8_kernel_unified(
                     out_bf16[l] = hip_bfloat16(acc[l]);
                 }
                 dst_base[j * kWarpSizeLocal + lane] = out;
+
+                if (j + 1 < kNumUint4PerLane) {
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k) {
+                        vals[k] = vals_next[k];
+                    }
+                }
             }
         }
     }

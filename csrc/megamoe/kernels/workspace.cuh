@@ -61,9 +61,11 @@ struct HCUMegaMoeWorkspace {
         else return num_experts;
     }
 
-    // 32 bytes for grid sync counters & dynamic cursors (16B aligned):
+    // 32 bytes for grid sync counters & dynamic work-stealing cursors (16B aligned):
     //   [0..2]: grid sync counters (packed count+epoch word)
     //   [3]:    dispatch work-conserving chunk cursor
+    //   [4]:    L1 dynamic tile cursor
+    //   [5]:    L2 dynamic tile cursor
     static constexpr uint64_t kNumGridSyncBytes = 32;
     static constexpr uint32_t kNumMaxGridSyncCounters = 3;
 
@@ -174,10 +176,16 @@ struct HCUMegaMoeWorkspace {
         return static_cast<uint32_t*>(local_base) + kIndex;
     }
 
-    // Dynamic work-conserving dispatch chunk cursor
-    // (slot 3 inside kNumGridSyncBytes = 32; zeroed on init & cleanup).
+    // Dynamic work-conserving dispatch chunk cursor + L1/L2 tile cursors
+    // (slots 3..5 inside kNumGridSyncBytes = 32; zeroed on init & cleanup).
     __device__ uint32_t* get_dispatch_chunk_cursor_ptr() const {
         return static_cast<uint32_t*>(local_base) + 3;
+    }
+    __device__ uint32_t* get_l1_tile_cursor_ptr() const {
+        return static_cast<uint32_t*>(local_base) + 4;
+    }
+    __device__ uint32_t* get_l2_tile_cursor_ptr() const {
+        return static_cast<uint32_t*>(local_base) + 5;
     }
 
     // L1 arrival count: [align(num_l1_pool_blocks, 2)] uint32_t — local region.
