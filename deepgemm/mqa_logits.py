@@ -56,8 +56,6 @@ def _tuple_mqa_logits(
     cu_seq_len_k_end: Tensor,
     max_seqlen_k: int,
     schedule_meta: None = None,
-    *,
-    clean_logits: bool = False,
 ) -> Tensor:
     if schedule_meta is not None:
         raise NotImplementedError("schedule_meta is unsupported by the non-paged MQA backend")
@@ -128,8 +126,6 @@ def mqa_logits(
     cu_seq_len_k_end: Tensor,
     max_seqlen_k: int,
     schedule_meta: None = None,
-    *,
-    clean_logits: bool = False,
 ) -> Tensor: ...
 
 
@@ -152,7 +148,6 @@ def mqa_logits(*args, **kwargs) -> Tensor:
     every window. Only the valid prefix of each window is defined; the remaining
     columns are uninitialized. Downstream top-k must respect per-row valid
     lengths and the output stride, or mask the tail before sorting all W columns.
-    clean_logits is accepted and ignored for tuples.
 
     For FP4, pass BF16 Q [M,H,128], E2M1 K packed into int8 [N,64],
     and int32 [N] scales containing four UE8M0 bytes per key. FP4 requires

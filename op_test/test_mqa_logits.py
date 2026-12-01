@@ -341,5 +341,43 @@ def test_nonfinite_semantics(fmt, negative_nan):
     report_case("nonfinite", fmt, "compact", (2, 65, 8), negative_nan=negative_nan)
 
 
+@pytest.mark.parametrize("clean_logits", (False, True))
+def test_tuple_rejects_clean_logits(clean_logits):
+    """The compact tuple API has no cleanup flag, matching the upstream signature."""
+    from deepgemm import mqa_logits
+    inputs, _, _ = make_inputs(1, 65, 8, "bf16")
+    q, k, weights, _ = inputs
+    ks = torch.zeros(1, device="cuda", dtype=torch.int32)
+    ke = torch.full_like(ks, 65)
+    with pytest.raises(TypeError, match="unexpected keyword argument 'clean_logits'"):
+        mqa_logits(q=(q, None), kv=(k, None), weights=weights,
+                   cu_seq_len_k_start=ks, cu_seq_len_k_end=ke,
+                   max_seqlen_k=65, clean_logits=clean_logits)
+
+
+@pytest.mark.parametrize("clean_logit", (False, True))
+def test_dense_legacy_clean_logit_and_output_buffer(clean_logit):
+    """Legacy positional dense calls keep their cleanup flag and caller-owned output."""
+    from deepgemm import mqa_logits
+    m, n, h = 33, 257, 8
+    inputs, _, simulated = make_inputs(m, n, h, "bf16")
+    q, k, weights, _ = inputs
+    rows = torch.arange(m, device="cuda", dtype=torch.int32)
+    ks, ke = 1 + rows % 7, n - rows % 11
+    ke[0] = ks[0]
+    guarded = torch.full((m + 2, n + 9), 1234., device="cuda")
+    out = guarded[1:m + 1, 1:n + 1]
+    actual = mqa_logits(q, k, weights, ks, ke, None, clean_logit, out)
+    assert actual.data_ptr() == out.data_ptr() and actual.stride() == out.stride()
+    expected = ref_mqa_logits(*simulated, ks, ke)
+    columns = torch.arange(n, device="cuda")[None, :]
+    valid = (columns >= ks[:, None]) & (columns < ke[:, None])
+    torch.testing.assert_close(actual[valid], expected[valid], rtol=2e-5, atol=1e-4)
+    if clean_logit:
+        assert torch.isneginf(actual[~valid]).all()
+    assert (guarded[0] == 1234).all() and (guarded[-1] == 1234).all()
+    assert (guarded[:, 0] == 1234).all() and (guarded[:, n + 1:] == 1234).all()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *os.sys.argv[1:]]))

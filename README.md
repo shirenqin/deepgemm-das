@@ -79,6 +79,7 @@ compact = mqa_logits(
 完整输出可通过 `D_out` 复用输出内存，`clean_logit=False` 时只保证窗口内的结果有效。
 压缩输出由库分配，行跨度向上对齐到 256 个 FP32 元素，调用方须保证 `W` 覆盖每行窗口长度。
 所有 dtype 的压缩输出仅保证有效前缀，窗口外区域不做填充，内容未指定。
+tuple 接口不提供 `clean_logits` 或 `D_out`；`schedule_meta` 仅支持 `None`。
 下游 `topk` 须遵守每行有效长度和实际行步长；对整个 `[M,W]` 排序前须先掩码无效尾部。
 FP4 使用 `q=(BF16_Q, None)`、`kv=(packed_K, packed_scales)`，其中 K 存为 int8 `[N,64]`。
 完整参数、存储约束和 FP4 示例见 [API 文档](<doc/deepgemm API 接口文档.md#mqa_logits>)。

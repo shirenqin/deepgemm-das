@@ -783,7 +783,7 @@ logits = deepgemm.mqa_logits(
 - 返回 FP32 `[M, W]`，行步长为 `ceil(W/256)*256` 个元素，因此返回值可能不连续。
 - 令 `L[m]=max(e[m]-s[m], 0)`，第 `m` 行的第 `j` 列对应原始 KV 位置 `s[m]+j`；仅 `0 <= j < L[m]` 的前缀有效。
 - 调用方必须保证 `W >= L[m]` 对所有行成立。接口不会在主机端读取窗口来检查容量，Graph 回放时也须满足该约束。
-- BF16、INT8、FP8 和 packed FP4 compact 输出由算子分配，有效前缀后的区域不做填充，内容未指定。`clean_logits` 接受但忽略，`D_out` 只适用于 dense。
+- BF16、INT8、FP8 和 packed FP4 compact 输出由算子分配，有效前缀后的区域不做填充，内容未指定。tuple 接口不接受 `clean_logits`，`D_out` 只适用于 dense。
 - 下游 `topk` 须按各行有效长度 `L[m]` 读取前缀并使用实际行步长；不能直接对包含未初始化尾部的整个 `[M,W]` 调用 `torch.topk`。若需要对全宽排序，调用方应先把无效尾部掩码为 `-inf`。
 - BF16 的完整输出及压缩输出均使用固定 32×256 tile，仅按尾块与写回模式特化。INT8 和 FP8 的完整输出及压缩输出均使用 64×256 tile，按输入和输出模式选择尾块和写回特化。
 
@@ -825,7 +825,7 @@ logits = deepgemm.mqa_logits(
 - `Q`：连续 BF16 `[T,H,128]`；`packed_K`：连续 int8 `[L,64]`，每个字节按低、高 nibble 存储两个 E2M1 元素。Q/K 指针须 4 字节对齐。
 - `packed_scales`：连续 int32 `[L]`，每个元素包含四个 UE8M0 scale 字节，每个 scale 对应 32 个 K 元素。Weights 为连续 FP32 `[T,H]`。
 - `ks/ke`：同设备连续 int32 `[T]`。调用方保证 `0 <= ks <= ke <= L` 且 `ke-ks <= W`。第 `j` 列对应 `ks[row]+j`，仅窗口内的有效前缀有定义。
-- `W` 是第六个位置参数，支持 `[1,INT32_MAX]` 内的非 bool 整数。输出为 FP32 `[T,W]`，行步长为 `align(W,256)`；也支持奇数 W。tuple 的 `clean_logits` 默认为 False，接受但忽略；`schedule_meta` 仅支持 None。
+- `W` 是第六个位置参数，支持 `[1,INT32_MAX]` 内的非 bool 整数。输出为 FP32 `[T,W]`，行步长为 `align(W,256)`；也支持奇数 W。tuple 接口不提供 `clean_logits` 或 `D_out`；`schedule_meta` 仅支持 None。
 - 支持 gfx936/gfx938、当前 stream 与 Graph capture/replay。Q 须为 BF16。
 
 FP4 编译单元沿用公共的 `-mllvm -support-768-vgprs=true` 编译参数。构建入口优先选择 AICC，可显式指定：
