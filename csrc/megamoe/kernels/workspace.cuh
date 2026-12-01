@@ -61,13 +61,14 @@ struct HCUMegaMoeWorkspace {
         else return num_experts;
     }
 
-    // 32 bytes for grid sync counters & dynamic work-stealing cursors (16B aligned):
-    //   [0..2]: grid sync counters (packed count+epoch word)
-    //   [3]:    dispatch work-conserving chunk cursor
-    //   [4]:    L1 dynamic tile cursor
-    //   [5]:    L2 dynamic tile cursor
-    static constexpr uint64_t kNumGridSyncBytes = 32;
+    // 6 x 128B cache-line isolated atomic slots in local_base (768B total):
+    //   slot 0..2: grid sync counters (packed count+epoch word)
+    //   slot 3:    dispatch work-conserving chunk cursor
+    //   slot 4:    L1 dynamic tile cursor
+    //   slot 5:    L2 dynamic tile cursor
+    static constexpr uint32_t kAtomicSlotStrideU32 = 32;  // 128 bytes
     static constexpr uint32_t kNumMaxGridSyncCounters = 3;
+    static constexpr uint64_t kNumGridSyncBytes = 6 * kAtomicSlotStrideU32 * sizeof(uint32_t);
 
     __host__ __device__
     HCUMegaMoeWorkspace(void* base,
@@ -168,24 +169,24 @@ struct HCUMegaMoeWorkspace {
     }
 
     // Grid sync counters: each barrier uses 1 x uint32_t packed
-    // count+epoch word (low 16 bits = arrivals, high 16 bits = epoch).
-    // Local region offset 0.
+    // count+epoch word (low 16 bits = arrivals, high 16 bits = epoch),
+    // isolated onto its own 128B cache line at local_base offset 0..383.
     template <uint32_t kIndex = 0>
     __device__ uint32_t* get_grid_sync_count_ptr() const {
         static_assert(kIndex < kNumMaxGridSyncCounters, "Grid sync index out of bounds");
-        return static_cast<uint32_t*>(local_base) + kIndex;
+        return static_cast<uint32_t*>(local_base) + kIndex * kAtomicSlotStrideU32;
     }
 
     // Dynamic work-conserving dispatch chunk cursor + L1/L2 tile cursors
-    // (slots 3..5 inside kNumGridSyncBytes = 32; zeroed on init & cleanup).
+    // (cache-line isolated slots 3..5 inside kNumGridSyncBytes; zeroed on init & cleanup).
     __device__ uint32_t* get_dispatch_chunk_cursor_ptr() const {
-        return static_cast<uint32_t*>(local_base) + 3;
+        return static_cast<uint32_t*>(local_base) + 3 * kAtomicSlotStrideU32;
     }
     __device__ uint32_t* get_l1_tile_cursor_ptr() const {
-        return static_cast<uint32_t*>(local_base) + 4;
+        return static_cast<uint32_t*>(local_base) + 4 * kAtomicSlotStrideU32;
     }
     __device__ uint32_t* get_l2_tile_cursor_ptr() const {
-        return static_cast<uint32_t*>(local_base) + 5;
+        return static_cast<uint32_t*>(local_base) + 5 * kAtomicSlotStrideU32;
     }
 
     // L1 arrival count: [align(num_l1_pool_blocks, 2)] uint32_t — local region.
