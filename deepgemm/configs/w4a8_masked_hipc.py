@@ -68,12 +68,8 @@ def _config_file_candidates(
     cu_candidates = ()
     if num_cus is not None and num_cus > 0:
         cu_candidates = tuple(f"{os.path.splitext(path)[0]}_CU{num_cus}.json" for path in arch_candidates)
-    return (
-        *cu_candidates,
-        *arch_candidates,
-        os.path.join(_configs_dir(), f"DEEPGEMM_W4A8_MASKED_HIPC_N{n}_K{k}.json"),
-        os.path.join(_configs_dir(), "DEEPGEMM_W4A8_MASKED_HIPC_DEFAULT.json"),
-    )
+        return cu_candidates
+    return arch_candidates
 
 
 @lru_cache(maxsize=256)

@@ -10,6 +10,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <type_traits>
 #include <c10/core/DeviceGuard.h>
 
 #include <cstdint>
@@ -68,29 +69,41 @@ struct Params {
     bool enable_overlap;
 };
 
+template <typename T>
+__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
+    static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
+    T result;
+    asm volatile(
+        "ds_bpermute_b32 %0, %1, %2\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : "=v"(result)
+        : "v"(source_byte_index), "v"(value));
+    return result;
+}
+
 __device__ __forceinline__ void block_barrier() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_barrier\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_global() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lds() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 template <int Pending>
 __device__ __forceinline__ void wait_lds_pending() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(Pending) : "memory");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
@@ -121,13 +134,21 @@ __device__ __forceinline__ void load_a_stage(
     if (row >= valid_rows) return;
     const uint32_t lds_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared))
         + stage_offset + row * kBlockK;
+    // nm_filter counts invalid trailing rows in each 16-row load.
+    // Preserve cache_swizzle_enable and every other descriptor field.
+    uint32x4 filtered_resource = resource;
+    const uint32_t descriptor_flags = resource[3] & ~0x0000ff00u;
+    const uint32_t nm_filter0 = static_cast<uint32_t>(max(0, min(16, row + 16 - valid_rows)));
+    filtered_resource[3] = descriptor_flags | (nm_filter0 << 8);
     const uint32_t soffset0 = lds_base | 0x80000000u;
     asm volatile("matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n"
-                 :: "s"(resource), "s"(soffset0) : "memory");
+                 :: "s"(filtered_resource), "s"(soffset0) : "memory");
     if (row + 16 < valid_rows) {
+        const uint32_t nm_filter1 = static_cast<uint32_t>(max(0, min(16, row + 32 - valid_rows)));
+        filtered_resource[3] = descriptor_flags | (nm_filter1 << 8);
         const uint32_t soffset1 = (lds_base + 16 * kBlockK) | 0x80000000u;
         asm volatile("matrix_load_128x16_b8 %0, %1, moffset:16 t lds\n"
-                     :: "s"(resource), "s"(soffset1) : "memory");
+                     :: "s"(filtered_resource), "s"(soffset1) : "memory");
     }
 }
 
@@ -277,12 +298,65 @@ __device__ __forceinline__ uint16_t bf16_bits(float value) {
     return static_cast<uint16_t>(converted.bits >> 16);
 }
 
+// Scale and convert in accumulator-owner lanes, then permute for contiguous stores.
+// Every lane participates in the exchange; only valid destination rows are stored.
+template <int kActiveM>
+__device__ __forceinline__ void pair32_writeback_bf16(
+    const Params& params, int expert, int row_base, int col_base,
+    int valid_rows, int consumer_id, int lane_id,
+    const floatx4 (&accumulators)[kMSubtiles][2], const float* scales) {
+    const int row_in_tile = lane_id & 15;
+    const int col_group = lane_id >> 4;
+    const int local_col = consumer_id * 32 + col_group * 8;
+    float weight_scales[8];
+    #pragma unroll
+    for (int column = 0; column < 8; ++column) {
+        weight_scales[column] = scales[kBlockM + local_col + column];
+    }
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
+    #pragma unroll
+    for (int subtile = 0; subtile < kActiveM; ++subtile) {
+        const int local_row = subtile * 16 + row_in_tile;
+        bf16x8 result = {};
+        if (local_row < valid_rows) {
+            const float row_scale = scales[local_row];
+            #pragma unroll
+            for (int column = 0; column < 4; ++column) {
+                result[column * 2] = bf16_bits(
+                    accumulators[subtile][0][column] * row_scale * weight_scales[column * 2]);
+                result[column * 2 + 1] = bf16_bits(
+                    accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1]);
+            }
+        }
+        // All 64 lanes participate, including zero-filled masked source rows.
+        // Keep the exchange outside the valid-row branch; index is in bytes.
+        #pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const uint32_t packed = static_cast<uint32_t>(result[pair * 2])
+                                  | (static_cast<uint32_t>(result[pair * 2 + 1]) << 16);
+            const uint32_t shuffled = ds_bpermute(source_byte_index, packed);
+            result[pair * 2] = static_cast<uint16_t>(shuffled);
+            result[pair * 2 + 1] = static_cast<uint16_t>(shuffled >> 16);
+        }
+        // lane 0..3 -> first row, lane 4..7 -> second row; eight BF16 per lane.
+        const int output_local_row = subtile * 16 + read_row;
+        if (output_local_row < valid_rows) {
+            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m
+                                     + row_base + output_local_row;
+            const int64_t offset = output_row * params.size_n + col_base
+                                 + consumer_id * 32 + read_group * 8;
+            *reinterpret_cast<bf16x8*>(params.output + offset) = result;
+        }
+    }
+
+}
+
 template <int kActiveM>
 __device__ __forceinline__ void consumer_body(
     const Params& params, int8_t* shared, int expert, int row_base,
     int col_base, int valid_m, int consumer_id, int lane_id) {
-    const int row_in_tile = lane_id & 15;
-    const int col_group = lane_id >> 4;
     const int stage_count = static_cast<uint32_t>(params.size_k) / kBlockK;
     const int valid_rows = min(kBlockM, valid_m - row_base);
     floatx4 accumulators[kMSubtiles][2] = {};
@@ -299,9 +373,9 @@ __device__ __forceinline__ void consumer_body(
     const uint64_t initial_a_address = reinterpret_cast<uint64_t>(a_base)
         + static_cast<uint64_t>(consumer_id * kProducerRows) * params.size_k;
     uint32x4 a_resource{
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(initial_a_address))),
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(initial_a_address >> 32))),
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(params.size_k))), 1u << 16};
+        static_cast<uint32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(initial_a_address))),
+        static_cast<uint32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(initial_a_address >> 32))),
+        static_cast<uint32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(params.size_k))), 1u << 16};
     auto load_next_a = [&](int stage) {
         if (consumer_id * kProducerRows < valid_rows) {
             load_a_stage(shared, a_resource, consumer_id, stage, valid_rows);
@@ -363,45 +437,22 @@ __device__ __forceinline__ void consumer_body(
     block_barrier();
     const float* scales = reinterpret_cast<const float*>(
         shared + (stage_count & 1) * kAStageBytes);
-    const int local_col = consumer_id * 32 + col_group * 8;
-    float weight_scales[8];
-    #pragma unroll
-    for (int column = 0; column < 8; ++column) {
-        weight_scales[column] = scales[kBlockM + local_col + column];
-    }
-    #pragma unroll
-    for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
-        const int local_row = subtile * 16 + row_in_tile;
-        if (local_row < valid_rows) {
-            const float row_scale = scales[local_row];
-            bf16x8 result;
-            #pragma unroll
-            for (int column = 0; column < 4; ++column) {
-                result[column * 2] = bf16_bits(
-                    accumulators[subtile][0][column] *
-                    row_scale * weight_scales[column * 2]);
-                result[column * 2 + 1] = bf16_bits(
-                    accumulators[subtile][1][column] *
-                    row_scale * weight_scales[column * 2 + 1]);
-            }
-            const int64_t output_offset =
-                (static_cast<int64_t>(expert) * params.size_m + row_base + local_row) *
-                params.size_n + col_base + local_col;
-            *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
-        }
-    }
+    pair32_writeback_bf16<kActiveM>(
+        params, expert, row_base, col_base, valid_rows,
+        consumer_id, lane_id, accumulators, scales);
+
 }
 
 __global__ __launch_bounds__(kThreads, 1)
 void w8a8_fp8_masked_cooperative_bm128_persistent(Params params) {
     extern __shared__ int8_t shared[];
-    const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
+    const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / kWaveSize);
     const int lane_id = threadIdx.x & (kWaveSize - 1);
     int task_id = blockIdx.x;
     int expert_task_begin = 0;
     const int n_tiles = static_cast<uint32_t>(params.size_n) / kBlockN;
     for (int expert = 0; expert < params.experts; ++expert) {
-        int valid_m = __builtin_amdgcn_readfirstlane(params.masked_m[expert]);
+        int valid_m = __builtin_hcu_readfirstlane(params.masked_m[expert]);
         valid_m = max(0, min(valid_m, params.size_m));
         const int m_tiles = valid_m / kBlockM + (valid_m % kBlockM != 0);
         const int expert_task_end = expert_task_begin + m_tiles * n_tiles;

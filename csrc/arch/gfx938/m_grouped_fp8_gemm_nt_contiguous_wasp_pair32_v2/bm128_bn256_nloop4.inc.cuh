@@ -80,6 +80,18 @@ struct GemmTraitsPC {
 };
 
 
+template <typename T>
+__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
+    static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
+    T result;
+    asm volatile(
+        "ds_bpermute_b32 %0, %1, %2\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : "=v"(result)
+        : "v"(source_byte_index), "v"(value));
+    return result;
+}
+
 __device__ constexpr int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
 __device__ __forceinline__ int pair32_lane_id_after_vgpr_resize() {
@@ -117,13 +129,6 @@ __forceinline__ __device__ void wait_lds_data_arrived(int wait_count = 0) {
 }
 
 
-template<int PRIO>
-__forceinline__ __device__ void set_prio() {
-    static_assert(PRIO >= 0 && PRIO <= 3, "s_setprio operand must be 0..3");
-    __builtin_hcu_sched_barrier(0);
-    asm volatile("s_setprio %0" :: "n"(PRIO));
-    __builtin_hcu_sched_barrier(0);
-}
 
 }
 
@@ -169,105 +174,18 @@ __device__ __forceinline__ buffer_rsrc_t make_buffer_rsrc(const void* ptr, int s
 }
 
 
-__device__ __forceinline__ void buffer_load_dwordx4_x8_to_lds(
-    buffer_rsrc_t rsrc,
-    uint32_t voff0, uint32_t voff1, uint32_t voff2, uint32_t voff3,
-    uint32_t voff4, uint32_t voff5, uint32_t voff6, uint32_t voff7,
-    uint32_t lds_m0, uint32_t s_col_base) {
-    asm volatile(
-        "s_mov_b32 m0, %8\n\t"
-        "buffer_load_dwordx4 %0, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %1, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %2, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %3, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %4, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %5, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %6, %9, %10 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %7, %9, %10 offen lds\n"
-        :
-        : "v"(voff0), "v"(voff1), "v"(voff2), "v"(voff3),
-          "v"(voff4), "v"(voff5), "v"(voff6), "v"(voff7),
-          "s"(lds_m0), "s"(rsrc), "s"(s_col_base)
-        : "memory", "m0");
-}
 
 
-__device__ __forceinline__ void buffer_load_dwordx4_x8_to_lds_soff(
-    buffer_rsrc_t rsrc,
-    uint32_t voff,
-    uint32_t lds_m0,
-    uint32_t s_soff0, uint32_t s_soff1, uint32_t s_soff2, uint32_t s_soff3,
-    uint32_t s_soff4, uint32_t s_soff5, uint32_t s_soff6, uint32_t s_soff7) {
-    asm volatile(
-        "s_mov_b32 m0, %1\n\t"
-        "buffer_load_dwordx4 %0, %2, %3 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %0, %2, %4 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %0, %2, %5 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %0, %2, %6 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %0, %2, %7 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %0, %2, %8 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %0, %2, %9 offen lds\n\t"
-        "s_add_u32 m0, m0, 0x400\n\t"
-        "buffer_load_dwordx4 %0, %2, %10 offen lds\n"
-        :
-        : "v"(voff), "s"(lds_m0), "s"(rsrc),
-          "s"(s_soff0), "s"(s_soff1), "s"(s_soff2), "s"(s_soff3),
-          "s"(s_soff4), "s"(s_soff5), "s"(s_soff6), "s"(s_soff7)
-        : "memory", "m0");
-}
 
 
-__forceinline__ __device__ void buffer_load_i32x4_pair32(
-    const char* base, dword4_t& value, int byte_offset) {
-    __builtin_hcu_sched_barrier(0);
-    using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
-    intx4 resource;
-    *reinterpret_cast<uint64_t*>(&resource) = reinterpret_cast<uint64_t>(base);
-    resource[1] += 0x40800000;
-    resource[2] = 0x80000000;
-    resource[3] = 0x00020000;
-    asm volatile(
-        "s_nop 2\n\t"
-        "buffer_load_dwordx4 %0,%1,%2,0, offen offset:0\n"
-        : "=v"(value), "+v"(byte_offset), "+s"(resource)
-        :
-        : "memory");
-}
 
 
-template<int EXTRA = 0>
-__device__ __forceinline__ void ds_read_b128_x8_imm(uint32_t base, dword4_t& o0, dword4_t& o1, dword4_t& o2, dword4_t& o3, dword4_t& o4, dword4_t& o5, dword4_t& o6, dword4_t& o7) {
-    asm volatile(
-        "ds_read_b128 %0, %8 offset:%c9\n\t"
-        "ds_read_b128 %1, %8 offset:%c10\n\t"
-        "ds_read_b128 %2, %8 offset:%c11\n\t"
-        "ds_read_b128 %3, %8 offset:%c12\n\t"
-        "ds_read_b128 %4, %8 offset:%c13\n\t"
-        "ds_read_b128 %5, %8 offset:%c14\n\t"
-        "ds_read_b128 %6, %8 offset:%c15\n\t"
-        "ds_read_b128 %7, %8 offset:%c16\n\t"
-        : "=&v"(o0), "=&v"(o1), "=&v"(o2), "=&v"(o3), "=&v"(o4), "=&v"(o5), "=&v"(o6), "=&v"(o7)
-        : "v"(base), "n"(EXTRA + 0), "n"(EXTRA + 2048), "n"(EXTRA + 4096), "n"(EXTRA + 6144), "n"(EXTRA + 8192), "n"(EXTRA + 10240), "n"(EXTRA + 12288), "n"(EXTRA + 14336)
-        : "memory");
-}
 
 union union_vec16_dword {
     dword4_t   d4[4];
     vec8_int8  v8[8];
     float      f[16];
+    vec2_fp32  f32x2[8];
 };
 
 
@@ -311,35 +229,45 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     float alpha) {
     static_assert(sizeof(Element_O) == 2,
                   "pair32 WASP currently writes a 2-byte output");
-    const int lane_row = lane_id & 15;
-    const int lane_group = lane_id >> 4;
-    const int col = col_base + consumer_id * GemmTraitsPC::kWaveN
-                  + lane_group * 8;
     (void)M;
     (void)N;
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    // Original owner: lane = row + 16 * eight-column group.
+    // ds_bpermute takes a byte address, not a lane number.
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
 
 #pragma unroll
     for (int m_loop = 0; m_loop < GemmTraitsPC::kBlockM / 16; ++m_loop) {
-        const int row = row_base + m_loop * 16 + lane_row;
         const float row_scale = scale_regs[0].f[m_loop];
         bf16x8_pair_bits out_bits;
         const vec2_fp32 row_alpha = {row_scale * alpha, row_scale * alpha};
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            vec2_fp32 scaled = {
+            // Old v2 accumulators hold alternating columns: gather the pair.
+            const vec2_fp32& acc_pair = vec2_fp32{
                 acc_o[m_loop * 2].f32[r],
                 acc_o[m_loop * 2 + 1].f32[r],
             };
-            const vec2_fp32 col_scale = {
-                scale_regs[1].f[2 * r],
-                scale_regs[1].f[2 * r + 1],
-            };
-            scaled = scaled * row_alpha;
+            const vec2_fp32& col_scale = scale_regs[1].f32x2[r];
+            vec2_fp32 scaled = acc_pair * row_alpha;
             scaled = scaled * col_scale;
             out_bits.pair[r] = DownCastPair_f32_bf16(scaled);
         }
+        // All 64 lanes exchange four packed BF16 pairs within this wave.
+        // Scaling/conversion happen in the original owner before permutation.
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int packed = __builtin_bit_cast(int, out_bits.pair[r]);
+            const int shuffled = ds_bpermute(source_byte_index, packed);
+            out_bits.pair[r] = __builtin_bit_cast(vec2_bf16, shuffled);
+        }
+        // lane 0..3 -> row 0, lane 4..7 -> row 1, ...; 8 BF16/lane.
+        const int output_row = row_base + m_loop * 16 + read_row;
+        const int output_col = col_base + consumer_id * GemmTraitsPC::kWaveN
+                             + read_group * 8;
         *reinterpret_cast<bf16x8_bits*>(
-            output + static_cast<int64_t>(row) * ldd + col) = out_bits.u16x8;
+            output + static_cast<int64_t>(output_row) * ldd + output_col) = out_bits.u16x8;
         __builtin_hcu_sched_barrier(0);
     }
 }
@@ -446,9 +374,9 @@ __device__ __forceinline__ void producer_body(
         const uint64_t address = reinterpret_cast<uint64_t>(params.a_ptr)
             + static_cast<uint64_t>(a_row_start) * lda + k_stage * kStageK;
         const buffer_rsrc_t resource{
-            static_cast<int32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address))),
-            static_cast<int32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address >> 32))),
-            static_cast<int32_t>(__builtin_amdgcn_readfirstlane(lda)), 1 << 16};
+            static_cast<int32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(address))),
+            static_cast<int32_t>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(address >> 32))),
+            static_cast<int32_t>(__builtin_hcu_readfirstlane(lda)), 1 << 16};
         const uint32_t lds_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a_lds_all))
             + prod_slab_off + s * A_stage_bytes_ct;
         const uint32_t soffset0 = (lds_base + 0 * 2048) | 0x80000000u;
@@ -878,8 +806,6 @@ torch::Tensor run(
     params.beta = 0.0f;
 
     if (M == 0 || N == 0) return output;
-    const dim3 grid(N / GemmTraitsPC::kBlockN,
-                    M / GemmTraitsPC::kBlockM, 1);
     const dim3 block(GemmTraitsPC::kNThreads, 1, 1);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
     int device_id = 0;
@@ -887,7 +813,8 @@ torch::Tensor run(
     TORCH_CHECK(hipGetDevice(&device_id) == hipSuccess &&
                     hipGetDeviceProperties(&properties, device_id) == hipSuccess,
                 "failed to query HIP device properties");
-    const int64_t tasks = static_cast<int64_t>(grid.x) * grid.y;
+    const int64_t tasks = static_cast<int64_t>(N / GemmTraitsPC::kBlockN)
+                        * (M / GemmTraitsPC::kBlockM);
     const unsigned int blocks = static_cast<unsigned int>(
         std::min<int64_t>(tasks, properties.multiProcessorCount));
     hipLaunchKernelGGL((fp8_pair32_wasp_persistent_kernel<bhalf_t>),

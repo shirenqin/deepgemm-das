@@ -36,8 +36,26 @@ def _current_gfx_arch() -> str:
     return "unknown"
 
 
+def _current_num_cus() -> int | None:
+    try:
+        override = int(os.environ.get("DEEPGEMM_GPU_CUS", "0"))
+        if override > 0:
+            return override
+    except ValueError:
+        pass
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+    except Exception:
+        pass
+    return None
+
+
 def _config_file_candidates(
-    arch: str, layout_dir: str, n: int, k: int, experts: int | None
+    arch: str, layout_dir: str, n: int, k: int, experts: int | None, num_cus: int | None = None
 ) -> tuple[str, ...]:
     override = os.environ.get("DEEPGEMM_W8A8_INT8_MASKED_CONFIG")
     if override:
@@ -50,23 +68,24 @@ def _config_file_candidates(
         e_candidates = (
             os.path.join(arch_config_dir, f"DEEPGEMM_W8A8_INT8_MASKED_E{experts}_N{n}_K{k}.json"),
             os.path.join(arch_config_dir, f"DEEPGEMM_W8A8_INT8_MASKED_E{experts}.json"),
-            os.path.join(_configs_dir(), f"DEEPGEMM_W8A8_INT8_MASKED_E{experts}_N{n}_K{k}.json"),
-            os.path.join(_configs_dir(), f"DEEPGEMM_W8A8_INT8_MASKED_E{experts}.json"),
         )
-    return (
+    arch_candidates = (
         *e_candidates,
         os.path.join(arch_config_dir, f"DEEPGEMM_W8A8_INT8_MASKED_N{n}_K{k}.json"),
         os.path.join(arch_config_dir, "DEEPGEMM_W8A8_INT8_MASKED_DEFAULT.json"),
-        os.path.join(_configs_dir(), f"DEEPGEMM_W8A8_INT8_MASKED_N{n}_K{k}.json"),
-        os.path.join(_configs_dir(), "DEEPGEMM_W8A8_INT8_MASKED_DEFAULT.json"),
     )
+    cu_candidates = ()
+    if num_cus is not None and num_cus > 0:
+        cu_candidates = tuple(f"{os.path.splitext(path)[0]}_CU{num_cus}.json" for path in arch_candidates)
+        return cu_candidates
+    return arch_candidates
 
 
 @lru_cache(maxsize=256)
 def _load_w8a8_masked_config(
-    arch: str, layout_dir: str, n: int, k: int, experts: int | None
+    arch: str, layout_dir: str, n: int, k: int, experts: int | None, num_cus: int | None = None
 ) -> dict[str, Any]:
-    for path in _config_file_candidates(arch, layout_dir, n, k, experts):
+    for path in _config_file_candidates(arch, layout_dir, n, k, experts, num_cus):
         try:
             with open(path, "r") as file:
                 return json.load(file)
@@ -98,12 +117,15 @@ def _lookup_expected_m_config(
 def select_w8a8_masked_mode(
     expected_m: int, n: int, k: int, experts: int = None, layout_dir: str = ""
 ) -> int:
+    arch = _current_gfx_arch()
+    num_cus = _current_num_cus() if arch == "gfx938" else None
     config_infos = _load_w8a8_masked_config(
-        _current_gfx_arch(),
+        arch,
         layout_dir or "",
         int(n),
         int(k),
         None if experts is None else int(experts),
+        num_cus,
     )
     config = _lookup_expected_m_config(config_infos, int(expected_m))
     default_mode = DEFAULT_W8A8_MASKED_MODE_BY_LAYOUT.get(layout_dir, DEFAULT_W8A8_MASKED_MODE)

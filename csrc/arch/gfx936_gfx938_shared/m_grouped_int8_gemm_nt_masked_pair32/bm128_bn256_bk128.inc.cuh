@@ -4,6 +4,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <type_traits>
 #include <c10/core/DeviceGuard.h>
 
 #include <cstdint>
@@ -57,29 +58,47 @@ struct Params {
   int size_k;
 };
 
+template <typename T>
+__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
+  static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
+  T result;
+  asm volatile(
+      "ds_bpermute_b32 %0, %1, %2\n\t"
+      "s_waitcnt lgkmcnt(0)"
+      : "=v"(result)
+      : "v"(source_byte_index), "v"(value));
+  return result;
+}
+
+template <int Priority>
+__device__ __forceinline__ void set_wave_priority() {
+  static_assert(Priority >= 0 && Priority <= 3);
+  asm volatile("s_setprio %0" : : "n"(Priority));
+}
+
 __device__ __forceinline__ void block_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_barrier\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_global() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lds() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 template <int Pending>
 __device__ __forceinline__ void wait_lds_pending() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(Pending) : "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
@@ -90,28 +109,20 @@ __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
                   size_bytes, 0x00020000u};
 }
 
+// Fixed lane swizzle and row address are supplied by the tile prolog.
 __device__ __forceinline__ void load_a_stage(
-    int8_t* shared, const uint32x4& resource, int producer_id,
-    int lane_id, int size_k, int stage_id, int valid_rows) {
-  // Materialize loader addresses at the use site, not across the persistent loop.
-  asm volatile("" : "+s"(producer_id));
-  const int row_group = lane_id >> 3;
-  const int k_panel = ((lane_id & 7) ^ row_group) * 16;
+    int8_t* producer_shared, const uint32x4& resource, int producer_row,
+    uint32_t lane_global_base, int size_k, int stage_id, int valid_rows) {
   const int stage_offset = (stage_id & 1) * kAStageBytes;
-  const int producer_row = producer_id * kProducerRows;
+  const uint32_t stage_global = stage_id * kBlockK;
 #pragma unroll
   for (int panel = 0; panel < kProducerRows / 8; ++panel) {
-    // Uniform per-wave bound: do not issue loads for wholly invalid panels.
     if (producer_row + panel * 8 >= valid_rows) break;
-    const int global_offset =
-        (producer_row + row_group + panel * 8) * size_k +
-        stage_id * kBlockK + k_panel;
-    int8_t* destination = shared + stage_offset + producer_id * kASlabBytes +
-                          panel * 1024;
-    __builtin_amdgcn_raw_buffer_load_lds(
-        resource,
-        (__attribute__((address_space(3))) int*)destination,
-        16, global_offset, 0, 0, 0);
+    const uint32_t global_offset = lane_global_base + panel * 8 * size_k;
+    int8_t* destination = producer_shared + stage_offset + panel * 1024;
+    __builtin_hcu_raw_buffer_load_lds(
+        resource, (__attribute__((address_space(3))) int*)destination,
+        16, global_offset, stage_global, 0, 0);
   }
 }
 
@@ -133,19 +144,16 @@ __device__ __forceinline__ void load_b_packet(
   asm volatile("" : "+s"(size_n), "+s"(consumer_id), "+s"(col_base));
   const int n32_count = static_cast<uint32_t>(size_n) / 32;
   const int n32_band = static_cast<uint32_t>(col_base) / 32 + consumer_id;
-  const int row = lane_id & 15;
-  const int col_group = lane_id >> 4;
+  const uint32_t lane_offset = lane_id * 16;
 #pragma unroll
-  for (int fragment = 0; fragment < 4; ++fragment) {
-    const int k64_tile = stage_id * 2 + fragment / 2;
-    const int pair = fragment & 1;
-    const int offset =
-        (((((k64_tile * n32_count + n32_band) * 2 + pair) * 4 +
-            col_group) * 16 + row) * 16);
-    asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen offset:0\n"
-                 : "=v"(packet.fragment[fragment].words)
-                 : "v"(offset), "s"(resource)
-                 : "memory");
+  for (int half = 0; half < 2; ++half) {
+    const uint32_t scalar_offset = ((stage_id*2+half)*n32_count+n32_band)*2048;
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
+                 : "=v"(packet.fragment[half*2].words)
+                 : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:1024\n"
+                 : "=v"(packet.fragment[half*2+1].words)
+                 : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
   }
 }
 
@@ -181,10 +189,72 @@ __device__ __forceinline__ uint16_t bf16_bits(float value) {
   return static_cast<uint16_t>(converted.bits >> 16);
 }
 
+// Scale in accumulator-owner lanes, then permute for contiguous BF16 stores.
+// Keep all lanes in the exchange and mask only the original source/store paths.
+template <int kActiveM>
+__device__ __forceinline__ void pair32_writeback_bf16(
+    const Params& params, int expert, int row_base, int col_base,
+    int valid_rows, int consumer_id, int lane_id,
+    const int32x4 (&accumulators)[kMSubtiles][2], const float* scales) {
+  const int row_in_tile = lane_id & 15;
+  const int col_group = lane_id >> 4;
+  const int local_col = consumer_id * 32 + col_group * 8;
+  float weight_scales[8];
+#pragma unroll
+  for (int column = 0; column < 8; ++column) {
+    weight_scales[column] = scales[kBlockM + local_col + column];
+  }
+#pragma unroll
+  for (int subtile = 0; subtile < kActiveM; ++subtile) {
+    const int local_row = subtile * 16 + row_in_tile;
+    bf16x8 result = {};
+    // Only valid source rows load scales and perform conversion. Reconverge
+    // before bpermute so every destination can read its original owner lane.
+    if (local_row < valid_rows) {
+      const float row_scale = scales[local_row];
+#pragma unroll
+      for (int column = 0; column < 4; ++column) {
+        result[column * 2] = bf16_bits(
+            static_cast<float>(accumulators[subtile][0][column]) *
+            row_scale * weight_scales[column * 2]);
+        result[column * 2 + 1] = bf16_bits(
+            static_cast<float>(accumulators[subtile][1][column]) *
+            row_scale * weight_scales[column * 2 + 1]);
+      }
+    }
+    const int read_row = lane_id >> 2;
+    const int read_group = lane_id & 3;
+    const int source_byte_index = (read_row + 16 * read_group) * 4;
+    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
+    packed_pairs pairs = __builtin_bit_cast(packed_pairs, result);
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+      const uint32_t packed = pairs[pair];
+      const uint32_t shuffled = ds_bpermute(source_byte_index, packed);
+      pairs[pair] = shuffled;
+    }
+    result = __builtin_bit_cast(bf16x8, pairs);
+    const int output_row = subtile * 16 + read_row;
+    if (output_row < valid_rows) {
+      const int output_col = consumer_id * 32 + read_group * 8;
+      const int64_t output_offset =
+          (static_cast<int64_t>(expert) * params.size_m + row_base + output_row) *
+          params.size_n + col_base + output_col;
+      *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
+    }
+  }
+}
+
 template <int kActiveM>
 __device__ __forceinline__ void consumer_body(
     const Params& params, int8_t* shared, int expert, int row_base,
     int col_base, int valid_m, int consumer_id, int lane_id) {
+  // A-loader waves also compute; keep them one priority level above peers.
+  if (consumer_id < kALoaderWaves) {
+    set_wave_priority<1>();
+  } else {
+    set_wave_priority<0>();
+  }
   const int row_in_tile = lane_id & 15;
   const int col_group = lane_id >> 4;
   const int stage_count = static_cast<uint32_t>(params.size_k) / kBlockK;
@@ -206,9 +276,15 @@ __device__ __forceinline__ void consumer_body(
       (static_cast<int64_t>(expert) * params.size_m + row_base) * params.size_k;
   const uint32x4 a_resource = buffer_resource(
       params.inputs + a_offset, static_cast<uint32_t>(valid_rows * params.size_k));
+  const int producer_row = consumer_id * kProducerRows;
+  const uint32_t lane_global_base =
+      (producer_row + (lane_id >> 3)) * params.size_k +
+      (((lane_id & 7) ^ (lane_id >> 3)) * 16);
+  int8_t* const producer_shared = shared + consumer_id * kASlabBytes;
   auto load_next_a = [&](int stage) {
-    if (consumer_id * kProducerRows < valid_rows) {
-      load_a_stage(shared, a_resource, consumer_id, lane_id, params.size_k, stage, valid_rows);
+    if (producer_row < valid_rows) {
+      load_a_stage(producer_shared, a_resource, producer_row, lane_global_base,
+                   params.size_k, stage, valid_rows);
     }
   };
   load_next_a(0);
@@ -263,45 +339,22 @@ __device__ __forceinline__ void consumer_body(
   block_barrier();
   const float* scales = reinterpret_cast<const float*>(
       shared + (stage_count & 1) * kAStageBytes);
-  const int local_col = consumer_id * 32 + col_group * 8;
-  float weight_scales[8];
-#pragma unroll
-  for (int column = 0; column < 8; ++column) {
-    weight_scales[column] = scales[kBlockM + local_col + column];
-  }
-#pragma unroll
-  for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
-    const int local_row = subtile * 16 + row_in_tile;
-    if (local_row < valid_rows) {
-      const float row_scale = scales[local_row];
-      bf16x8 result;
-#pragma unroll
-      for (int column = 0; column < 4; ++column) {
-        result[column * 2] = bf16_bits(
-            static_cast<float>(accumulators[subtile][0][column]) *
-            row_scale * weight_scales[column * 2]);
-        result[column * 2 + 1] = bf16_bits(
-            static_cast<float>(accumulators[subtile][1][column]) *
-            row_scale * weight_scales[column * 2 + 1]);
-      }
-      const int64_t output_offset =
-          (static_cast<int64_t>(expert) * params.size_m + row_base + local_row) *
-          params.size_n + col_base + local_col;
-      *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
-    }
-  }
+  pair32_writeback_bf16<kActiveM>(
+      params, expert, row_base, col_base, valid_rows,
+      consumer_id, lane_id, accumulators, scales);
+  set_wave_priority<0>();
 }
 
 __global__ __launch_bounds__(kThreads, 1)
 void w8a8_int8_masked_cooperative_bm128_persistent(Params params) {
   extern __shared__ int8_t shared[];
-  const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
+  const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / kWaveSize);
   const int lane_id = threadIdx.x & (kWaveSize - 1);
   int task_id = blockIdx.x;
   int expert_task_begin = 0;
   const int n_tiles = static_cast<uint32_t>(params.size_n) / kBlockN;
   for (int expert = 0; expert < params.experts; ++expert) {
-    int valid_m = __builtin_amdgcn_readfirstlane(params.masked_m[expert]);
+    int valid_m = __builtin_hcu_readfirstlane(params.masked_m[expert]);
     valid_m = max(0, min(valid_m, params.size_m));
     const int m_tiles = valid_m / kBlockM + (valid_m % kBlockM != 0);
     const int expert_task_end = expert_task_begin + m_tiles * n_tiles;
