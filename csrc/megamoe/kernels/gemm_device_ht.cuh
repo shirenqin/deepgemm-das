@@ -2572,7 +2572,8 @@ template <int32_t N, int K, int32_t GROUP_SIZE,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
-          bool kRegOptArg = false, bool kDirectScatter = false>
+          bool kRegOptArg = false, bool kDirectScatter = false,
+          int kALdsCapacityBytes = kAStagesArg * BLOCK_M * BLOCK_K>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -3174,7 +3175,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         // warp-aligned XGMI bursts (zero /96 split-row warps), and issues
         // remote stores AFTER freeing band_lds so stores overlap next band.
         constexpr int kBandStrideBf16 = BLOCK_N + 8;
-        static_assert(kAStages * BLOCK_M * BLOCK_K >=
+        static_assert(kALdsCapacityBytes >=
                           kMmacRows * kBandStrideBf16 * static_cast<int>(sizeof(hip_bfloat16)),
                       "a_lds must hold 16 rows x (BLOCK_N+8) BF16 for direct scatter");
         constexpr int kChunksPerRow = BLOCK_N / 8;  // 8 bf16 = 16B vec4i

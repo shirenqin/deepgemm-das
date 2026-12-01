@@ -1353,21 +1353,60 @@ void mega_moe_fp8_kernel_unified(
                             // before the 12-wave work, so its codegen is not
                             // perturbed by an extra parameter (kGS then falls
                             // back to BLOCK_N/2 == kHTGroupSize anyway).
-                            gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                     BLOCK_M, kL1BlockN, BLOCK_K,
-                                     kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
-                                         false, kRegOptTileKernel>(
-                                matrixA, l1_weights, expert_b_base_l1,
-                                matrixA_scale, matrixB_scale,
-                                0, n_blk, valid_m,
-                                scheduler.get_num_tokens(expert_idx),
-                                math_warp_offset,
-                                slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                                slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                m_idx, kL1Groups, kIntermediateHidden,
-                                smem_math_amax, a_lds_ht,
-                                &smem_bar_count, &smem_bar_sense,
-                                activation_clamp, fast_math);
+                            // Dynamic BM64-V2 short-tile fast path (A3): when a BM128
+                            // tail M-block has valid_m <= 64, run 4 M-subtiles instead
+                            // of 8 to cut wasted MFMAs and epilogue work in half.
+                            if constexpr (BLOCK_M == 128 && BLOCK_K == 64) {
+                                if (valid_m <= 64) {
+                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                             64, kL1BlockN, BLOCK_K,
+                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                             false, kRegOptTileKernel>(
+                                        matrixA, l1_weights, expert_b_base_l1,
+                                        matrixA_scale, matrixB_scale,
+                                        0, n_blk, valid_m,
+                                        scheduler.get_num_tokens(expert_idx),
+                                        math_warp_offset,
+                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                        m_idx, kL1Groups, kIntermediateHidden,
+                                        smem_math_amax, a_lds_ht,
+                                        &smem_bar_count, &smem_bar_sense,
+                                        activation_clamp, fast_math);
+                                } else {
+                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                             BLOCK_M, kL1BlockN, BLOCK_K,
+                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                             false, kRegOptTileKernel>(
+                                        matrixA, l1_weights, expert_b_base_l1,
+                                        matrixA_scale, matrixB_scale,
+                                        0, n_blk, valid_m,
+                                        scheduler.get_num_tokens(expert_idx),
+                                        math_warp_offset,
+                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                        m_idx, kL1Groups, kIntermediateHidden,
+                                        smem_math_amax, a_lds_ht,
+                                        &smem_bar_count, &smem_bar_sense,
+                                        activation_clamp, fast_math);
+                                }
+                            } else {
+                                gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                         BLOCK_M, kL1BlockN, BLOCK_K,
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                             false, kRegOptTileKernel>(
+                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m,
+                                    scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                    slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                    m_idx, kL1Groups, kIntermediateHidden,
+                                    smem_math_amax, a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    activation_clamp, fast_math);
+                            }
                         }
                     }
 #ifdef DG_MEGA_W12P_DBG
@@ -1797,39 +1836,79 @@ void mega_moe_fp8_kernel_unified(
                     } else if constexpr (kUseL2W12X) {
                         // L2-W12X: 768-wide tiles with 12 math warps, plus the
                         // single 512-wide tail tile on the proven 8-warp layout.
+                        // Dynamic BM64-V2 short-tile fast path when valid_m <= 64.
+                        constexpr int kALdsCap = kAStagesHT * BLOCK_M * BLOCK_K;
                         const uint32_t dst_ptr_lds = kL2DirectScatter
                             ? static_cast<uint32_t>(reinterpret_cast<size_t>(smem_dst_row_ptr))
                             : 0u;
                         if (l2_wide_tile || !kL2HasTail) {
-                            gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
-                                     kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
-                                     12, kIsInt8, true, kAStagesHT, kRegOptTileKernel, kL2DirectScatter>(
-                                matrixA, l2_weights, expert_b_base_l2,
-                                matrixA_scale, matrixB_scale,
-                                0, n_blk, valid_m, l2_output,
-                                l2_scheduler.get_num_tokens(expert_idx),
-                                math_warp_offset,
-                                L2_SHAPE_N,
-                                smem_l2_scale,
-                                a_lds_ht,
-                                &smem_bar_count, &smem_bar_sense,
-                                static_cast<int32_t>(n_col_base),
-                                smem_dst_row_ptr, dst_ptr_lds);
+                            if (BLOCK_M == 128 && valid_m <= 64) {
+                                gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                                         kHTGroupSize, 64, kL2WideN, BLOCK_K,
+                                         12, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
+                                         kL2DirectScatter, kALdsCap>(
+                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m, l2_output,
+                                    l2_scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    L2_SHAPE_N,
+                                    smem_l2_scale,
+                                    a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    static_cast<int32_t>(n_col_base),
+                                    smem_dst_row_ptr, dst_ptr_lds);
+                            } else {
+                                gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                                         kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
+                                         12, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
+                                         kL2DirectScatter, kALdsCap>(
+                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m, l2_output,
+                                    l2_scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    L2_SHAPE_N,
+                                    smem_l2_scale,
+                                    a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    static_cast<int32_t>(n_col_base),
+                                    smem_dst_row_ptr, dst_ptr_lds);
+                            }
                         } else if constexpr (kL2HasTail) {
-                            gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
-                                     kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
-                                     8, kIsInt8, true, kAStagesHT, kRegOptTileKernel, kL2DirectScatter>(
-                                matrixA, l2_weights, expert_b_base_l2,
-                                matrixA_scale, matrixB_scale,
-                                0, n_blk, valid_m, l2_output,
-                                l2_scheduler.get_num_tokens(expert_idx),
-                                math_warp_offset,
-                                L2_SHAPE_N,
-                                smem_l2_scale,
-                                a_lds_ht,
-                                &smem_bar_count, &smem_bar_sense,
-                                static_cast<int32_t>(n_col_base),
-                                smem_dst_row_ptr, dst_ptr_lds);
+                            if (BLOCK_M == 128 && valid_m <= 64) {
+                                gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                                         kHTGroupSize, 64, kL2TailN, BLOCK_K,
+                                         8, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
+                                         kL2DirectScatter, kALdsCap>(
+                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m, l2_output,
+                                    l2_scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    L2_SHAPE_N,
+                                    smem_l2_scale,
+                                    a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    static_cast<int32_t>(n_col_base),
+                                    smem_dst_row_ptr, dst_ptr_lds);
+                            } else {
+                                gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                                         kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
+                                         8, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
+                                         kL2DirectScatter, kALdsCap>(
+                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m, l2_output,
+                                    l2_scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    L2_SHAPE_N,
+                                    smem_l2_scale,
+                                    a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    static_cast<int32_t>(n_col_base),
+                                    smem_dst_row_ptr, dst_ptr_lds);
+                            }
                         }
                     } else {
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
@@ -1853,9 +1932,11 @@ void mega_moe_fp8_kernel_unified(
                     }
                 } else {
                     // Same s_barrier mirror for the L2 GEMM stage barriers.
-                    constexpr int kL2GemmStageBars =
-                        (L2_SHAPE_K / BLOCK_K) + (kL2DirectScatter ? (2 * (BLOCK_M / 16)) : 0);
-                    for (int i = 0; i < kL2GemmStageBars; ++i)
+                    const int l2_epi_subtiles =
+                        (kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16);
+                    const int l2_gemm_stage_bars =
+                        (L2_SHAPE_K / BLOCK_K) + (kL2DirectScatter ? (2 * l2_epi_subtiles) : 0);
+                    for (int i = 0; i < l2_gemm_stage_bars; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
                 }
                 if constexpr (BLOCK_M >= 256) {
