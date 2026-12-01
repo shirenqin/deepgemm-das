@@ -117,37 +117,6 @@ __device__ __forceinline__ Fp4Lut make_fp4_lut(unsigned scale) {
 }
 
 
-// The table contains the exact BF16 magnitude for every UE8M0 value.
-// gfx936 produces a negative quiet NaN for zero times infinity. This table
-// was checked bit-for-bit against decode_fp4_bf16 for all 4096 code/scale pairs;
-// gfx938 continues to use the original decode path.
-struct alignas(16) Fp4LutEntry { uint32_t lo0, lo1, hi0, hi1; };
-struct Fp4AllScaleTable { Fp4LutEntry entries[256]; };
-constexpr uint16_t fp4_magnitude_bits(unsigned mag, unsigned scale) {
-    if (scale == 255u) return mag == 0 ? 0xffc0u : 0x7f80u;
-    if (mag == 0) return 0;
-    const unsigned base = mag >= 2 ? 0x3f00u + (mag << 6) : 0x3f00u;
-    const int exponent = int(base >> 7) + int(scale) - 127;
-    if (exponent >= 255) return 0x7f80u;
-    if (exponent > 0) return (unsigned(exponent) << 7) | (base & 127u);
-    // At the two smallest scales these significands divide exactly.
-    return (128u | (base & 127u)) >> (1 - exponent);
-}
-constexpr Fp4AllScaleTable make_all_scale_table() {
-    Fp4AllScaleTable table{};
-    for (unsigned scale = 0; scale < 256; ++scale) {
-        uint32_t lo[2]{}, hi[2]{};
-        for (unsigned mag = 0; mag < 8; ++mag) {
-            const uint16_t bits = fp4_magnitude_bits(mag, scale);
-            lo[mag / 4] |= uint32_t(bits & 255u) << ((mag % 4) * 8);
-            hi[mag / 4] |= uint32_t(bits >> 8) << ((mag % 4) * 8);
-        }
-        table.entries[scale] = {lo[0], lo[1], hi[0], hi[1]};
-    }
-    return table;
-}
-__device__ __constant__ Fp4AllScaleTable kFp4AllScales = make_all_scale_table();
-
 // Eight E2M1 codes (one dword, even channel low) -> eight adjacent BF16.
 // Leave magnitude zero zero and restore signs after lookup, including the
 // sign of negative zero.
@@ -364,8 +333,8 @@ __device__ __forceinline__ void accum_relu_paired(
     }
 }
 
-// One head of the Q tile via DirectToLDS, in the same even-wrap layout as
-// detail::issue_q_head, with every head-independent part computed once: the
+// One head of the Q tile via DirectToLDS in the even-wrap layout, with every
+// head-independent part computed once: the
 // buffer resource, per-lane row/column offsets and the wave-uniform M0 LDS
 // targets. Lane L fills the natural 16B chunk L%8 of its panel row.
 // The head offset goes into soffset; rows past the M tail keep
