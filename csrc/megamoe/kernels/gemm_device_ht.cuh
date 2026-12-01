@@ -63,6 +63,11 @@ union BOperandHT {
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ uint32_t pack_bf16x2_ht(float lo, float hi) {
+#if defined(__gfx938__)
+    using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
+    const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+    return __builtin_bit_cast(uint32_t, packed);
+#else
     union {
         hip_bfloat16 b[2];
         uint32_t u32;
@@ -70,6 +75,7 @@ __device__ __forceinline__ uint32_t pack_bf16x2_ht(float lo, float hi) {
     pk.b[0] = hip_bfloat16(lo);
     pk.b[1] = hip_bfloat16(hi);
     return pk.u32;
+#endif
 }
 
 __device__ __forceinline__ uint64_t pack_bf16x4_ht(float v0, float v1,
@@ -1570,13 +1576,11 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                         s4[i] = (g4[i] / denom) * u4[i];
                     }
                 }
-                uint64_t sv;
                 #pragma unroll
                 for (int i = 0; i < kMmacVgprs; ++i) {
                     part[m_loc] = fmaxf(part[m_loc], fabsf(s4[i]));
-                    reinterpret_cast<hip_bfloat16*>(&sv)[i] = hip_bfloat16(s4[i]);
                 }
-                silu_pk[m_loc][p] = sv;
+                silu_pk[m_loc][p] = pack_bf16x4_ht(s4[0], s4[1], s4[2], s4[3]);
             }
         }
     } else {

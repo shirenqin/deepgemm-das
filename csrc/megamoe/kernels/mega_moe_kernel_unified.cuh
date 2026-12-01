@@ -2482,10 +2482,10 @@ void mega_moe_fp8_kernel_unified(
                     }
                 }
                 vec4i out;
-                auto* out_bf16 = reinterpret_cast<hip_bfloat16*>(&out);
                 #pragma unroll
-                for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
-                    out_bf16[l] = hip_bfloat16(acc[l]);
+                for (uint32_t l = 0; l < 4; ++l) {
+                    out[l] = static_cast<int32_t>(
+                        pack_bf16x2_ht(acc[l * 2], acc[l * 2 + 1]));
                 }
                 gstore_nt_vec4(dst_addr0 + static_cast<uint64_t>(j_idx) * kStepBytes, out);
             };
