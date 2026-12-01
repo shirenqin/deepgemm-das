@@ -26,10 +26,6 @@ using MLS128x16B8 = arch::MLSAccessor<arch::MLSKind::B8_128x16_T1_F0>;
 using arch::shuffle_weight;
 using arch::relu;
 
-__device__ __forceinline__ F2 pk_add(F2 a, F2 b) {
-    return __builtin_hcu_pk_add_f32(a, b);
-}
-
 __device__ __forceinline__ F2 pk_fma(F2 a, F2 b, F2 c) {
     return __builtin_hcu_pk_fma_f32(a, b, c);
 }

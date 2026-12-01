@@ -39,15 +39,6 @@ __device__ __forceinline__ I4 make_kv_resource(const void *tile) {
     return {static_cast<int>(address), static_cast<int>(address >> 32), -1, 0x00020000};
 }
 
-// KV fragments are reused from registers across heads. SLC can reduce cache
-// pollution from streaming KV reads and preserve cache capacity for Q/weights,
-// which is the expected reason for the measured speedup.
-// Only KV uses SLC. The builtin preserves compiler-managed load dependencies;
-// GLC stays off and Q/scales retain their ordinary four-byte-aligned loads.
-__device__ __forceinline__ I2 load_kv_slc(I4 resource, int offset) {
-    return __builtin_amdgcn_buffer_load_dwordx2(resource, 0, offset, false, true);
-}
-
 // Signed INT8 MMAC shares the non-LIT layout on gfx936 and gfx938.
 __device__ __forceinline__ void mmac_i8(const I2 &a, const I2 &b, I4 &c) {
 #if defined(__gfx936__) || defined(__gfx938__)
@@ -87,24 +78,6 @@ __device__ __forceinline__ void relu_weighted_sum(const I4 &dot, float w, F4 &ac
         sum = __builtin_hcu_pk_fma_f32(value, weight, sum);
         accum[i] = sum[0];
         accum[i + 1] = sum[1];
-    }
-}
-
-// Shared by dense and compact kernels.
-__device__ __forceinline__ void weighted(const I4 &d, const F4 &w, F4 &a) {
-    // Preserve the original per-head rounding and head reduction order.
-    using pair_t = float __attribute__((ext_vector_type(2)));
-    const pair_t negative_bias = {-kDotBiasValue, -kDotBiasValue};
-#pragma unroll
-    for (int i = 0; i < 4; i += 2) {
-        pair_t value = {__builtin_bit_cast(float, max(d[i], kDotBias)),
-                        __builtin_bit_cast(float, max(d[i + 1], kDotBias))};
-        value = __builtin_hcu_pk_add_f32(value, negative_bias);
-        const pair_t weight = {w[i], w[i + 1]};
-        pair_t sum = {a[i], a[i + 1]};
-        sum = __builtin_hcu_pk_fma_f32(value, weight, sum);
-        a[i] = sum[0];
-        a[i + 1] = sum[1];
     }
 }
 

@@ -84,12 +84,6 @@ __device__ __forceinline__ RowWindow compact_shuffle(RowWindow w, int row, bool 
     return {start, end};
 }
 
-template <int Row>
-__device__ __forceinline__ RowWindow compact_readlane(RowWindow w) {
-    return {int32_t(__builtin_amdgcn_readlane(w.start, Row)),
-            int32_t(__builtin_amdgcn_readlane(w.end, Row))};
-}
-
 template <class Params, class Value>
 __device__ __forceinline__ void compact_store4(const Params &p, int64_t row,
     int64_t col, Value value, RowWindow w, bool tile_full) {
@@ -116,7 +110,6 @@ using common::F2;
 using common::F4;
 using common::output_vector_aligned;
 using common::store1;
-using common::store4;
 using common::store_logits4;
 
 template <int AlignN>

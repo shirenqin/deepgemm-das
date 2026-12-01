@@ -15,7 +15,7 @@ using common::LdsInt;
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
 // One MLS instruction and its matching DS format. A kernel owns the LDS layout,
 // including how several MLS requests are combined and when their data is ready.
-enum class MLSKind { B8_64x32_T1_F1, B8_128x16_T1_F0, B8_64x16_T1_F0 };
+enum class MLSKind { B8_64x32_T1_F1, B8_128x16_T1_F0 };
 
 struct MLSB8TransDS {
     static constexpr int kDSRow = 3;
@@ -38,14 +38,6 @@ template <> struct MLSTraits<MLSKind::B8_128x16_T1_F0> : MLSB8TransDS {
     static constexpr int kLdsBytesPerIssue = 2048;
     static constexpr int kControlWord = 0;
     static constexpr bool kSupportsTail = true;
-};
-
-template <> struct MLSTraits<MLSKind::B8_64x16_T1_F0> : MLSB8TransDS {
-    static constexpr int kRows = 16;
-    static constexpr int kLdsBytesPerIssue = 1024;
-    static constexpr int kControlWord = 0;
-    // The current two-request K path is used only for complete N16 tiles.
-    static constexpr bool kSupportsTail = false;
 };
 
 template <MLSKind Kind> struct MLSAccessor {
@@ -74,10 +66,8 @@ template <MLSKind Kind> struct MLSAccessor {
         // The gfx938 compiler emits the MLS instruction's leading s_nop 0.
         if constexpr (Kind == MLSKind::B8_64x32_T1_F1)
             __builtin_hcu_matrix_load_64x32_b8(descriptor, dst, 0, true, false, false, false);
-        else if constexpr (Kind == MLSKind::B8_128x16_T1_F0)
-            __builtin_hcu_matrix_load_128x16_b8(descriptor, dst, 0, true, false, false, false);
         else
-            __builtin_hcu_matrix_load_64x16_b8(descriptor, dst, 0, true, false, false, false);
+            __builtin_hcu_matrix_load_128x16_b8(descriptor, dst, 0, true, false, false, false);
     }
 
     // OffsetBytes is an immediate relative to the caller's LDS base. It may
@@ -134,7 +124,7 @@ template <int BytesPerAccess> struct BufferLoadAccessor {
 };
 
 enum class MMADataType { FP8E4M3FN };
-enum class MMAEmitMode { InlineAsm, Builtin };
+enum class MMAEmitMode { Builtin };
 
 // A and B are selected pairs of adjacent VGPRs. Preserve the FP8/LIT layout
 // while exposing MMAC dependencies to aicc, including independent first D/C.
