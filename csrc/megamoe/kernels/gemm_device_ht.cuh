@@ -2453,7 +2453,7 @@ template <int32_t N, int K, int32_t GROUP_SIZE,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
-          bool kRegOptArg = false>
+          bool kRegOptArg = false, bool kDirectScatter = false>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -2471,7 +2471,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     char* a_lds,
     volatile uint32_t* p_bar_count,
     volatile uint32_t* p_bar_sense,
-    const int32_t n_block_base = -1)
+    const int32_t n_block_base = -1,
+    uint8_t* const* smem_dst_row_ptr = nullptr,
+    uint32_t smem_dst_row_ptr_lds = 0)
 {
     constexpr int kMmacRows = 16;
     constexpr int kMmacCols = 16;
@@ -2883,6 +2885,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // =========================================================================
     // Dequant and output: acc * s_last(row) * col_scale -> BF16
     // =========================================================================
+    if constexpr (kDirectScatter) {
+        asm volatile("" : "+s"(matrixB_scale));
+    }
     const bool full_block_valid =
         (m_block_start + BLOCK_M <= M) && (valid_m_u >= BLOCK_M);
 
@@ -2901,27 +2906,192 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         col_scale[n_frag][3] = cs.w;
     }
 
-    #pragma unroll
-    for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
-        if (m_loop * kMmacRows >= valid_m_u) break;
-        const int row = m_block_start + m_loop * kMmacRows + lane_row;
-        if (!full_block_valid &&
-            (row >= M || m_loop * kMmacRows + lane_row >= valid_m)) {
-            continue;
+    if constexpr (kDirectScatter) {
+        // D2 Step 2: Banded SMEM transpose direct scatter via dead a_lds.
+        // Uses explicit ds_read_b64 for cached destination row pointers,
+        // warp-aligned XGMI bursts (zero /96 split-row warps), and issues
+        // remote stores AFTER freeing band_lds so stores overlap next band.
+        constexpr int kBandStrideBf16 = BLOCK_N + 8;
+        static_assert(kAStages * BLOCK_M * BLOCK_K >=
+                          kMmacRows * kBandStrideBf16 * static_cast<int>(sizeof(hip_bfloat16)),
+                      "a_lds must hold 16 rows x (BLOCK_N+8) BF16 for direct scatter");
+        constexpr int kChunksPerRow = BLOCK_N / 8;  // 8 bf16 = 16B vec4i
+        constexpr int kTotalLanes = NUM_WARPS * kWarpSize;
+        static_assert((kTotalLanes % kChunksPerRow) == 0,
+                      "NUM_WARPS*64 must be a multiple of BLOCK_N/8");
+        constexpr bool kWarpAlignedBurst =
+            (BLOCK_N == 768 && NUM_WARPS == 12) || (BLOCK_N == 512 && NUM_WARPS == 8);
+        constexpr int kRowsPerPass =
+            kWarpAlignedBurst ? 8 : (kTotalLanes / kChunksPerRow);
+        static_assert((kMmacRows % kRowsPerPass) == 0,
+                      "16 rows must divide evenly by kRowsPerPass");
+        constexpr int kScatterPasses = kMmacRows / kRowsPerPass;
+        using vec4i = __attribute__((__vector_size__(16))) int32_t;
+        hip_bfloat16* const band_lds = reinterpret_cast<hip_bfloat16*>(a_lds);
+
+        int r_off0, c_off0;
+        if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
+            r_off0 = (warp_id < 8) ? warp_id : ((warp_id - 8) * 2 + (lane_id >> 5));
+            c_off0 = (warp_id < 8) ? lane_id : (64 + (lane_id & 31));
+        } else if constexpr (BLOCK_N == 512 && NUM_WARPS == 8) {
+            r_off0 = warp_id;
+            c_off0 = lane_id;
+        } else {
+            const int flat_tid = warp_id * kWarpSize + lane_id;
+            r_off0 = flat_tid / kChunksPerRow;
+            c_off0 = flat_tid % kChunksPerRow;
         }
-        const float row_scale = SMEM_SCALE_ROW(m_loop)[0];  // slot 0 = s_last
+        const int valid_rows = (valid_m_u < M) ? valid_m_u : M;
+        const int dst_vec4_col = (n_block_start / 8) + c_off0;
+
+        auto load_dst_ptr_lds = [&](int r_global) -> uint8_t* {
+            uint64_t raw;
+            const uint32_t lds_addr =
+                smem_dst_row_ptr_lds + static_cast<uint32_t>(r_global) * 8u;
+            asm volatile("ds_read_b64 %0, %1\n\t"
+                         : "=v"(raw)
+                         : "v"(lds_addr)
+                         : "memory");
+            return reinterpret_cast<uint8_t*>(raw);
+        };
+
+        auto epi_barrier = [&]() {
+            if constexpr (kAllWaveBarrier)
+                wait_lgkmcnt0_all_barrier_ht();
+            else
+                wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
+        };
+
+        // Pre-hoist s_last row scales before the band loop and use explicit
+        // global_store_dwordx4 so LLVM emits zero s_waitcnt vmcnt(0) between bands.
+        float row_scales[kMSubtiles];
         #pragma unroll
-        for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
-            const int col_base = n_block_start +
-                                 warp_id * kNFragments * kMmacCols +
-                                 n_frag * kMmacCols + lane_group * kMmacVgprs;
-            const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
-            const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
-            const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
-            const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
-            *reinterpret_cast<uint64_t*>(
-                MatrixC + static_cast<int64_t>(row) * C_stride + col_base) =
-                pack_bf16x4_ht(v0, v1, v2, v3);
+        for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+            row_scales[m_loop] =
+                (full_block_valid || (m_loop * kMmacRows + lane_row < valid_rows))
+                    ? SMEM_SCALE_ROW(m_loop)[0]
+                    : 0.0f;
+        }
+
+        // Drain final K-tile a_lds reads before band 0 writes a_lds.
+        epi_barrier();
+
+        if (full_block_valid) {
+            // Fast path (94%+ of 4K..16K tiles): 100% branch-free across all 8
+            // bands, with remote global_store_dwordx4 BEFORE epi_barrier() so
+            // SIInsertWaitcnts inserts ZERO s_waitcnt vmcnt(0) between bands and
+            // XGMI writes overlap epi_barrier() + next band's BF16 packing.
+            #pragma unroll
+            for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+                const float row_scale = row_scales[m_loop];
+                #pragma unroll
+                for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+                    const int local_col = warp_id * kNFragments * kMmacCols +
+                                          n_frag * kMmacCols + lane_group * kMmacVgprs;
+                    const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
+                    const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
+                    const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
+                    const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
+                    *reinterpret_cast<uint64_t*>(
+                        band_lds + lane_row * kBandStrideBf16 + local_col) =
+                        pack_bf16x4_ht(v0, v1, v2, v3);
+                }
+                epi_barrier();
+                vec4i p[kScatterPasses];
+                uint8_t* dst_p[kScatterPasses];
+                #pragma unroll
+                for (int pass = 0; pass < kScatterPasses; ++pass) {
+                    const int r_in_band = r_off0 + pass * kRowsPerPass;
+                    const int r_global = m_loop * kMmacRows + r_in_band;
+                    p[pass] = *reinterpret_cast<const vec4i*>(
+                        band_lds + r_in_band * kBandStrideBf16 + c_off0 * 8);
+                    dst_p[pass] = (smem_dst_row_ptr_lds != 0)
+                        ? load_dst_ptr_lds(r_global)
+                        : smem_dst_row_ptr[r_global];
+                }
+                wait_lgkmcnt_zero_ht();
+                #pragma unroll
+                for (int pass = 0; pass < kScatterPasses; ++pass) {
+                    const uint64_t gaddr = reinterpret_cast<uint64_t>(dst_p[pass]) +
+                                           static_cast<uint64_t>(dst_vec4_col) * 16ull;
+                    asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                 :
+                                 : "v"(gaddr), "v"(p[pass]));
+                }
+                if (m_loop + 1 < kMSubtiles) {
+                    epi_barrier();
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+                const int band_row_base = m_loop * kMmacRows;
+                if (band_row_base < valid_rows) {
+                    if (band_row_base + lane_row < valid_rows) {
+                        const float row_scale = row_scales[m_loop];
+                        #pragma unroll
+                        for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+                            const int local_col = warp_id * kNFragments * kMmacCols +
+                                                  n_frag * kMmacCols + lane_group * kMmacVgprs;
+                            const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
+                            const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
+                            const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
+                            const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
+                            *reinterpret_cast<uint64_t*>(
+                                band_lds + lane_row * kBandStrideBf16 + local_col) =
+                                pack_bf16x4_ht(v0, v1, v2, v3);
+                        }
+                    }
+                }
+                epi_barrier();
+                if (band_row_base < valid_rows) {
+                    #pragma unroll
+                    for (int pass = 0; pass < kScatterPasses; ++pass) {
+                        const int r_in_band = r_off0 + pass * kRowsPerPass;
+                        const int r_global = band_row_base + r_in_band;
+                        if (r_global < valid_rows) {
+                            const vec4i packed = *reinterpret_cast<const vec4i*>(
+                                band_lds + r_in_band * kBandStrideBf16 + c_off0 * 8);
+                            uint8_t* dp = (smem_dst_row_ptr_lds != 0)
+                                ? load_dst_ptr_lds(r_global)
+                                : smem_dst_row_ptr[r_global];
+                            wait_lgkmcnt_zero_ht();
+                            const uint64_t gaddr = reinterpret_cast<uint64_t>(dp) +
+                                                   static_cast<uint64_t>(dst_vec4_col) * 16ull;
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         :
+                                         : "v"(gaddr), "v"(packed));
+                        }
+                    }
+                }
+                if (m_loop + 1 < kMSubtiles) {
+                    epi_barrier();
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+            if (m_loop * kMmacRows >= valid_m_u) break;
+            const int row = m_block_start + m_loop * kMmacRows + lane_row;
+            if (!full_block_valid &&
+                (row >= M || m_loop * kMmacRows + lane_row >= valid_m)) {
+                continue;
+            }
+            const float row_scale = SMEM_SCALE_ROW(m_loop)[0];  // slot 0 = s_last
+            #pragma unroll
+            for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+                const int col_base = n_block_start +
+                                     warp_id * kNFragments * kMmacCols +
+                                     n_frag * kMmacCols + lane_group * kMmacVgprs;
+                const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
+                const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
+                const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
+                const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
+                *reinterpret_cast<uint64_t*>(
+                    MatrixC + static_cast<int64_t>(row) * C_stride + col_base) =
+                    pack_bf16x4_ht(v0, v1, v2, v3);
+            }
         }
     }
 

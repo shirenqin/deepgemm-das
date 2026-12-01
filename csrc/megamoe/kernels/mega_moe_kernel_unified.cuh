@@ -523,6 +523,10 @@ void mega_moe_fp8_kernel_unified(
                   (kSiluResultElems * sizeof(hip_bfloat16) >= kMathAmaxFloats * sizeof(float)),
                   "L1 row-amax partials must fit smem_silu_result");
 
+    // Pre-cached destination row pointers for HT L2 scatter (avoids 96x redundant
+    // token_src_metadata reads and sym_map_dst math in l2_scatter_rows).
+    __shared__ __align__(8) uint8_t* smem_dst_row_ptr[kLLGemm ? 1 : BLOCK_M];
+
     // Per-expert token counters for the dispatch pull loop.  Live only
     // during the dispatch phase, so the table shares smem_silu_result
     // storage (dead until the L1 amax / L2 boundary-table phases) instead
@@ -1543,16 +1547,13 @@ void mega_moe_fp8_kernel_unified(
                         + my_col_lane * kColsPerLaneI4);
                     vec4i packed = *gmem_ptr;
 
-                    const auto& meta = *workspace.get_token_src_metadata_ptr(m_base + my_row);
-                    const uint32_t dst_rank_idx = meta.rank_idx;
-                    const uint32_t dst_token_idx = meta.token_idx;
-                    const uint32_t dst_topk_idx = meta.topk_idx;
-
-                    void* dst_ptr = slices.combine_token_buffer.get_data_buffer(dst_token_idx, dst_topk_idx);
-                    auto* dst = reinterpret_cast<vec4i*>(sym_map_dst(dst_ptr, dst_rank_idx));
+                    auto* dst = reinterpret_cast<vec4i*>(smem_dst_row_ptr[my_row]);
                     dst[dst_col_base / kColsPerLaneI4 + my_col_lane] = packed;
 
 #if DG_MEGAMOE_DBUG
+                    const auto& meta = *workspace.get_token_src_metadata_ptr(m_base + my_row);
+                    const uint32_t dst_token_idx = meta.token_idx;
+                    const uint32_t dst_topk_idx = meta.topk_idx;
                     if (my_col_lane == 0 && dst_token_idx < 128u && dst_topk_idx < kNumTopk) {
                         atomicAdd(&smem_scatter_counts[dst_token_idx * kNumTopk + dst_topk_idx], 1u);
                         atomicAdd(&g_scatter_total[dst_token_idx * kNumTopk + dst_topk_idx], 1u);
@@ -1683,6 +1684,15 @@ void mega_moe_fp8_kernel_unified(
                     }
                     smem_l2_scale[row * kL2ScaleStrideHT + g] = v;
                 }
+                // Pre-cache destination row pointers for l2_scatter_rows before
+                // the existing barrier (zero extra barriers).
+                for (uint32_t r = thread_idx; r < valid_m; r += kNumThreads) {
+                    const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + r);
+                    void* dst_ptr = slices.combine_token_buffer.get_data_buffer(
+                        meta.token_idx, meta.topk_idx);
+                    smem_dst_row_ptr[r] = static_cast<uint8_t*>(
+                        sym_map_dst(dst_ptr, meta.rank_idx));
+                }
                 __syncthreads();
 #ifdef DG_MEGA_W12P_DBG
                 if (n_blk == 0 && thread_idx == 0 && sm_idx == 0 && m_idx == 0) {
@@ -1711,6 +1721,16 @@ void mega_moe_fp8_kernel_unified(
             // suffices.  Unused under LL (stages output in smem_l2_out).
             hip_bfloat16* const l2_output = reinterpret_cast<hip_bfloat16*>(
                 slices.l2_output_buffer.get_data_buffer(sm_idx));
+
+            constexpr uint32_t kL2TileNCheck = kUseL2W12X ? kL2WideN : BLOCK_N;
+            constexpr uint32_t kL2WarpsCheck = kUseL2W12X ? 12u : kNumMathWarpsL2;
+            constexpr bool kL2DirectScatter =
+                !kLLGemm && (DG_MEGAMOE_DBUG == 0) && (BLOCK_M == 128) &&
+                (kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TileNCheck + 8u) * sizeof(hip_bfloat16)) &&
+                (((kL2WarpsCheck * 64u) % (kL2TileNCheck / 8u)) == 0) &&
+                (!kUseL2W12X || !kL2HasTail ||
+                 ((8u * 64u) % (kL2TailN / 8u) == 0 &&
+                  kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TailN + 8u) * sizeof(hip_bfloat16)));
 
             if constexpr (kLLGemm) {
                 // ---- LL GEMM: groupwise tile over raw 3D weights, output
@@ -1796,10 +1816,13 @@ void mega_moe_fp8_kernel_unified(
                     } else if constexpr (kUseL2W12X) {
                         // L2-W12X: 768-wide tiles with 12 math warps, plus the
                         // single 512-wide tail tile on the proven 8-warp layout.
+                        const uint32_t dst_ptr_lds = kL2DirectScatter
+                            ? static_cast<uint32_t>(reinterpret_cast<size_t>(smem_dst_row_ptr))
+                            : 0u;
                         if (l2_wide_tile || !kL2HasTail) {
                             gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                      kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
-                                     12, kIsInt8, true, kAStagesHT, kRegOptTileKernel>(
+                                     12, kIsInt8, true, kAStagesHT, kRegOptTileKernel, kL2DirectScatter>(
                                 matrixA, l2_weights, expert_b_base_l2,
                                 matrixA_scale, matrixB_scale,
                                 0, n_blk, valid_m, l2_output,
@@ -1809,11 +1832,12 @@ void mega_moe_fp8_kernel_unified(
                                 smem_l2_scale,
                                 a_lds_ht,
                                 &smem_bar_count, &smem_bar_sense,
-                                static_cast<int32_t>(n_col_base));
+                                static_cast<int32_t>(n_col_base),
+                                smem_dst_row_ptr, dst_ptr_lds);
                         } else if constexpr (kL2HasTail) {
                             gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                      kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
-                                     8, kIsInt8, true, kAStagesHT, kRegOptTileKernel>(
+                                     8, kIsInt8, true, kAStagesHT, kRegOptTileKernel, kL2DirectScatter>(
                                 matrixA, l2_weights, expert_b_base_l2,
                                 matrixA_scale, matrixB_scale,
                                 0, n_blk, valid_m, l2_output,
@@ -1823,13 +1847,17 @@ void mega_moe_fp8_kernel_unified(
                                 smem_l2_scale,
                                 a_lds_ht,
                                 &smem_bar_count, &smem_bar_sense,
-                                static_cast<int32_t>(n_col_base));
+                                static_cast<int32_t>(n_col_base),
+                                smem_dst_row_ptr, dst_ptr_lds);
                         }
                     } else {
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
+                        const uint32_t dst_ptr_lds = kL2DirectScatter
+                            ? static_cast<uint32_t>(reinterpret_cast<size_t>(smem_dst_row_ptr))
+                            : 0u;
                         gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
-                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel>(
+                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel, kL2DirectScatter>(
                             matrixA, l2_weights, expert_b_base_l2,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
@@ -1839,13 +1867,24 @@ void mega_moe_fp8_kernel_unified(
                             smem_l2_scale,
                             a_lds_ht,
                             &smem_bar_count, &smem_bar_sense,
-                            static_cast<int32_t>(n_col_base));
+                            static_cast<int32_t>(n_col_base),
+                            smem_dst_row_ptr, dst_ptr_lds);
                     }
                 } else {
                     // Same s_barrier mirror for the L2 GEMM stage barriers.
-                    constexpr int kL2GemmStageBars = L2_SHAPE_K / BLOCK_K;
+                    constexpr int kL2GemmStageBars =
+                        (L2_SHAPE_K / BLOCK_K) + (kL2DirectScatter ? (2 * (BLOCK_M / 16)) : 0);
                     for (int i = 0; i < kL2GemmStageBars; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
+                }
+                if constexpr (BLOCK_M >= 256) {
+                    for (uint32_t r = thread_idx; r < valid_m; r += kNumThreads) {
+                        const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + r);
+                        void* dst_ptr = slices.combine_token_buffer.get_data_buffer(
+                            meta.token_idx, meta.topk_idx);
+                        smem_dst_row_ptr[r] = static_cast<uint8_t*>(
+                            sym_map_dst(dst_ptr, meta.rank_idx));
+                    }
                 }
             }  // kLLGemm L2 family
 
@@ -1879,7 +1918,7 @@ void mega_moe_fp8_kernel_unified(
                     auto* dst = reinterpret_cast<int2*>(sym_map_dst(dst_ptr, dst_rank_idx));
                     dst[n_blk * kWarpSizeLocal + lane] = packed;
                 }
-            } else {
+            } else if constexpr (!kL2DirectScatter) {
                 // HT: int4 scatter from l2_output_buffer (GMEM).
                 // L2-W12X wide tiles are covered by two contiguous segments --
                 // [0,512) at 64 lanes/row and [512,768) at 32 lanes/row -- so
@@ -1888,11 +1927,6 @@ void mega_moe_fp8_kernel_unified(
                 // Every other tile keeps the single full-width segment.
                 if constexpr (kUseL2W12X) {
                     if (l2_wide_tile || !kL2HasTail) {
-                        // Flat chunk grid over the 768-wide tile (96
-                        // chunks/row).  Measured better than the two-segment
-                        // split: one remote transaction per (row, chunk) and
-                        // one metadata read per chunk beat two passes with
-                        // differing burst sizes.
                         l2_scatter_rows(std::integral_constant<uint32_t, kL2WideN / 8>{},
                                         l2_output, m_idx, valid_m,
                                         kL2ScatterSrcStride,
