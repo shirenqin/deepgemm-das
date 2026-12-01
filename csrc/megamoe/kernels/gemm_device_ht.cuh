@@ -1639,7 +1639,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         constexpr float kInvQmax = kIsInt8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
         const float clamped_amax = fmaxf(row_amax, kIsInt8 ? 1.0e-6f : 1.0e-4f);
         const float scale = clamped_amax * kInvQmax;
-        const float inv_scale = qmax * __frcp_rn(clamped_amax);
+        float inv_scale = qmax * __frcp_rn(clamped_amax);
+        // Prevent -ffast-math from reassociating (s * (qmax * rcp)) into
+        // separate (s * qmax) * rcp multiplies per element inside the loop.
+        asm volatile("" : "+v"(inv_scale));
 
         uint32_t packed[kSiluSlots];
         #pragma unroll
@@ -1662,6 +1665,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                           << (i * 8));
                 }
             } else {
+#if defined(__gfx938__)
+                p = __builtin_hcu_cvt_pk_fp8_f32(q[0], q[1], p, false);
+                p = __builtin_hcu_cvt_pk_fp8_f32(q[2], q[3], p, true);
+#else
                 #pragma unroll
                 for (int i = 0; i < kMmacVgprs; i += 2) {
                     float2 f2{q[i], q[i + 1]};
@@ -1670,6 +1677,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                     p |= (static_cast<uint32_t>(
                               *reinterpret_cast<uint16_t*>(&fp8x2)) << (i * 8));
                 }
+#endif
             }
             packed[s_idx] = p;
         }
@@ -1678,66 +1686,76 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         // pairs).  A two-fragment warp gathers one 16B chunk, the light warps
         // of a non-uniform split own 8 columns and emit one 8B store.  All
         // indices stay compile-time so packed[] never spills to local memory.
+        // Use explicit global_store_dwordx4/dword so the opaque pointer fence
+        // above does not degrade writes into flat_store + lgkmcnt(0) stalls.
         if (row_ok) {
             if constexpr (kHalfWavePair) {
+                const uint64_t row_out_addr =
+                    reinterpret_cast<uint64_t>(l2_token_out) +
+                    static_cast<uint64_t>(static_cast<int64_t>(m_idx + row_local) * ih +
+                                          out_base + warp_id * kOutPerWarp);
                 #pragma unroll
                 for (int chunk = 0; chunk < kOutPerWarp / 16; ++chunk) {
-                    uint4 v4;
-                    v4.x = __shfl(packed[chunk], lane_id);
-                    v4.y = __shfl(packed[chunk], lane_id + 16);
-                    v4.z = __shfl(packed[chunk], lane_id + 32);
-                    v4.w = __shfl(packed[chunk], lane_id + 48);
+                    vec4_u32 v4;
+                    v4[0] = packed[chunk];
+                    v4[1] = static_cast<uint32_t>(__shfl(packed[chunk], lane_id + 16));
+                    v4[2] = static_cast<uint32_t>(__shfl(packed[chunk], lane_id + 32));
+                    v4[3] = static_cast<uint32_t>(__shfl(packed[chunk], lane_id + 48));
                     if (lane_id < 16) {
-                        *reinterpret_cast<uint4*>(
-                            l2_token_out +
-                            static_cast<int64_t>(m_idx + row_local) * ih +
-                            out_base + warp_id * kOutPerWarp + chunk * 16) = v4;
+                        const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(chunk * 16);
+                        asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                     : : "v"(dst_addr), "v"(v4));
                     }
                 }
             } else if constexpr (kNonUniformFrags) {
+                const uint64_t row_out_addr =
+                    reinterpret_cast<uint64_t>(l2_token_out) +
+                    static_cast<uint64_t>(static_cast<int64_t>(m_idx + row_local) * ih +
+                                          out_base + my_out_base);
                 #pragma unroll
                 for (int pair = 0; pair < kNFragMax / 2; ++pair) {
                     if (pair * 2 + 1 < my_frags) {
-                        uint4 v4;
-                        v4.x = __shfl(packed[pair * 2 + 0], lane_id);
-                        v4.y = __shfl(packed[pair * 2 + 0], lane_id + 16);
-                        v4.z = __shfl(packed[pair * 2 + 1], lane_id);
-                        v4.w = __shfl(packed[pair * 2 + 1], lane_id + 16);
+                        vec4_u32 v4;
+                        v4[0] = packed[pair * 2 + 0];
+                        v4[1] = static_cast<uint32_t>(__shfl(packed[pair * 2 + 0], lane_id + 16));
+                        v4[2] = packed[pair * 2 + 1];
+                        v4[3] = static_cast<uint32_t>(__shfl(packed[pair * 2 + 1], lane_id + 16));
                         if (lane_id < 16) {
-                            *reinterpret_cast<uint4*>(
-                                l2_token_out +
-                                static_cast<int64_t>(m_idx + row_local) * ih +
-                                out_base + my_out_base + pair * 16) = v4;
+                            const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(pair * 16);
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         : : "v"(dst_addr), "v"(v4));
                         }
                     }
                 }
                 #pragma unroll
                 for (int f = 0; f < kNFragMax; ++f) {
                     if ((my_frags & 1) && f == my_frags - 1) {
-                        uint2 v2;
-                        v2.x = __shfl(packed[f], lane_id);
-                        v2.y = __shfl(packed[f], lane_id + 16);
+                        const uint32_t lo = packed[f];
+                        const uint32_t hi = static_cast<uint32_t>(__shfl(packed[f], lane_id + 16));
+                        const uint64_t v2 = (static_cast<uint64_t>(hi) << 32) | lo;
                         if (lane_id < 16) {
-                            *reinterpret_cast<uint2*>(
-                                l2_token_out +
-                                static_cast<int64_t>(m_idx + row_local) * ih +
-                                out_base + my_out_base + f * 8) = v2;
+                            const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(f * 8);
+                            asm volatile("global_store_dwordx2 %0, %1, off\n\t"
+                                         : : "v"(dst_addr), "v"(v2));
                         }
                     }
                 }
             } else {
+                const uint64_t row_out_addr =
+                    reinterpret_cast<uint64_t>(l2_token_out) +
+                    static_cast<uint64_t>(static_cast<int64_t>(m_idx + row_local) * ih +
+                                          out_base + warp_id * kOutPerWarp);
                 #pragma unroll
                 for (int chunk = 0; chunk < kOutPerWarp / 16; ++chunk) {
-                    uint4 v4;
-                    v4.x = __shfl(packed[chunk * 2 + 0], lane_id);
-                    v4.y = __shfl(packed[chunk * 2 + 0], lane_id + 16);
-                    v4.z = __shfl(packed[chunk * 2 + 1], lane_id);
-                    v4.w = __shfl(packed[chunk * 2 + 1], lane_id + 16);
+                    vec4_u32 v4;
+                    v4[0] = packed[chunk * 2 + 0];
+                    v4[1] = static_cast<uint32_t>(__shfl(packed[chunk * 2 + 0], lane_id + 16));
+                    v4[2] = packed[chunk * 2 + 1];
+                    v4[3] = static_cast<uint32_t>(__shfl(packed[chunk * 2 + 1], lane_id + 16));
                     if (lane_id < 16) {
-                        *reinterpret_cast<uint4*>(
-                            l2_token_out +
-                            static_cast<int64_t>(m_idx + row_local) * ih +
-                            out_base + warp_id * kOutPerWarp + chunk * 16) = v4;
+                        const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(chunk * 16);
+                        asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                     : : "v"(dst_addr), "v"(v4));
                     }
                 }
             }
@@ -1746,14 +1764,18 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         // group share row_amax; guard to the first warp of the group).
         if (lane_id < 16 && row_ok &&
             warp_id % kWarpsPerGroup == 0) {
-            l2_sf[static_cast<int64_t>(m_idx + row_local) * sf_stride
-                  + group_idx] = scale;
+            const uint64_t sf_addr = reinterpret_cast<uint64_t>(
+                &l2_sf[static_cast<int64_t>(m_idx + row_local) * sf_stride + group_idx]);
+            asm volatile("global_store_dword %0, %1, off\n\t"
+                         : : "v"(sf_addr), "v"(scale));
         }
     }
 #else
     (void)silu_pk; (void)group_warp_base; (void)kWarpsPerGroup;
 #endif
     }  // mh round
+    // Drain all global_store writes before caller signals L2 arrival.
+    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
 
     #undef B_EVEN_AT_HT
     #undef B_ODD_AT_HT
