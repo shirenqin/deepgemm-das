@@ -90,6 +90,18 @@ __device__ __forceinline__ vec4_u32 make_matrix_resource_ht(const T* ptr,
     return rsrc;
 }
 
+__device__ __forceinline__ vec4_u32 make_matrix_resource_uniform_ht(
+    uint64_t addr, int stride) {
+    vec4_u32 rsrc;
+    rsrc[0] = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+        static_cast<int>(static_cast<uint32_t>(addr))));
+    rsrc[1] = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+        static_cast<int>(static_cast<uint32_t>(addr >> 32)))) & 0xffffu;
+    rsrc[2] = static_cast<uint32_t>(stride);
+    rsrc[3] = 0u;
+    return rsrc;
+}
+
 __forceinline__ __device__ void buffer_load_i32x4_ht(const char* base,
                                                       vec4_i32& value,
                                                       int byte_offset) {
@@ -325,6 +337,15 @@ __device__ __forceinline__ void wait_lgkmcnt0_subset_barrier_ht(
                  :: "s"(SRSRC), "s"(soffset)                                 \
                  : "memory");                                                 \
     __builtin_amdgcn_sched_barrier(0);                                         \
+  } while (0)
+
+// Fast path when SRSRC and SOFFSET (LDS addr | 0x80000000) are warp-uniform
+// SGPRs; omits the conservative s_nop 4 and outer sched_barriers.
+#define MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(SOFFSET, SRSRC)                    \
+  do {                                                                         \
+    asm volatile("matrix_load_64x16_b8 %0, %1, moffset:0 t lds\n\t"           \
+                 :: "s"(SRSRC), "s"(SOFFSET)                                  \
+                 : "memory");                                                  \
   } while (0)
 
 #define MATRIX_LOAD_128X16_B8_T_LDS_HT(LDSADDR, SRSRC)                        \
@@ -1099,23 +1120,36 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #define B_ODD_AT_HT(IDX) \
         ((IDX) == 0 ? b_odd0 : (IDX) == 1 ? b_odd1 : (IDX) == 2 ? b_odd2 : b_odd3)
 
-    const char* a_ptr_base0 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K;
-    const char* a_ptr_base1 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m1) * K;
+    const uint64_t a_raw_base0 = reinterpret_cast<uint64_t>(
+        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K);
+    const uint64_t a_addr_base0 =
+        static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0))))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0 >> 32))))) << 32);
+    const uint64_t a_addr_base1 =
+        a_addr_base0 + static_cast<uint64_t>(static_cast<int64_t>(NUM_WARPS * kMmacRows) * K);
+    const uint32_t a_lds_soffset_base0 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes0) | 0x80000000u)));
+    const uint32_t a_lds_soffset_base1 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes1) | 0x80000000u)));
 
-    #define LOAD_A_TILE_PAIR_HT(STAGE_BASE, K_OFFSET) \
+    #define LOAD_A_TILE_PAIR_HT(STAGE_OFF, K_OFFSET) \
         do { \
             if (do_load_a0) { \
-                const char* a0 = a_ptr_base0 + static_cast<int64_t>(K_OFFSET); \
-                vec4_u32 srsrc0 = make_matrix_resource_ht(a0, K); \
-                MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes0, srsrc0); \
+                const vec4_u32 srsrc0 = make_matrix_resource_uniform_ht( \
+                    a_addr_base0 + static_cast<uint64_t>(K_OFFSET), K); \
+                const uint32_t soff0 = a_lds_soffset_base0 + static_cast<uint32_t>(STAGE_OFF); \
+                MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff0, srsrc0); \
             } \
             if constexpr (kNumALoadsPerWarp > 1) { \
                 if (do_load_a1) { \
-                    const char* a1 = a_ptr_base1 + static_cast<int64_t>(K_OFFSET); \
-                    vec4_u32 srsrc1 = make_matrix_resource_ht(a1, K); \
-                    MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes1, srsrc1); \
+                    const vec4_u32 srsrc1 = make_matrix_resource_uniform_ht( \
+                        a_addr_base1 + static_cast<uint64_t>(K_OFFSET), K); \
+                    const uint32_t soff1 = a_lds_soffset_base1 + static_cast<uint32_t>(STAGE_OFF); \
+                    MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff1, srsrc1); \
                 } \
             } \
         } while (0)
@@ -1254,10 +1288,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> regs
     // =========================================================================
     {
-        LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        LOAD_A_TILE_PAIR_HT(0, 0);
         LOAD_B_TILE_HT(0, B_EVEN_AT_HT);
         if (k_tiles > 1) {
-            LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            LOAD_A_TILE_PAIR_HT(kAStageBytes, BLOCK_K);
             LOAD_B_TILE_HT(1, B_ODD_AT_HT);
         }
     }
@@ -1275,7 +1309,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     for (; k_tile + 2 < k_tiles; k_tile += 2) {
         stage_sync(1);
         LOAD_A_TILE_PAIR_HT(
-            a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
+            (((k_tile + 2) % kAStages) * kAStageBytes),
             (k_tile + 2) * BLOCK_K);
         COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
         LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
@@ -1286,7 +1320,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         stage_sync(1);
         if (k_tile + 3 < k_tiles) {
             LOAD_A_TILE_PAIR_HT(
-                a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
+                (((k_tile + 3) % kAStages) * kAStageBytes),
                 (k_tile + 3) * BLOCK_K);
         }
         COMPUTE_TILE_HT(k_tile + 1, B_ODD_AT_HT);
@@ -2624,23 +2658,36 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     #define B_ODD_AT_HT(IDX) \
         ((IDX) == 0 ? b_odd0 : (IDX) == 1 ? b_odd1 : (IDX) == 2 ? b_odd2 : b_odd3)
 
-    const char* a_ptr_base0 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K;
-    const char* a_ptr_base1 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m1) * K;
+    const uint64_t a_raw_base0 = reinterpret_cast<uint64_t>(
+        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K);
+    const uint64_t a_addr_base0 =
+        static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0))))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0 >> 32))))) << 32);
+    const uint64_t a_addr_base1 =
+        a_addr_base0 + static_cast<uint64_t>(static_cast<int64_t>(NUM_WARPS * kMmacRows) * K);
+    const uint32_t a_lds_soffset_base0 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes0) | 0x80000000u)));
+    const uint32_t a_lds_soffset_base1 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes1) | 0x80000000u)));
 
-    #define LOAD_A_TILE_PAIR_HT(STAGE_BASE, K_OFFSET) \
+    #define LOAD_A_TILE_PAIR_HT(STAGE_OFF, K_OFFSET) \
         do { \
             if (do_load_a0) { \
-                const char* a0 = a_ptr_base0 + static_cast<int64_t>(K_OFFSET); \
-                vec4_u32 srsrc0 = make_matrix_resource_ht(a0, K); \
-                MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes0, srsrc0); \
+                const vec4_u32 srsrc0 = make_matrix_resource_uniform_ht( \
+                    a_addr_base0 + static_cast<uint64_t>(K_OFFSET), K); \
+                const uint32_t soff0 = a_lds_soffset_base0 + static_cast<uint32_t>(STAGE_OFF); \
+                MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff0, srsrc0); \
             } \
             if constexpr (kNumALoadsPerWarp > 1) { \
                 if (do_load_a1) { \
-                    const char* a1 = a_ptr_base1 + static_cast<int64_t>(K_OFFSET); \
-                    vec4_u32 srsrc1 = make_matrix_resource_ht(a1, K); \
-                    MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes1, srsrc1); \
+                    const vec4_u32 srsrc1 = make_matrix_resource_uniform_ht( \
+                        a_addr_base1 + static_cast<uint64_t>(K_OFFSET), K); \
+                    const uint32_t soff1 = a_lds_soffset_base1 + static_cast<uint32_t>(STAGE_OFF); \
+                    MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff1, srsrc1); \
                 } \
             } \
         } while (0)
@@ -2819,10 +2866,10 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> set A
     // =========================================================================
     {
-        LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        LOAD_A_TILE_PAIR_HT(0, 0);
         LOAD_B_TILE_HT(0, B_EVEN_AT_HT);
         if (k_tiles > 1) {
-            LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            LOAD_A_TILE_PAIR_HT(kAStageBytes, BLOCK_K);
             LOAD_B_TILE_HT(1, B_ODD_AT_HT);
         }
     }
@@ -2837,7 +2884,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     for (; k_tile + 2 < k_tiles; k_tile += 2) {
         stage_sync(1);
         LOAD_A_TILE_PAIR_HT(
-            a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
+            (((k_tile + 2) % kAStages) * kAStageBytes),
             (k_tile + 2) * BLOCK_K);
 
         const bool gw_boundary = (k_tile > 0 && in_grp == 0);
@@ -2847,7 +2894,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         stage_sync(1);
         if (k_tile + 3 < k_tiles) {
             LOAD_A_TILE_PAIR_HT(
-                a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
+                (((k_tile + 3) % kAStages) * kAStageBytes),
                 (k_tile + 3) * BLOCK_K);
         }
         COMPUTE_TILE_GW_HT(k_tile + 1, B_ODD_AT_HT, false, grp_idx);
