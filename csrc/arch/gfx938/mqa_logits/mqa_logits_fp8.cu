@@ -137,7 +137,7 @@ hipError_t launch_mqa_logits_fp8(const MqaFp8Params &p, hipStream_t stream, uint
     if (!grid.x || !grid.y)
         return hipSuccess;
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
-    const Kernel kernel = p.output_compressed ? select_m64<true>(p) : select_m64<false>(p);
+    const Kernel kernel = p.output_compact ? select_m64<true>(p) : select_m64<false>(p);
     hipLaunchKernelGGL(kernel, dim3(grid.x, grid.y), dim3(common::kTiledThreads), 0, stream, p);
     return hipGetLastError();
 #else
@@ -191,12 +191,12 @@ torch::Tensor compute_dense_output(const torch::Tensor &Q, const torch::Tensor &
 
 // Compact [M,W] output has align(W,256) row stride and no padding fill.
 template <class DeviceProps>
-torch::Tensor compute_packed_output(const torch::Tensor &Q, const torch::Tensor &K,
+torch::Tensor compute_compact_output(const torch::Tensor &Q, const torch::Tensor &K,
                                     const torch::Tensor &weights, const torch::Tensor &ks,
                                     const torch::Tensor &ke, int m, int n, int h, int d,
                                     const torch::optional<torch::Tensor> &kv_scale, bool scaled,
                                     int64_t max_seqlen_k, const DeviceProps *prop) {
-    const int64_t width = deepgemm::mqa::common::checked_output_width(true, max_seqlen_k, n);
+    const int64_t width = deepgemm::mqa::common::checked_compact_width(max_seqlen_k);
     auto result = deepgemm::mqa::common::allocate_compact_output(Q, m, width);
     if (!m || !n)
         return result;
@@ -205,7 +205,7 @@ torch::Tensor compute_packed_output(const torch::Tensor &Q, const torch::Tensor 
     p.out = result.data_ptr<float>();
     p.out_stride_m = result.stride(0);
     p.clean_logits = 0;
-    p.output_compressed = 1;
+    p.output_compact = 1;
     p.output_width = uint32_t(width);
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
     auto status = launch_mqa_logits_fp8(p, stream, prop->maxGridSize[0], prop->maxGridSize[1]);
@@ -255,7 +255,7 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
     if (!max_seqlen_k.has_value())
         return compute_dense_output(Q, K, weights, ks, ke, m, n, h, d, kv_scale, scaled,
                                     clean_logits, out, prop);
-    return compute_packed_output(Q, K, weights, ks, ke, m, n, h, d, kv_scale, scaled,
+    return compute_compact_output(Q, K, weights, ks, ke, m, n, h, d, kv_scale, scaled,
                                  *max_seqlen_k, prop);
 }
 } // namespace deepgemm::mqa::fp8

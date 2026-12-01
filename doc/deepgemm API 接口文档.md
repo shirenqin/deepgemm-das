@@ -784,6 +784,7 @@ logits = deepgemm.mqa_logits(
 - 令 `L[m]=max(e[m]-s[m], 0)`，第 `m` 行的第 `j` 列对应原始 KV 位置 `s[m]+j`；仅 `0 <= j < L[m]` 的前缀有效。
 - 调用方必须保证 `W >= L[m]` 对所有行成立。接口不会在主机端读取窗口来检查容量，Graph 回放时也须满足该约束。
 - BF16、INT8、FP8 和 packed FP4 compact 输出由算子分配，有效前缀后的区域不做填充，内容未指定。`clean_logits` 接受但忽略，`D_out` 只适用于 dense。
+- 下游 `topk` 须按各行有效长度 `L[m]` 读取前缀并使用实际行步长；不能直接对包含未初始化尾部的整个 `[M,W]` 调用 `torch.topk`。若需要对全宽排序，调用方应先把无效尾部掩码为 `-inf`。
 - BF16 的完整输出及压缩输出均使用固定 32×256 tile，仅按尾块与写回模式特化。INT8 和 FP8 的完整输出及压缩输出均使用 64×256 tile，按输入和输出模式选择尾块和写回特化。
 
 ```python
@@ -802,7 +803,8 @@ logits_compact = deepgemm.mqa_logits(
 原先以 Tensor 参数传入 `max_seqlen_k=W` 的调用需迁移到上述 tuple 写法。
 
 单测：`python3 -m pytest -q op_test/test_mqa_logits.py`。
-正确性与测速：`python3 op_test/test_mqa_logits.py`，直接输出逐用例的正确性及计时结果；更多选项见 `--help`。
+直接执行 `python3 op_test/test_mqa_logits.py -q` 同样运行 pytest 回归；该脚本不包含性能测试。
+可用 `-k official` / `-k offsets` 分别筛选官方矩阵和偏移回归；设置 `MQA_TEST_REPORT` 可导出逐用例数值误差。
 
 ##### BF16 Q / packed FP4 K
 

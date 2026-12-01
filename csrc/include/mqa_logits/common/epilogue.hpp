@@ -15,44 +15,6 @@ __device__ __forceinline__ void store4(float *destination, F4 value) {
 
 __device__ __forceinline__ void store1(float *destination, float value) { *destination = value; }
 
-// The input/scales retain their global KV column. Only the output is rebased.
-// This helper is used by no-clean/compact epilogues; dense clean fast paths
-// retain their existing stores and mask handling.
-template <class Params>
-__device__ __forceinline__ void store_window_value(const Params &p, int64_t row,
-                                                   int64_t col, float value) {
-    if (row < 0 || row >= p.m || col < 0 || col >= p.n)
-        return;
-    const Window w = load_window(p.ks, p.ke, p.n, row);
-    if (col < w.start || col >= w.end)
-        return;
-    const int64_t out_col = p.output_compressed ? col - w.start : col;
-    if (p.output_compressed && uint64_t(out_col) >= uint64_t(p.output_width))
-        return;
-    store1(p.out + row * p.out_stride_m + out_col, value);
-}
-
-template <class Params>
-__device__ __forceinline__ void store_window4(const Params &p, int64_t row,
-                                              int64_t col, F4 value) {
-    if (row < 0 || row >= p.m)
-        return;
-    const Window w = load_window(p.ks, p.ke, p.n, row);
-    if (col >= 0 && col + 3 < p.n && w.start <= col && col + 3 < w.end) {
-        const int64_t out_col = p.output_compressed ? col - w.start : col;
-        if (!p.output_compressed || uint64_t(out_col + 3) < uint64_t(p.output_width)) {
-            float *dst = p.out + row * p.out_stride_m + out_col;
-            if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
-                store4(dst, value);
-                return;
-            }
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-        store_window_value(p, row, col + j, value[j]);
-}
-
 // AlignN is the logical N divisibility. An arbitrary caller-owned output may
 // have weaker base/row alignment; retain scalar fallback without touching padding.
 template <int AlignN>
@@ -93,7 +55,6 @@ __device__ __forceinline__ void fill_empty_tile(float *out, int64_t stride, int6
 }
 
 struct RowWindow { int32_t start, end; };
-struct EmptyWindow {};
 
 template <bool Packet = true, class Params>
 __device__ __forceinline__ TileWindow compact_window(const Params &p, int64_t m0,
@@ -148,13 +109,6 @@ __device__ __forceinline__ void compact_store4(const Params &p, int64_t row,
     }
 }
 
-template <class Params>
-__device__ __forceinline__ void compact_store1(const Params &p, int64_t row,
-    int64_t col, float value, RowWindow w, bool tile_full) {
-    if (tile_full || (w.start <= col && col < w.end))
-        p.out[row * p.out_stride_m + col - w.start] = value;
-}
-
 } // namespace deepgemm::mqa::common
 
 namespace deepgemm::mqa::fp8 {
@@ -169,12 +123,6 @@ template <int AlignN>
 __device__ __forceinline__ void fill_empty_tile(const MqaFp8Params &p, int64_t m0, int64_t n0,
                                                 int valid_m, int valid_n, int wave, int lane) {
     common::fill_empty_tile<AlignN>(p.out, p.out_stride_m, m0, n0, valid_m, valid_n, wave, lane);
-}
-
-__device__ __forceinline__ void empty_output(const MqaFp8Params &p, int64_t m0, int64_t n0, int vm,
-                                             int vn) {
-    for (int i = threadIdx.x; i < vm * vn; i += 256)
-        p.out[(m0 + i / vn) * p.out_stride_m + n0 + i % vn] = -__builtin_inff();
 }
 
 using common::RowWindow;

@@ -16,7 +16,6 @@ using common::I2;
 using common::I4;
 using common::load_window;
 using common::output_vector_aligned;
-using common::small_window;
 using common::store1;
 using common::store_logits4;
 using common::tail_rows;

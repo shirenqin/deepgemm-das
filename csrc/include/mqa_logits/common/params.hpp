@@ -8,8 +8,9 @@
 
 namespace deepgemm::mqa::common {
 struct MqaParams {
-    // Preserve the audited device argument offsets. No public/versioned ABI.
-    uint32_t output_compressed = 0;
+    // Internal host/device launch arguments; offsets are checked below.
+    // 0: dense global KV columns; 1: compact columns relative to the row window.
+    uint32_t output_compact = 0;
     uint32_t output_width = 0;
     uint32_t reserved_header[2]{};
     const uint8_t *q;
@@ -31,7 +32,7 @@ struct MqaParams {
 };
 
 static_assert(std::is_standard_layout_v<MqaParams>);
-static_assert(offsetof(MqaParams, output_compressed) == 0);
+static_assert(offsetof(MqaParams, output_compact) == 0);
 static_assert(offsetof(MqaParams, output_width) == 4);
 static_assert(offsetof(MqaParams, q) == 16);
 static_assert(offsetof(MqaParams, ks) == 128);

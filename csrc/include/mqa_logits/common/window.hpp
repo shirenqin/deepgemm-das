@@ -45,26 +45,6 @@ __device__ __forceinline__ TileWindow classify_window(const Params &p, int64_t m
     return {any, full};
 }
 
-template <bool Clean, class Params>
-__device__ __forceinline__ TileWindow small_window(const Params &p, int64_t m0, int64_t n0, int vm,
-                                                   int vn, int lane) {
-    if (!p.ks && !p.ke)
-        return {true, true};
-    bool any = false, covered = true;
-    if (lane < vm) {
-        const Window w = load_window(p.ks, p.ke, p.n, m0 + lane);
-        any = w.start < w.end && w.start < n0 + vn && w.end > n0;
-        if constexpr (Clean)
-            covered = w.start <= n0 && w.end >= n0 + vn;
-    }
-    // Every wave examines the same logical query rows, even when BM < 64.
-    const bool active = __ballot(any) != 0;
-    bool full = false;
-    if constexpr (Clean)
-        full = __ballot(!covered) == 0;
-    return {active, full};
-}
-
 } // namespace deepgemm::mqa::common
 
 namespace deepgemm::mqa::fp8 {
@@ -73,5 +53,4 @@ using common::load_window;
 using common::TileWindow;
 using common::Window;
 using common::classify_window;
-using common::small_window;
 } // namespace deepgemm::mqa::fp8

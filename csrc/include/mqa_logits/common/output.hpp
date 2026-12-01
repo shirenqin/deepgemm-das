@@ -71,20 +71,12 @@ inline bool rows_overlap(ByteRows a, ByteRows b) {
     return false;
 }
 
-inline int64_t checked_output_width(bool compressed,
-                                    const torch::optional<int64_t> &max_seqlen_k,
-                                    int64_t n) {
-    if (!compressed) {
-        TORCH_CHECK(!max_seqlen_k.has_value(),
-                    "mqa_logits: max_seqlen_k requires compact output");
-        return n;
-    }
-    TORCH_CHECK(max_seqlen_k.has_value(),
-                "mqa_logits: compact output requires explicit max_seqlen_k");
-    TORCH_CHECK(*max_seqlen_k > 0 &&
-                    *max_seqlen_k <= std::numeric_limits<int32_t>::max(),
+// Compact output always has an explicit width; dense output uses N directly.
+inline int64_t checked_compact_width(int64_t max_seqlen_k) {
+    TORCH_CHECK(max_seqlen_k > 0 &&
+                    max_seqlen_k <= std::numeric_limits<int32_t>::max(),
                 "mqa_logits: max_seqlen_k must be in [1, INT32_MAX]");
-    return *max_seqlen_k;
+    return max_seqlen_k;
 }
 
 // PyTorch's caching allocator can return a 512-byte-offset block. Reserve

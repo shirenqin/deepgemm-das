@@ -150,7 +150,9 @@ def mqa_logits(*args, **kwargs) -> Tensor:
     Tuple inputs select BF16, INT8, FP8 E4M3FN, or BF16 Q with packed FP4 K.
     The output is FP32 [M,W] with row stride align(W,256). W must cover
     every window. Only the valid prefix of each window is defined; the remaining
-    columns are uninitialized. clean_logits is accepted and ignored for tuples.
+    columns are uninitialized. Downstream top-k must respect per-row valid
+    lengths and the output stride, or mask the tail before sorting all W columns.
+    clean_logits is accepted and ignored for tuples.
 
     For FP4, pass BF16 Q [M,H,128], E2M1 K packed into int8 [N,64],
     and int32 [N] scales containing four UE8M0 bytes per key. FP4 requires

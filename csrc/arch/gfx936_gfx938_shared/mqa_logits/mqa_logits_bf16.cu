@@ -97,7 +97,7 @@ hipError_t launch_mqa_logits_bf16(const MqaBf16Params &p, hipStream_t stream, ui
     if (!grid.x || !grid.y)
         return hipSuccess;
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
-    const common::Kernel kernel = p.output_compressed ? select_tile<true, false>(p)
+    const common::Kernel kernel = p.output_compact ? select_tile<true, false>(p)
         : p.clean_logits ? select_tile<false, true>(p)
                          : select_tile<false, false>(p);
     hipLaunchKernelGGL(kernel, dim3(grid.x, grid.y), dim3(common::kTiledThreads), 0, stream, p);
@@ -151,11 +151,11 @@ torch::Tensor compute_dense_output(
 
 // Compact [M,W] output with align(W,256) row stride, after shared checks.
 template <class DeviceProps>
-torch::Tensor compute_packed_output(
+torch::Tensor compute_compact_output(
     const torch::Tensor &Q, const torch::Tensor &K, const torch::Tensor &weights,
     const torch::Tensor &ks, const torch::Tensor &ke, int m, int n, int h, int d,
     int64_t max_seqlen_k, const DeviceProps *prop) {
-    const int64_t width = common::checked_output_width(true, max_seqlen_k, n);
+    const int64_t width = common::checked_compact_width(max_seqlen_k);
     auto result = common::allocate_compact_output(Q, m, width);
     if (!m || !n)
         return result;
@@ -164,7 +164,7 @@ torch::Tensor compute_packed_output(
     p.out = result.data_ptr<float>();
     p.out_stride_m = result.stride(0);
     p.clean_logits = 0;
-    p.output_compressed = 1;
+    p.output_compact = 1;
     p.output_width = uint32_t(width);
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
     auto status = launch_mqa_logits_bf16(p, stream, prop->maxGridSize[0], prop->maxGridSize[1]);
@@ -205,6 +205,6 @@ torch::Tensor mqa_logits_bf16(
     if (!max_seqlen_k.has_value())
         return compute_dense_output(Q, K, weights, ks, ke, m, n, h, d, clean_logits, out, prop);
     // Compact output is library-allocated and ignores clean_logits.
-    return compute_packed_output(Q, K, weights, ks, ke, m, n, h, d, *max_seqlen_k, prop);
+    return compute_compact_output(Q, K, weights, ks, ke, m, n, h, d, *max_seqlen_k, prop);
 }
 } // namespace deepgemm::mqa::bf16
