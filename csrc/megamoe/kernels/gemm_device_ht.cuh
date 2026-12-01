@@ -1108,17 +1108,22 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         a_lane_row_pair * kALdsRowPairStride +
         a_col_swizzle * 16 + a_lane_odd_k;
 
-    // B register quad-buffer: two sets per parity so the next phase's B
-    // tiles issue at the top of the current one (lead ~1 full iteration
-    // instead of ~half).  Named sets keep the selector compile-time
-    // constant (a runtime index would spill to local memory).
+    // B register ring buffer: 3 sets when VGPR budget permits (256-VGPR
+    // 12-warp layouts) so B(k+2) is completely free during tile k and its
+    // 4 buffer_loads interleave evenly across M-subtiles (m=0,2,4,6), giving
+    // ~1.7x deeper B prefetch and 4x lower VMEM issue burst.  16-warp
+    // reg-opt layouts (192-VGPR cap) keep the 2-set even/odd buffer.
+    constexpr bool kUse3BufB = !kRegOptTile && (kMSubtiles == 8) && (kNFragMax <= 4);
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
+    BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
 
     #define B_EVEN_AT_HT(IDX) \
         ((IDX) == 0 ? b_even0 : (IDX) == 1 ? b_even1 : (IDX) == 2 ? b_even2 : b_even3)
     #define B_ODD_AT_HT(IDX) \
         ((IDX) == 0 ? b_odd0 : (IDX) == 1 ? b_odd1 : (IDX) == 2 ? b_odd2 : b_odd3)
+    #define B_TRI_AT_HT(IDX) \
+        ((IDX) == 0 ? b_tri0 : (IDX) == 1 ? b_tri1 : (IDX) == 2 ? b_tri2 : b_tri3)
 
     const uint64_t a_raw_base0 = reinterpret_cast<uint64_t>(
         matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K);
@@ -1284,6 +1289,40 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             }                                                                  \
         } while (0)
 
+    #define COMPUTE_M_HT_3BUF(M, B_CUR, B_NXT, DO_LOAD_B)                      \
+        do {                                                                   \
+            wait_lgkmcnt_raw_ht<(((kAPrefetch) < (kMSubtiles - (M)))           \
+                                     ? (kAPrefetch)                            \
+                                     : (kMSubtiles - (M))) - 1>();             \
+            MFMA_M_BLOCK_HT(M, (M) % kASlots, B_CUR);                          \
+            if constexpr ((M) + (kAPrefetch) < kMSubtiles) {                   \
+                DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr,               \
+                                              (M) + (kAPrefetch),              \
+                                              a_regs[((M) + kAPrefetch) % kASlots]); \
+            }                                                                  \
+            if constexpr ((DO_LOAD_B) && ((M) == 0 || (M) == 2 || (M) == 4 || (M) == 6)) { \
+                LOAD_B_FRAG_HT((M) / 2, B_NXT);                                \
+            }                                                                  \
+        } while (0)
+
+    #define COMPUTE_TILE_HT_3BUF(KT, B_CUR, B_NXT, DO_LOAD_B)                  \
+        do {                                                                   \
+            const int a_stage_lane_addr =                                      \
+                a_lds_read_base_lane + (((KT) % kAStages) * kAStageBytes);     \
+            const int s_k_off = ((KT) + 2) * b_stride_bytes;                   \
+            AOperandHT a_regs[kASlots];                                        \
+            DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 0, a_regs[0]);    \
+            DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 1, a_regs[1]);    \
+            COMPUTE_M_HT_3BUF(0, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(1, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(2, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(3, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(4, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(5, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(6, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(7, B_CUR, B_NXT, DO_LOAD_B);                     \
+        } while (0)
+
     // =========================================================================
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> regs
     // =========================================================================
@@ -1297,57 +1336,103 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     }
 
     // =========================================================================
-    // Main loop: 4-stage A LDS pipeline (kAStages), one stage barrier per
-    // half-iteration.  Baseline ordering: A(k+2) issues in the alpha half,
-    // A(k+3) after the beta barrier (its stage's last reader is then
-    // ordered for both 3- and 4-stage layouts).  B(k+2) goes into the
-    // just-consumed register slot after compute.  vmcnt(N) at the barrier
-    // keeps the half's own loads in flight (s_barrier alone does not
-    // drain the counters).
+    // Main loop & Epilogue
     // =========================================================================
-    int k_tile = 0;
-    for (; k_tile + 2 < k_tiles; k_tile += 2) {
-        stage_sync(1);
-        LOAD_A_TILE_PAIR_HT(
-            (((k_tile + 2) % kAStages) * kAStageBytes),
-            (k_tile + 2) * BLOCK_K);
-        COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
-        LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
+    if constexpr (kUse3BufB && k_tiles >= 5) {
+        constexpr int kMainTrips = (k_tiles - 2) / 3;
+        constexpr int kRem = k_tiles - kMainTrips * 3;  // in {2, 3, 4}
+        int k_tile = 0;
+        for (int trip = 0; trip < kMainTrips; ++trip, k_tile += 3) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 2) % kAStages) * kAStageBytes),
+                                (k_tile + 2) * BLOCK_K);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true);
 
-        // Beta barrier: required for 3 stages and measurably better for 4
-        // too -- the vmcnt wait forces B(k+1) stragglers and A(k+2) to
-        // land (dropping it cost ~0.3ms @16384 in testing).
-        stage_sync(1);
-        if (k_tile + 3 < k_tiles) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 3) % kAStages) * kAStageBytes),
+                                (k_tile + 3) * BLOCK_K);
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true);
+
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 4) % kAStages) * kAStageBytes),
+                                (k_tile + 4) * BLOCK_K);
+            COMPUTE_TILE_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, true);
+        }
+        if constexpr (kRem == 4) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 2) % kAStages) * kAStageBytes),
+                                (k_tile + 2) * BLOCK_K);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true);
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 3) % kAStages) * kAStageBytes),
+                                (k_tile + 3) * BLOCK_K);
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true);
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false);
+            stage_sync_drain();
+            COMPUTE_TILE_HT_3BUF(k_tile + 3, B_EVEN_AT_HT, B_TRI_AT_HT, false);
+        } else if constexpr (kRem == 3) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 2) % kAStages) * kAStageBytes),
+                                (k_tile + 2) * BLOCK_K);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true);
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false);
+            stage_sync_drain();
+            COMPUTE_TILE_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false);
+        } else {
+            // kRem == 2
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, false);
+            stage_sync_drain();
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false);
+        }
+    } else {
+        int k_tile = 0;
+        for (; k_tile + 2 < k_tiles; k_tile += 2) {
+            stage_sync(1);
             LOAD_A_TILE_PAIR_HT(
-                (((k_tile + 3) % kAStages) * kAStageBytes),
-                (k_tile + 3) * BLOCK_K);
-        }
-        COMPUTE_TILE_HT(k_tile + 1, B_ODD_AT_HT);
-        if (k_tile + 3 < k_tiles) {
-            LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
-        }
-    }
-
-    // =========================================================================
-    // Epilogue: drain the last 1-2 tiles (loads already issued)
-    // =========================================================================
-    {
-        const int remaining_tiles = k_tiles - k_tile;
-        if (remaining_tiles >= 1) {
-            if (remaining_tiles == 2) {
-                stage_sync(1);  // tile k_tile+1's loads may still be in flight
-            } else {
-                stage_sync_drain();
-            }
+                (((k_tile + 2) % kAStages) * kAStageBytes),
+                (k_tile + 2) * BLOCK_K);
             COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
-            ++k_tile;
-            if (k_tile < k_tiles) {
-                stage_sync_drain();
-                COMPUTE_TILE_HT(k_tile, B_ODD_AT_HT);
+            LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
+
+            // Beta barrier: required for 3 stages and measurably better for 4
+            // too -- the vmcnt wait forces B(k+1) stragglers and A(k+2) to
+            // land (dropping it cost ~0.3ms @16384 in testing).
+            stage_sync(1);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_A_TILE_PAIR_HT(
+                    (((k_tile + 3) % kAStages) * kAStageBytes),
+                    (k_tile + 3) * BLOCK_K);
+            }
+            COMPUTE_TILE_HT(k_tile + 1, B_ODD_AT_HT);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
+            }
+        }
+
+        // Epilogue: drain the last 1-2 tiles (loads already issued)
+        {
+            const int remaining_tiles = k_tiles - k_tile;
+            if (remaining_tiles >= 1) {
+                if (remaining_tiles == 2) {
+                    stage_sync(1);  // tile k_tile+1's loads may still be in flight
+                } else {
+                    stage_sync_drain();
+                }
+                COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
+                ++k_tile;
+                if (k_tile < k_tiles) {
+                    stage_sync_drain();
+                    COMPUTE_TILE_HT(k_tile, B_ODD_AT_HT);
+                }
             }
         }
     }
+    #undef COMPUTE_M_HT_3BUF
+    #undef COMPUTE_TILE_HT_3BUF
+    #undef B_TRI_AT_HT
 
     // =========================================================================
     // Fused SwiGLU + group-wise FP8 quant epilogue
@@ -2646,17 +2731,22 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         a_lane_row_pair * kALdsRowPairStride +
         a_col_swizzle * 16 + a_lane_odd_k;
 
-    // B register quad-buffer: two sets per parity so the next phase's B
-    // tiles issue at the top of the current one (lead ~1 full iteration
-    // instead of ~half).  Named sets keep the selector compile-time
-    // constant (a runtime index would spill to local memory).
+    // B register ring buffer: 3 sets when VGPR budget permits (256-VGPR
+    // 12-warp layouts) so B(k+2) is completely free during tile k and its
+    // 4 buffer_loads interleave evenly across M-subtiles (m=0,2,4,6), giving
+    // ~1.7x deeper B prefetch and 4x lower VMEM issue burst.  16-warp
+    // reg-opt layouts (192-VGPR cap) keep the 2-set even/odd buffer.
+    constexpr bool kUse3BufB = !kRegOptTile && (kMSubtiles == 8) && (kNFragments <= 4);
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
+    BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
 
     #define B_EVEN_AT_HT(IDX) \
         ((IDX) == 0 ? b_even0 : (IDX) == 1 ? b_even1 : (IDX) == 2 ? b_even2 : b_even3)
     #define B_ODD_AT_HT(IDX) \
         ((IDX) == 0 ? b_odd0 : (IDX) == 1 ? b_odd1 : (IDX) == 2 ? b_odd2 : b_odd3)
+    #define B_TRI_AT_HT(IDX) \
+        ((IDX) == 0 ? b_tri0 : (IDX) == 1 ? b_tri1 : (IDX) == 2 ? b_tri2 : b_tri3)
 
     const uint64_t a_raw_base0 = reinterpret_cast<uint64_t>(
         matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K);
@@ -2862,6 +2952,51 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             }                                                                  \
         } while (0)
 
+    #define COMPUTE_M_GW_HT_3BUF(M, B_CUR, B_NXT, DO_LOAD_B)                   \
+        do {                                                                   \
+            wait_lgkmcnt_raw_ht<(((kAPrefetch) < (kMSubtiles - (M)))           \
+                                     ? (kAPrefetch)                            \
+                                     : (kMSubtiles - (M))) - 1>();             \
+            MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_CUR);                       \
+            if constexpr ((M) + (kAPrefetch) < kMSubtiles) {                   \
+                DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr,               \
+                                              (M) + (kAPrefetch),              \
+                                              a_regs[((M) + kAPrefetch) % kASlots]); \
+            }                                                                  \
+            if constexpr ((DO_LOAD_B) && ((M) == 0 || (M) == 2 || (M) == 4 || (M) == 6)) { \
+                LOAD_B_FRAG_GW_HT((M) / 2, B_NXT);                             \
+            }                                                                  \
+        } while (0)
+
+    #define COMPUTE_TILE_GW_HT_3BUF(KT, B_CUR, B_NXT, DO_LOAD_B, GW_BOUNDARY, G_IDX) \
+        do {                                                                   \
+            if (GW_BOUNDARY) {                                                 \
+                float gw_rg[kMSubtiles];                                       \
+                _Pragma("unroll")                                              \
+                for (int m = 0; m < kMSubtiles; ++m) {                         \
+                    gw_rg[m] = SMEM_SCALE_ROW(m)[G_IDX];                       \
+                }                                                              \
+                _Pragma("unroll")                                              \
+                for (int m = 0; m < kMSubtiles; ++m) {                         \
+                    RESCALE_GW_M(m, gw_rg[m]);                                 \
+                }                                                              \
+            }                                                                  \
+            const int a_stage_lane_addr =                                      \
+                a_lds_read_base_lane + (((KT) % kAStages) * kAStageBytes);     \
+            const int s_k_off = ((KT) + 2) * b_stride_bytes;                   \
+            AOperandHT a_regs[kASlots];                                        \
+            DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 0, a_regs[0]);    \
+            DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 1, a_regs[1]);    \
+            COMPUTE_M_GW_HT_3BUF(0, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(1, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(2, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(3, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(4, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(5, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(6, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(7, B_CUR, B_NXT, DO_LOAD_B);                  \
+        } while (0)
+
     // =========================================================================
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> set A
     // =========================================================================
@@ -2875,59 +3010,139 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     }
 
     // =========================================================================
-    // Main loop: 4-stage A LDS pipeline (kAStages), one stage barrier per
-    // half-iteration. Scalar group counters avoid per-tile integer div/mod.
+    // Main loop & Epilogue
     // =========================================================================
-    int k_tile = 0;
-    int in_grp = 0;
-    int grp_idx = 0;
-    for (; k_tile + 2 < k_tiles; k_tile += 2) {
-        stage_sync(1);
-        LOAD_A_TILE_PAIR_HT(
-            (((k_tile + 2) % kAStages) * kAStageBytes),
-            (k_tile + 2) * BLOCK_K);
-
-        const bool gw_boundary = (k_tile > 0 && in_grp == 0);
-        COMPUTE_TILE_GW_HT(k_tile, B_EVEN_AT_HT, gw_boundary, grp_idx);
-        LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
-
-        stage_sync(1);
-        if (k_tile + 3 < k_tiles) {
-            LOAD_A_TILE_PAIR_HT(
-                (((k_tile + 3) % kAStages) * kAStageBytes),
-                (k_tile + 3) * BLOCK_K);
-        }
-        COMPUTE_TILE_GW_HT(k_tile + 1, B_ODD_AT_HT, false, grp_idx);
-        if (k_tile + 3 < k_tiles) {
-            LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
-        }
-        in_grp += 2;
-        if (in_grp == K_IN_ITERS) {
-            in_grp = 0;
-            ++grp_idx;
-        }
-    }
-
-    // =========================================================================
-    // Epilogue: drain the last 1-2 tiles (loads already issued)
-    // =========================================================================
-    {
-        const int remaining_tiles = k_tiles - k_tile;
-        if (remaining_tiles >= 1) {
-            if (remaining_tiles == 2) {
-                stage_sync(1);
-            } else {
-                stage_sync_drain();
+    if constexpr (kUse3BufB && k_tiles >= 5) {
+        constexpr int kMainTrips = (k_tiles - 2) / 3;
+        constexpr int kRem = k_tiles - kMainTrips * 3;  // in {2, 3, 4}
+        int k_tile = 0;
+        int in_grp = 0;
+        int grp_idx = 0;
+        auto adv_grp = [&]() {
+            if (++in_grp == K_IN_ITERS) {
+                in_grp = 0;
+                ++grp_idx;
             }
+        };
+        for (int trip = 0; trip < kMainTrips; ++trip, k_tile += 3) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 2) % kAStages) * kAStageBytes),
+                                (k_tile + 2) * BLOCK_K);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true,
+                                    (k_tile > 0 && in_grp == 0), grp_idx);
+            adv_grp();
+
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 3) % kAStages) * kAStageBytes),
+                                (k_tile + 3) * BLOCK_K);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true,
+                                    ((K_IN_ITERS % 3) != 0 && in_grp == 0), grp_idx);
+            adv_grp();
+
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 4) % kAStages) * kAStageBytes),
+                                (k_tile + 4) * BLOCK_K);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, true,
+                                    ((K_IN_ITERS % 3) != 0 && in_grp == 0), grp_idx);
+            adv_grp();
+        }
+        if constexpr (kRem == 4) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 2) % kAStages) * kAStageBytes),
+                                (k_tile + 2) * BLOCK_K);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 3) % kAStages) * kAStageBytes),
+                                (k_tile + 3) * BLOCK_K);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync_drain();
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 3, B_EVEN_AT_HT, B_TRI_AT_HT, false,
+                                    (in_grp == 0), grp_idx);
+        } else if constexpr (kRem == 3) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT((((k_tile + 2) % kAStages) * kAStageBytes),
+                                (k_tile + 2) * BLOCK_K);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync_drain();
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false,
+                                    (in_grp == 0), grp_idx);
+        } else {
+            // kRem == 2
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, false,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync_drain();
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false,
+                                    (in_grp == 0), grp_idx);
+        }
+    } else {
+        int k_tile = 0;
+        int in_grp = 0;
+        int grp_idx = 0;
+        for (; k_tile + 2 < k_tiles; k_tile += 2) {
+            stage_sync(1);
+            LOAD_A_TILE_PAIR_HT(
+                (((k_tile + 2) % kAStages) * kAStageBytes),
+                (k_tile + 2) * BLOCK_K);
+
             const bool gw_boundary = (k_tile > 0 && in_grp == 0);
             COMPUTE_TILE_GW_HT(k_tile, B_EVEN_AT_HT, gw_boundary, grp_idx);
-            ++k_tile;
-            if (k_tile < k_tiles) {
-                stage_sync_drain();
-                COMPUTE_TILE_GW_HT(k_tile, B_ODD_AT_HT, false, grp_idx);
+            LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
+
+            stage_sync(1);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_A_TILE_PAIR_HT(
+                    (((k_tile + 3) % kAStages) * kAStageBytes),
+                    (k_tile + 3) * BLOCK_K);
+            }
+            COMPUTE_TILE_GW_HT(k_tile + 1, B_ODD_AT_HT, false, grp_idx);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
+            }
+            in_grp += 2;
+            if (in_grp == K_IN_ITERS) {
+                in_grp = 0;
+                ++grp_idx;
+            }
+        }
+
+        // Epilogue: drain the last 1-2 tiles (loads already issued)
+        {
+            const int remaining_tiles = k_tiles - k_tile;
+            if (remaining_tiles >= 1) {
+                if (remaining_tiles == 2) {
+                    stage_sync(1);
+                } else {
+                    stage_sync_drain();
+                }
+                const bool gw_boundary = (k_tile > 0 && in_grp == 0);
+                COMPUTE_TILE_GW_HT(k_tile, B_EVEN_AT_HT, gw_boundary, grp_idx);
+                ++k_tile;
+                if (k_tile < k_tiles) {
+                    stage_sync_drain();
+                    COMPUTE_TILE_GW_HT(k_tile, B_ODD_AT_HT, false, grp_idx);
+                }
             }
         }
     }
+    #undef COMPUTE_M_GW_HT_3BUF
+    #undef COMPUTE_TILE_GW_HT_3BUF
+    #undef B_TRI_AT_HT
 
     // =========================================================================
     // Dequant and output: acc * s_last(row) * col_scale -> BF16
