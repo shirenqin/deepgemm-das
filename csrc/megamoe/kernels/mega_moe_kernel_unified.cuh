@@ -90,6 +90,62 @@ constexpr uint32_t kSplitBeforeCombineBarrierTag = 2;
 constexpr uint32_t kSplitAfterCleanupBarrierTag  = 3;
 #endif
 
+#if defined(__gfx938__)
+using megamoe_vec4i_t = __attribute__((__vector_size__(16))) int32_t;
+
+template <int kOff>
+__device__ __forceinline__ void megamoe_gload_nt_vec4_saddr(
+    uint64_t sbase, uint32_t voff, megamoe_vec4i_t& dst) {
+    if constexpr (kOff == 0) {
+        asm volatile("global_load_dwordx4 %0, %1, %2 glc slc\n\t"
+                     : "=v"(dst)
+                     : "v"(voff), "s"(sbase));
+    } else {
+        asm volatile("global_load_dwordx4 %0, %1, %2 offset:%3 glc slc\n\t"
+                     : "=v"(dst)
+                     : "v"(voff), "s"(sbase), "i"(kOff));
+    }
+}
+
+template <int kOff>
+__device__ __forceinline__ void megamoe_gstore_vec4_saddr(
+    uint64_t sbase, uint32_t voff, const megamoe_vec4i_t& val) {
+    if constexpr (kOff == 0) {
+        asm volatile("global_store_dwordx4 %0, %1, %2\n\t"
+                     :
+                     : "v"(voff), "v"(val), "s"(sbase));
+    } else {
+        asm volatile("global_store_dwordx4 %0, %1, %2 offset:%3\n\t"
+                     :
+                     : "v"(voff), "v"(val), "s"(sbase), "i"(kOff));
+    }
+}
+
+template <uint32_t kChunks, int kMidIdx, uint32_t kStepBytes, uint32_t I = 0>
+__device__ __forceinline__ void megamoe_gload_nt_token_unrolled(
+    uint64_t sbase, uint32_t voff, megamoe_vec4i_t (&dst)[kChunks]) {
+    constexpr int kOff =
+        (static_cast<int>(I) - kMidIdx) * static_cast<int>(kStepBytes);
+    megamoe_gload_nt_vec4_saddr<kOff>(sbase, voff, dst[I]);
+    if constexpr (I + 1 < kChunks) {
+        megamoe_gload_nt_token_unrolled<kChunks, kMidIdx, kStepBytes, I + 1>(
+            sbase, voff, dst);
+    }
+}
+
+template <uint32_t kChunks, int kMidIdx, uint32_t kStepBytes, uint32_t I = 0>
+__device__ __forceinline__ void megamoe_gstore_token_unrolled(
+    uint64_t sbase, uint32_t voff, const megamoe_vec4i_t (&val)[kChunks]) {
+    constexpr int kOff =
+        (static_cast<int>(I) - kMidIdx) * static_cast<int>(kStepBytes);
+    megamoe_gstore_vec4_saddr<kOff>(sbase, voff, val[I]);
+    if constexpr (I + 1 < kChunks) {
+        megamoe_gstore_token_unrolled<kChunks, kMidIdx, kStepBytes, I + 1>(
+            sbase, voff, val);
+    }
+}
+#endif
+
 template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kBlockMTile = 128,
           uint32_t kBlockKTile = 64,
@@ -784,8 +840,45 @@ void mega_moe_fp8_kernel_unified(
                       "BLOCK_M must be a multiple of kPullChunk");
         constexpr uint32_t kNumInt4 = kHidden / 16;
         constexpr uint32_t kChunksPerLane =
-            (kNumInt4 + kWarpSizeLocal - 1) / kWarpSizeLocal;  // 7
-        using vec4i = __attribute__((__vector_size__(16))) int32_t;
+            (kNumInt4 + kWarpSizeLocal - 1) / kWarpSizeLocal;  // 5 for 5120
+        using vec4i = megamoe_vec4i_t;
+
+        constexpr uint32_t kStepBytes = kWarpSizeLocal * 16u;
+        constexpr bool kUseGlobalPipe =
+            (kNumInt4 == kChunksPerLane * kWarpSizeLocal) &&
+            (kChunksPerLane <= 8) && (kStepBytes == 1024u);
+        constexpr int kMidIdx = static_cast<int>(kChunksPerLane / 2);
+        const uint32_t lane_voff =
+            lane * 16u + static_cast<uint32_t>(kMidIdx) * kStepBytes;
+
+        // Hoist constant IPC peer base pointers & local L1 buffer bases once
+        // per warp (eliminates uncached IPC-header loads inside the pull loop).
+        const uint64_t my_sym_base =
+            reinterpret_cast<uint64_t>(sym.peer_buffer_ptrs[rank_idx]);
+        const uint64_t tok_off_in_sym =
+            reinterpret_cast<uint64_t>(slices.input_token_buffer.base) - my_sym_base;
+        const uint64_t sf_off_in_sym =
+            reinterpret_cast<uint64_t>(slices.input_sf_buffer.base) - my_sym_base;
+        const uint32_t src_tok_stride = slices.input_token_buffer.data_layout.num_bytes;
+        const uint32_t src_sf_stride  = slices.input_sf_buffer.data_layout.num_bytes;
+        const uint64_t l1_tok_buf_base =
+            reinterpret_cast<uint64_t>(slices.l1_token_buffer.base);
+        const uint32_t l1_tok_stride = slices.l1_token_buffer.data_layout.num_bytes;
+        const uint64_t l1_sf_buf_base =
+            reinterpret_cast<uint64_t>(slices.l1_sf_buffer.base);
+        const uint32_t l1_sf_stride = slices.l1_sf_buffer.data_layout.num_bytes;
+
+        uint32_t peer_tok_lo = 0, peer_tok_hi = 0;
+        uint32_t peer_sf_lo = 0, peer_sf_hi = 0;
+        if (rpl == 1 && lane < nr) {
+            const uint64_t pb = reinterpret_cast<uint64_t>(sym.peer_buffer_ptrs[lane]);
+            const uint64_t pt = pb + tok_off_in_sym;
+            const uint64_t ps = pb + sf_off_in_sym;
+            peer_tok_lo = static_cast<uint32_t>(pt);
+            peer_tok_hi = static_cast<uint32_t>(pt >> 32);
+            peer_sf_lo  = static_cast<uint32_t>(ps);
+            peer_sf_hi  = static_cast<uint32_t>(ps >> 32);
+        }
 
         int      current_expert_idx = -1;
         uint32_t stored_rank_count[kMaxRanksPerLane] = {};
@@ -870,123 +963,274 @@ void mega_moe_fp8_kernel_unified(
             prof_pull_tokens += (prof != nullptr && lane == 0) ? chunk_len : 0;
 #endif
 
-            auto issue_load = [&](uint32_t t_off, vec4i (&tmp)[kChunksPerLane],
-                                  float& sf_val, uint32_t& l1_tok_idx,
-                                  uint32_t& pool_tok_idx, uint32_t& meta_r,
-                                  uint32_t& meta_t, uint32_t& meta_k) __attribute__((always_inline)) {
-                const uint32_t token_idx_in_expert = chunk_tok_start + t_off;
-                uint32_t current_rank_in_expert_idx = 0;
-                uint32_t token_idx_in_rank = 0;
+            auto wait_ring_gate = [&]() __attribute__((always_inline)) {
+                if constexpr (kUseRingBuffer) {
+                    if (ring_gen != 0) {
+                        if (lane == 0) {
+                            const uint32_t* empty_ptr =
+                                workspace.get_l1_empty_count_ptr(ring_block_idx);
+                            const uint32_t need_empty = ring_gen * kNumL1BlockNs;
+#if DG_HANG_DIAG
+                            const auto t_hang0 = clock64();
+                            bool printed = false;
+#endif
+                            while (__hip_atomic_load(
+                                       empty_ptr, __ATOMIC_ACQUIRE,
+                                       __HIP_MEMORY_SCOPE_AGENT) < need_empty) {
+#if DG_HANG_DIAG
+                                if (!printed && clock64() - t_hang0 > DG_HANG_TIMEOUT_CYCLES) {
+                                    DG_HANG_PRINTF("MegaMoE spin timeout [RingGate]: need>=%u got=%u blk=%d rb=%u\n",
+                                           need_empty, *empty_ptr, (int)blockIdx.x, ring_block_idx);
+                                    DG_HANG_MARK(5, need_empty, *empty_ptr, ring_block_idx);
+                                    printed = true;
+                                }
+#endif
+                                __builtin_amdgcn_s_sleep(1);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                }
+            };
+
+            auto find_rank_and_off = [&](uint32_t tok_in_exp, uint32_t& out_r,
+                                         uint32_t& out_tok_r) __attribute__((always_inline)) {
+                out_r = 0;
+                out_tok_r = 0;
                 #pragma unroll
                 for (uint32_t i = 0; i < kMaxRanksPerLane; ++i) {
                     if (i >= rpl) break;
                     const bool pred = (i * kWarpSize + lane) < nr
-                        && stored_rank_cum[i] <= token_idx_in_expert;
+                        && stored_rank_cum[i] <= tok_in_exp;
                     const uint64_t mask = __ballot(pred);
                     if (mask != 0) {
                         const uint32_t hi = kWarpSize - 1 - __builtin_clzll(mask);
                         const uint32_t logical_r = i * kWarpSize + hi;
-                        current_rank_in_expert_idx =
-                            (logical_r + static_cast<uint32_t>(rank_idx) < nr)
-                                ? (logical_r + static_cast<uint32_t>(rank_idx))
-                                : (logical_r + static_cast<uint32_t>(rank_idx) - nr);
-                        token_idx_in_rank = token_idx_in_expert - shfl_sync(stored_rank_cum[i], hi);
+                        out_r = (logical_r + static_cast<uint32_t>(rank_idx) < nr)
+                            ? (logical_r + static_cast<uint32_t>(rank_idx))
+                            : (logical_r + static_cast<uint32_t>(rank_idx) - nr);
+                        out_tok_r = tok_in_exp - shfl_sync(stored_rank_cum[i], hi);
                     }
                 }
-                const uint32_t src_token_topk_idx = *workspace.get_src_token_topk_idx_ptr(
-                    current_expert_idx, current_rank_in_expert_idx, token_idx_in_rank);
-                meta_r = current_rank_in_expert_idx;
-                meta_t = src_token_topk_idx / kNumTopk;
-                meta_k = src_token_topk_idx % kNumTopk;
-                pool_tok_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
-                l1_tok_idx = kUseRingBuffer
-                    ? (ring_block_idx * BLOCK_M + chunk_start_in_block + t_off)
-                    : pool_tok_idx;
-
-                const uint8_t* remote_token_ptr = static_cast<const uint8_t*>(
-                    sym.map(slices.input_token_buffer.get_data_buffer(meta_t), meta_r));
-                const float* remote_sf_ptr = static_cast<const float*>(
-                    sym.map(slices.input_sf_buffer.get_data_buffer<float>(meta_t), meta_r));
-                sf_val = (lane == 0) ? __builtin_nontemporal_load(remote_sf_ptr) : 0.0f;
-                #pragma unroll
-                for (uint32_t i = 0; i < kChunksPerLane; ++i) {
-                    const uint32_t idx = lane + i * kWarpSizeLocal;
-                    const auto* src = reinterpret_cast<const vec4i*>(remote_token_ptr) + idx;
-                    if (idx < kNumInt4)
-                        tmp[i] = __builtin_nontemporal_load(src);
-                }
             };
 
-            auto issue_store = [&](const vec4i (&tmp)[kChunksPerLane],
-                                   float sf_val, uint32_t l1_tok_idx,
-                                   uint32_t pool_tok_idx, uint32_t meta_r,
-                                   uint32_t meta_t, uint32_t meta_k) __attribute__((always_inline)) {
-                uint8_t* local_l1_ptr = slices.l1_token_buffer.get_data_buffer<uint8_t>(l1_tok_idx);
-                #pragma unroll
-                for (uint32_t i = 0; i < kChunksPerLane; ++i) {
-                    const uint32_t idx = lane + i * kWarpSizeLocal;
-                    auto* dst = reinterpret_cast<vec4i*>(local_l1_ptr) + idx;
-                    if (idx < kNumInt4)
-                        __builtin_nontemporal_store(tmp[i], dst);
+            if constexpr (kUseGlobalPipe) {
+                const uint32_t pool_tok_base =
+                    expert_pool_block_offset * BLOCK_M + chunk_tok_start;
+                const uint32_t l1_tok_base = kUseRingBuffer
+                    ? (ring_block_idx * BLOCK_M + chunk_start_in_block)
+                    : pool_tok_base;
+
+                // Resolve (rank, token_idx_in_rank) for all chunk_len <= 8 tokens
+                // into lanes 0..chunk_len-1. Since rank assignment is monotonic,
+                // chunks inside a single rank skip the per-token ballot loop.
+                uint32_t r_first = 0, tok_first = 0, r_last = 0, tok_last = 0;
+                find_rank_and_off(chunk_tok_start, r_first, tok_first);
+                if (chunk_len > 1) {
+                    find_rank_and_off(chunk_tok_start + chunk_len - 1, r_last, tok_last);
+                } else {
+                    r_last = r_first;
+                    tok_last = tok_first;
                 }
-                if (lane == 0) {
-                    __builtin_nontemporal_store(
-                        sf_val, slices.l1_sf_buffer.get_data_buffer<float>(l1_tok_idx));
-                    auto* meta = workspace.get_token_src_metadata_ptr(pool_tok_idx);
-                    meta->rank_idx = meta_r;
-                    meta->token_idx = meta_t;
-                    meta->topk_idx = meta_k;
-                }
-            };
-
-            vec4i tmp0[kChunksPerLane], tmp1[kChunksPerLane];
-            float sf0 = 0.0f, sf1 = 0.0f;
-            uint32_t l1_0 = 0, l1_1 = 0, pool_0 = 0, pool_1 = 0;
-            uint32_t r0 = 0, r1 = 0, t0 = 0, t1 = 0, k0 = 0, k1 = 0;
-
-            issue_load(0, tmp0, sf0, l1_0, pool_0, r0, t0, k0);
-
-            if constexpr (kUseRingBuffer) {
-                if (ring_gen != 0) {
-                    if (lane == 0) {
-                        const uint32_t* empty_ptr =
-                            workspace.get_l1_empty_count_ptr(ring_block_idx);
-                        const uint32_t need_empty = ring_gen * kNumL1BlockNs;
-#if DG_HANG_DIAG
-                        const auto t_hang0 = clock64();
-                        bool printed = false;
-#endif
-                        while (__hip_atomic_load(
-                                   empty_ptr, __ATOMIC_ACQUIRE,
-                                   __HIP_MEMORY_SCOPE_AGENT) < need_empty) {
-#if DG_HANG_DIAG
-                            if (!printed && clock64() - t_hang0 > DG_HANG_TIMEOUT_CYCLES) {
-                                DG_HANG_PRINTF("MegaMoE spin timeout [RingGate]: need>=%u got=%u blk=%d rb=%u\n",
-                                       need_empty, *empty_ptr, (int)blockIdx.x, ring_block_idx);
-                                DG_HANG_MARK(5, need_empty, *empty_ptr, ring_block_idx);
-                                printed = true;
-                            }
-#endif
-                            __builtin_amdgcn_s_sleep(1);
+                uint32_t my_meta_r = r_first;
+                uint32_t my_tok_in_rank = tok_first + lane;
+                if (r_first != r_last) {
+                    if (lane == chunk_len - 1) {
+                        my_meta_r = r_last;
+                        my_tok_in_rank = tok_last;
+                    }
+                    for (uint32_t t_i = 1; t_i + 1 < chunk_len; ++t_i) {
+                        uint32_t rt = 0, tt = 0;
+                        find_rank_and_off(chunk_tok_start + t_i, rt, tt);
+                        if (lane == t_i) {
+                            my_meta_r = rt;
+                            my_tok_in_rank = tt;
                         }
                     }
-                    __syncwarp();
                 }
-            }
 
-            uint32_t t = 0;
-            for (; t + 2 < chunk_len; t += 2) {
-                issue_load(t + 1, tmp1, sf1, l1_1, pool_1, r1, t1, k1);
-                issue_store(tmp0, sf0, l1_0, pool_0, r0, t0, k0);
-                issue_load(t + 2, tmp0, sf0, l1_0, pool_0, r0, t0, k0);
-                issue_store(tmp1, sf1, l1_1, pool_1, r1, t1, k1);
-            }
-            if (t + 1 < chunk_len) {
-                issue_load(t + 1, tmp1, sf1, l1_1, pool_1, r1, t1, k1);
-                issue_store(tmp0, sf0, l1_0, pool_0, r0, t0, k0);
-                issue_store(tmp1, sf1, l1_1, pool_1, r1, t1, k1);
+                // Batch-load src_token_topk_idx for all <=8 tokens in parallel
+                // (one vmcnt(0) per chunk instead of breaking the XGMI pipeline
+                // on every token).
+                uint32_t my_src_tok_topk = 0;
+                if (lane < chunk_len) {
+                    const uint64_t idx_addr = reinterpret_cast<uint64_t>(
+                        workspace.get_src_token_topk_idx_ptr(
+                            current_expert_idx, my_meta_r, my_tok_in_rank));
+                    asm volatile("global_load_dword %0, %1, off\n\t"
+                                 : "=v"(my_src_tok_topk) : "v"(idx_addr));
+                }
+                asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                const uint32_t my_meta_t = my_src_tok_topk / kNumTopk;
+                const uint32_t my_meta_k = my_src_tok_topk % kNumTopk;
+
+                uint64_t my_peer_tok = 0, my_peer_sf = 0;
+                if (rpl == 1) {
+                    const uint32_t src_lane = (lane < chunk_len) ? my_meta_r : 0u;
+                    const uint32_t pt_lo = shfl_sync(peer_tok_lo, src_lane);
+                    const uint32_t pt_hi = shfl_sync(peer_tok_hi, src_lane);
+                    const uint32_t ps_lo = shfl_sync(peer_sf_lo, src_lane);
+                    const uint32_t ps_hi = shfl_sync(peer_sf_hi, src_lane);
+                    my_peer_tok = (static_cast<uint64_t>(pt_hi) << 32) | pt_lo;
+                    my_peer_sf  = (static_cast<uint64_t>(ps_hi) << 32) | ps_lo;
+                } else if (lane < chunk_len) {
+                    my_peer_tok = reinterpret_cast<uint64_t>(
+                        sym.map(slices.input_token_buffer.base, my_meta_r));
+                    my_peer_sf = reinterpret_cast<uint64_t>(
+                        sym.map(slices.input_sf_buffer.base, my_meta_r));
+                }
+                const uint64_t my_remote_tok =
+                    my_peer_tok + static_cast<uint64_t>(my_meta_t) * src_tok_stride;
+                const uint32_t my_remote_tok_lo = static_cast<uint32_t>(my_remote_tok);
+                const uint32_t my_remote_tok_hi = static_cast<uint32_t>(my_remote_tok >> 32);
+                const uint64_t my_remote_sf =
+                    my_peer_sf + static_cast<uint64_t>(my_meta_t) * src_sf_stride;
+
+                // Batch-prefetch all chunk_len scales before token 0 loads;
+                // FIFO VMEM load completion guarantees my_sf_val is ready once L0 finishes.
+                float my_sf_val = 0.0f;
+                if (lane < chunk_len) {
+                    asm volatile("global_load_dword %0, %1, off glc slc\n\t"
+                                 : "=v"(my_sf_val) : "v"(my_remote_sf));
+                }
+
+                auto issue_load_fast = [&](uint32_t t_off, vec4i (&tmp)[kChunksPerLane]) __attribute__((always_inline)) {
+                    const uint32_t lo = static_cast<uint32_t>(
+                        __builtin_amdgcn_readlane(static_cast<int>(my_remote_tok_lo), static_cast<int>(t_off)));
+                    const uint32_t hi = static_cast<uint32_t>(
+                        __builtin_amdgcn_readlane(static_cast<int>(my_remote_tok_hi), static_cast<int>(t_off)));
+                    const uint64_t sbase =
+                        (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+                    megamoe_gload_nt_token_unrolled<kChunksPerLane, kMidIdx, kStepBytes>(
+                        sbase, lane_voff, tmp);
+                };
+                auto issue_store_fast = [&](uint32_t t_off, const vec4i (&tmp)[kChunksPerLane]) __attribute__((always_inline)) {
+                    const uint64_t dst_u64 =
+                        l1_tok_buf_base + static_cast<uint64_t>(l1_tok_base + t_off) * l1_tok_stride;
+                    const uint32_t lo = static_cast<uint32_t>(
+                        __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(dst_u64))));
+                    const uint32_t hi = static_cast<uint32_t>(
+                        __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(dst_u64 >> 32))));
+                    const uint64_t sbase =
+                        (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+                    megamoe_gstore_token_unrolled<kChunksPerLane, kMidIdx, kStepBytes>(
+                        sbase, lane_voff, tmp);
+                };
+
+                vec4i tmp0[kChunksPerLane], tmp1[kChunksPerLane];
+                issue_load_fast(0, tmp0);
+                wait_ring_gate();
+
+                uint32_t t = 0;
+                for (; t + 2 < chunk_len; t += 2) {
+                    issue_load_fast(t + 1, tmp1);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kChunksPerLane) : "memory");
+                    issue_store_fast(t, tmp0);
+
+                    issue_load_fast(t + 2, tmp0);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kChunksPerLane) : "memory");
+                    issue_store_fast(t + 1, tmp1);
+                }
+                if (t + 1 < chunk_len) {
+                    issue_load_fast(t + 1, tmp1);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kChunksPerLane) : "memory");
+                    issue_store_fast(t, tmp0);
+                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                    issue_store_fast(t + 1, tmp1);
+                } else {
+                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                    issue_store_fast(t, tmp0);
+                }
+
+                // Parallel coalesced store of scales + token metadata for all <=8 tokens.
+                if (lane < chunk_len) {
+                    const uint64_t l1_sf_addr =
+                        l1_sf_buf_base + static_cast<uint64_t>(l1_tok_base + lane) * l1_sf_stride;
+                    asm volatile("global_store_dword %0, %1, off\n\t"
+                                 :: "v"(l1_sf_addr), "v"(my_sf_val));
+                    auto* meta = workspace.get_token_src_metadata_ptr(pool_tok_base + lane);
+                    meta->rank_idx  = my_meta_r;
+                    meta->token_idx = my_meta_t;
+                    meta->topk_idx  = my_meta_k;
+                }
+                asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
             } else {
-                issue_store(tmp0, sf0, l1_0, pool_0, r0, t0, k0);
+                auto issue_load = [&](uint32_t t_off, vec4i (&tmp)[kChunksPerLane],
+                                      float& sf_val, uint32_t& l1_tok_idx,
+                                      uint32_t& pool_tok_idx, uint32_t& meta_r,
+                                      uint32_t& meta_t, uint32_t& meta_k) __attribute__((always_inline)) {
+                    const uint32_t token_idx_in_expert = chunk_tok_start + t_off;
+                    uint32_t current_rank_in_expert_idx = 0;
+                    uint32_t token_idx_in_rank = 0;
+                    find_rank_and_off(token_idx_in_expert, current_rank_in_expert_idx, token_idx_in_rank);
+                    const uint32_t src_token_topk_idx = *workspace.get_src_token_topk_idx_ptr(
+                        current_expert_idx, current_rank_in_expert_idx, token_idx_in_rank);
+                    meta_r = current_rank_in_expert_idx;
+                    meta_t = src_token_topk_idx / kNumTopk;
+                    meta_k = src_token_topk_idx % kNumTopk;
+                    pool_tok_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
+                    l1_tok_idx = kUseRingBuffer
+                        ? (ring_block_idx * BLOCK_M + chunk_start_in_block + t_off)
+                        : pool_tok_idx;
+
+                    const uint8_t* remote_token_ptr = static_cast<const uint8_t*>(
+                        sym.map(slices.input_token_buffer.get_data_buffer(meta_t), meta_r));
+                    const float* remote_sf_ptr = static_cast<const float*>(
+                        sym.map(slices.input_sf_buffer.get_data_buffer<float>(meta_t), meta_r));
+                    sf_val = (lane == 0) ? __builtin_nontemporal_load(remote_sf_ptr) : 0.0f;
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kChunksPerLane; ++i) {
+                        const uint32_t idx = lane + i * kWarpSizeLocal;
+                        const auto* src = reinterpret_cast<const vec4i*>(remote_token_ptr) + idx;
+                        if (idx < kNumInt4)
+                            tmp[i] = __builtin_nontemporal_load(src);
+                    }
+                };
+
+                auto issue_store = [&](const vec4i (&tmp)[kChunksPerLane],
+                                       float sf_val, uint32_t l1_tok_idx,
+                                       uint32_t pool_tok_idx, uint32_t meta_r,
+                                       uint32_t meta_t, uint32_t meta_k) __attribute__((always_inline)) {
+                    uint8_t* local_l1_ptr = slices.l1_token_buffer.get_data_buffer<uint8_t>(l1_tok_idx);
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kChunksPerLane; ++i) {
+                        const uint32_t idx = lane + i * kWarpSizeLocal;
+                        auto* dst = reinterpret_cast<vec4i*>(local_l1_ptr) + idx;
+                        if (idx < kNumInt4)
+                            __builtin_nontemporal_store(tmp[i], dst);
+                    }
+                    if (lane == 0) {
+                        __builtin_nontemporal_store(
+                            sf_val, slices.l1_sf_buffer.get_data_buffer<float>(l1_tok_idx));
+                        auto* meta = workspace.get_token_src_metadata_ptr(pool_tok_idx);
+                        meta->rank_idx = meta_r;
+                        meta->token_idx = meta_t;
+                        meta->topk_idx = meta_k;
+                    }
+                };
+
+                vec4i tmp0[kChunksPerLane], tmp1[kChunksPerLane];
+                float sf0 = 0.0f, sf1 = 0.0f;
+                uint32_t l1_0 = 0, l1_1 = 0, pool_0 = 0, pool_1 = 0;
+                uint32_t r0 = 0, r1 = 0, t0 = 0, t1 = 0, k0 = 0, k1 = 0;
+
+                issue_load(0, tmp0, sf0, l1_0, pool_0, r0, t0, k0);
+                wait_ring_gate();
+
+                uint32_t t = 0;
+                for (; t + 2 < chunk_len; t += 2) {
+                    issue_load(t + 1, tmp1, sf1, l1_1, pool_1, r1, t1, k1);
+                    issue_store(tmp0, sf0, l1_0, pool_0, r0, t0, k0);
+                    issue_load(t + 2, tmp0, sf0, l1_0, pool_0, r0, t0, k0);
+                    issue_store(tmp1, sf1, l1_1, pool_1, r1, t1, k1);
+                }
+                if (t + 1 < chunk_len) {
+                    issue_load(t + 1, tmp1, sf1, l1_1, pool_1, r1, t1, k1);
+                    issue_store(tmp0, sf0, l1_0, pool_0, r0, t0, k0);
+                    issue_store(tmp1, sf1, l1_1, pool_1, r1, t1, k1);
+                } else {
+                    issue_store(tmp0, sf0, l1_0, pool_0, r0, t0, k0);
+                }
             }
 
             if (lane == 0) {
