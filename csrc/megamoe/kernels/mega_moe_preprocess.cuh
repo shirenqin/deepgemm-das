@@ -119,7 +119,7 @@ void mega_moe_preprocess_kernel(
     static_assert(Threads % kWarpSize == 0,
                   "Threads must tile whole waves for wave_maxes");
     __shared__ float wave_maxes[Threads / kWarpSize];
-    __shared__ float row_scale;
+    __shared__ float row_inv_scale;
 
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows)
@@ -136,24 +136,53 @@ void mega_moe_preprocess_kernel(
             topk_idx, topk_weights, out_topk_idx, out_topk_weights, route_offset);
     }
 
-    // Pass 1: compute row amax (8 elements per thread per iteration)
+    // Pass 1: compute row amax and cache x_bf16 in registers when hidden <= 8192
+    // (eliminates the second GMEM read pass; 4 iters x 16 bytes = 16 VGPRs).
+    constexpr int kMaxRegIters = 4;
+    const bool use_reg_cache = (hidden <= Threads * 8 * kMaxRegIters);
+    uint64_t cached_lo[kMaxRegIters];
+    uint64_t cached_hi[kMaxRegIters];
+
     float local_max = 0.0f;
-    for (int col = tid * 8; col < hidden; col += Threads * 8) {
-        const uint64_t packed =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col);
-        const uint64_t packed_hi =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col + 4);
-        const float x0 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed)));
-        const float x1 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)));
-        const float x2 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 32)));
-        const float x3 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 48)));
-        const float x4 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi)));
-        const float x5 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)));
-        const float x6 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)));
-        const float x7 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)));
-        local_max = fmaxf(local_max,
-                          fmaxf(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)),
-                                fmaxf(fmaxf(x4, x5), fmaxf(x6, x7))));
+    if (use_reg_cache) {
+        int iter = 0;
+        for (int col = tid * 8; col < hidden; col += Threads * 8, ++iter) {
+            const uint64_t packed =
+                *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col);
+            const uint64_t packed_hi =
+                *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col + 4);
+            cached_lo[iter] = packed;
+            cached_hi[iter] = packed_hi;
+            const float x0 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed)));
+            const float x1 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)));
+            const float x2 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 32)));
+            const float x3 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 48)));
+            const float x4 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi)));
+            const float x5 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)));
+            const float x6 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)));
+            const float x7 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)));
+            local_max = fmaxf(local_max,
+                              fmaxf(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)),
+                                    fmaxf(fmaxf(x4, x5), fmaxf(x6, x7))));
+        }
+    } else {
+        for (int col = tid * 8; col < hidden; col += Threads * 8) {
+            const uint64_t packed =
+                *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col);
+            const uint64_t packed_hi =
+                *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col + 4);
+            const float x0 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed)));
+            const float x1 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)));
+            const float x2 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 32)));
+            const float x3 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 48)));
+            const float x4 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi)));
+            const float x5 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)));
+            const float x6 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)));
+            const float x7 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)));
+            local_max = fmaxf(local_max,
+                              fmaxf(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)),
+                                    fmaxf(fmaxf(x4, x5), fmaxf(x6, x7))));
+        }
     }
 
     // Block-level reduce max
@@ -166,32 +195,27 @@ void mega_moe_preprocess_kernel(
     if (tid < kWarpSize)
         block_max = wave_reduce_max_64(block_max);
     if (tid == 0) {
-        // INT8: scale = amax / 127.0;  FP8: scale = amax / 448.0
-        if constexpr (kIsInt8) {
-            row_scale = fmaxf(block_max, 1.0e-6f) / 127.0f;
-        } else {
-            row_scale = fmaxf(block_max, 1.0e-4f) / 448.0f;
-        }
-        out_scale[row] = row_scale;
+        constexpr float qmax = kIsInt8 ? 127.0f : 448.0f;
+        constexpr float kInvQmax = kIsInt8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+        const float clamped = fmaxf(block_max, kIsInt8 ? 1.0e-6f : 1.0e-4f);
+        out_scale[row] = clamped * kInvQmax;
+        row_inv_scale = qmax * __frcp_rn(clamped);
     }
     __syncthreads();
 
-    // Pass 2: quantize and write
-    for (int col = tid * 8; col < hidden; col += Threads * 8) {
-        const uint64_t packed =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col);
-        const uint64_t packed_hi =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col + 4);
-        const float x0 = bf16_bits_to_float(static_cast<uint16_t>(packed)) / row_scale;
-        const float x1 = bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)) / row_scale;
-        const float x2 = bf16_bits_to_float(static_cast<uint16_t>(packed >> 32)) / row_scale;
-        const float x3 = bf16_bits_to_float(static_cast<uint16_t>(packed >> 48)) / row_scale;
-        const float x4 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi)) / row_scale;
-        const float x5 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)) / row_scale;
-        const float x6 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)) / row_scale;
-        const float x7 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)) / row_scale;
+    const float inv_scale = row_inv_scale;
+
+    // Pass 2: quantize from register cache (or GMEM fallback) and write
+    auto quant_write = [&](int col, uint64_t packed, uint64_t packed_hi) {
+        const float x0 = bf16_bits_to_float(static_cast<uint16_t>(packed)) * inv_scale;
+        const float x1 = bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)) * inv_scale;
+        const float x2 = bf16_bits_to_float(static_cast<uint16_t>(packed >> 32)) * inv_scale;
+        const float x3 = bf16_bits_to_float(static_cast<uint16_t>(packed >> 48)) * inv_scale;
+        const float x4 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi)) * inv_scale;
+        const float x5 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)) * inv_scale;
+        const float x6 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)) * inv_scale;
+        const float x7 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)) * inv_scale;
         if constexpr (kIsInt8) {
-            // INT8: round + clamp to [-127, 127], pack as signed bytes
             auto q8 = [](float v) -> uint8_t {
                 float q = rintf(v);
                 q = fminf(fmaxf(q, -127.0f), 127.0f);
@@ -211,6 +235,21 @@ void mega_moe_preprocess_kernel(
             uint32_t* out_vec = reinterpret_cast<uint32_t*>(out_fp8 + x_row_offset + col);
             out_vec[0] = pack4_fp8_e4m3fn(x0, x1, x2, x3);
             out_vec[1] = pack4_fp8_e4m3fn(x4, x5, x6, x7);
+        }
+    };
+
+    if (use_reg_cache) {
+        int iter = 0;
+        for (int col = tid * 8; col < hidden; col += Threads * 8, ++iter) {
+            quant_write(col, cached_lo[iter], cached_hi[iter]);
+        }
+    } else {
+        for (int col = tid * 8; col < hidden; col += Threads * 8) {
+            const uint64_t packed =
+                *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col);
+            const uint64_t packed_hi =
+                *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col + 4);
+            quant_write(col, packed, packed_hi);
         }
     }
 #endif // !defined(__gfx938__)
