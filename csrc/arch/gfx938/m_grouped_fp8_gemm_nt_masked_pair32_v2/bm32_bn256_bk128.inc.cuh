@@ -109,16 +109,21 @@ struct Params {
     bool enable_overlap;
 };
 
-template <typename T>
-__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
-    static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
-    T result;
-    asm volatile(
-        "ds_bpermute_b32 %0, %1, %2\n\t"
-        "s_waitcnt lgkmcnt(0)"
-        : "=v"(result)
-        : "v"(source_byte_index), "v"(value));
-    return result;
+// Exchange all eight BF16 values before waiting once for the four packed pairs.
+__device__ __forceinline__ void ds_bpermute_bf16x8(int source_byte_index, bf16x8& bits) {
+    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
+    const packed_pairs input = __builtin_bit_cast(packed_pairs, bits);
+    packed_pairs shuffled;
+    asm volatile("ds_bpermute_b32 %0, %4, %5\n\t"
+                 "ds_bpermute_b32 %1, %4, %6\n\t"
+                 "ds_bpermute_b32 %2, %4, %7\n\t"
+                 "ds_bpermute_b32 %3, %4, %8\n\t"
+                 "s_waitcnt lgkmcnt(0)"
+                 : "=&v"(shuffled[0]), "=&v"(shuffled[1]),
+                   "=&v"(shuffled[2]), "=&v"(shuffled[3])
+                 : "v"(source_byte_index), "v"(input[0]), "v"(input[1]),
+                   "v"(input[2]), "v"(input[3]));
+    bits = __builtin_bit_cast(bf16x8, shuffled);
 }
 
 __device__ __forceinline__ void block_barrier() {
@@ -363,14 +368,7 @@ __device__ __forceinline__ void pair32_writeback_bf16(
         }
         // All 64 lanes participate, including zero-filled masked source rows.
         // Keep the exchange outside the valid-row branch; index is in bytes.
-        #pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const uint32_t packed = static_cast<uint32_t>(result[pair * 2])
-                                  | (static_cast<uint32_t>(result[pair * 2 + 1]) << 16);
-            const uint32_t shuffled = ds_bpermute(source_byte_index, packed);
-            result[pair * 2] = static_cast<uint16_t>(shuffled);
-            result[pair * 2 + 1] = static_cast<uint16_t>(shuffled >> 16);
-        }
+        ds_bpermute_bf16x8(source_byte_index, result);
         // lane 0..3 -> first row, lane 4..7 -> second row; eight BF16 per lane.
         const int output_local_row = subtile * 16 + read_row;
         if (output_local_row < valid_rows) {

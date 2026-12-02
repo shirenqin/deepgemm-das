@@ -56,7 +56,6 @@ union union_vec16_fp8 {
     int32_t   i32[4];
 };
 
-
 struct GemmTraitsPC {
     using Element      = fp8_e4m3;
 
@@ -73,25 +72,11 @@ struct GemmTraitsPC {
 
     static constexpr int kProdSlabM = kBlockM / kNProducerWaves;
 
-
     static constexpr int STAGES           = 2;
     static constexpr size_t A_slab_bytes  = kProdSlabM * kStageK;
     static constexpr size_t A_stage_bytes = kNProducerWaves * A_slab_bytes;
     static constexpr int    kSmemSize     = STAGES * A_stage_bytes;
 };
-
-
-template <typename T>
-__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
-    static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
-    T result;
-    asm volatile(
-        "ds_bpermute_b32 %0, %1, %2\n\t"
-        "s_waitcnt lgkmcnt(0)"
-        : "=v"(result)
-        : "v"(source_byte_index), "v"(value));
-    return result;
-}
 
 __device__ constexpr int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
@@ -129,14 +114,11 @@ __forceinline__ __device__ void wait_lds_data_arrived(int wait_count = 0) {
     __builtin_hcu_sched_barrier(0);
 }
 
-
-
 }
 
 __device__ __forceinline__ vec4_fp32 mmac_4interleave_b8(
     const vec8_int8& v1, const vec8_int8& v2, const vec4_fp32& v3
 ) {
-
 
     return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(v1, v2, v3, 0, 0);
 }
@@ -145,7 +127,6 @@ __host__ __device__ __forceinline__ vec2_bf16 DownCastPair_f32_bf16(const vec2_f
     auto result = __builtin_hcu_cvt_pk_bf16_f32(source[0], source[1], false);
     return *(vec2_bf16*)(&result);
 }
-
 
 typedef int32_t dword2_t __attribute__((ext_vector_type(2)));
 typedef int32_t dword4_t __attribute__((ext_vector_type(4)));
@@ -169,22 +150,12 @@ __device__ __forceinline__ buffer_rsrc_t make_buffer_rsrc(const void* ptr, int s
     return r;
 }
 
-
-
-
-
-
-
-
-
-
 union union_vec16_dword {
     dword4_t   d4[4];
     vec8_int8  v8[8];
     float      f[16];
     vec2_fp32  f32x2[8];
 };
-
 
 __device__ __forceinline__ void ds_read_scale_pc(
     uint32_t sa_base, uint32_t sb_base,
@@ -222,13 +193,28 @@ __device__ __forceinline__ void ds_read_scale_pc(
         : "memory");
 }
 
-
 using bf16x8_bits =
     __attribute__((__vector_size__(8 * sizeof(uint16_t)))) uint16_t;
 union bf16x8_pair_bits {
     bf16x8_bits u16x8;
     vec2_bf16 pair[4];
 };
+
+__device__ __forceinline__ void ds_bpermute_bf16x8(int source_byte_index, bf16x8_pair_bits& bits) {
+    int shuffled0, shuffled1, shuffled2, shuffled3;
+    asm volatile("ds_bpermute_b32 %0, %4, %5\n\t"
+                 "ds_bpermute_b32 %1, %4, %6\n\t"
+                 "ds_bpermute_b32 %2, %4, %7\n\t"
+                 "ds_bpermute_b32 %3, %4, %8\n\t"
+                 : "=&v"(shuffled0), "=&v"(shuffled1), "=&v"(shuffled2), "=&v"(shuffled3)
+                 : "v"(source_byte_index), "v"(__builtin_bit_cast(int, bits.pair[0])),
+                   "v"(__builtin_bit_cast(int, bits.pair[1])), "v"(__builtin_bit_cast(int, bits.pair[2])),
+                   "v"(__builtin_bit_cast(int, bits.pair[3])));
+    bits.pair[0] = __builtin_bit_cast(vec2_bf16, shuffled0);
+    bits.pair[1] = __builtin_bit_cast(vec2_bf16, shuffled1);
+    bits.pair[2] = __builtin_bit_cast(vec2_bf16, shuffled2);
+    bits.pair[3] = __builtin_bit_cast(vec2_bf16, shuffled3);
+}
 
 template<typename Element_O>
 __device__ __forceinline__ void pair32_writeback_bf16(
@@ -272,22 +258,17 @@ __device__ __forceinline__ void pair32_writeback_bf16(
         }
         // All 64 lanes exchange four packed BF16 pairs within this wave.
         // Scaling/conversion happen in the original owner before permutation.
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int packed = __builtin_bit_cast(int, out_bits.pair[r]);
-            const int shuffled = ds_bpermute(source_byte_index, packed);
-            out_bits.pair[r] = __builtin_bit_cast(vec2_bf16, shuffled);
-        }
+        ds_bpermute_bf16x8(source_byte_index, out_bits);
         // lane 0..3 -> row 0, lane 4..7 -> row 1, ...; 8 BF16/lane.
         const int output_row = row_base + m_loop * 16 + read_row;
         const int output_col = col_base + consumer_id * GemmTraitsPC::kWaveN
                              + read_group * 8;
+        flash::wait_lds_data_arrived<false>(0);
         *reinterpret_cast<bf16x8_bits*>(
             output + static_cast<int64_t>(output_row) * ldd + output_col) = out_bits.u16x8;
         __builtin_hcu_sched_barrier(0);
     }
 }
-
 
 __device__ __forceinline__ void producer_body(
     const DeepGemm_params& params,
@@ -315,9 +296,7 @@ __device__ __forceinline__ void producer_body(
 
     const uint32_t stride_8rows = (uint32_t)(8 * lda);
 
-
     const uint32_t v_off = (uint32_t)((a_row_start + row_group) * lda + k_in_panel);
-
 
     uint32_t s_stride[8];
     #pragma unroll
@@ -352,7 +331,6 @@ __device__ __forceinline__ void producer_body(
             ? (v_off | 0x80000000u)
             : v_off;
 
-
     auto zero_tail = [&](int s) {
         if (tail_bytes == 0 || k_in_panel != tail_chunk * 16) return;
         const uint32_t stage_base = (uint32_t)reinterpret_cast<size_t>(a_lds_all)
@@ -381,7 +359,6 @@ __device__ __forceinline__ void producer_body(
                 --bytes;
             }
         }
-
 
         asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
     };
@@ -419,7 +396,6 @@ __device__ __forceinline__ void producer_body(
     if (n_stages == 1) zero_tail(0);
     flash::wait_all_warp_arrived();
 
-
     #pragma unroll 1
     for (int k_stage = 0; k_stage + 2 < n_stages; ++k_stage) {
         const int stage_to_issue = k_stage + 1;
@@ -429,7 +405,6 @@ __device__ __forceinline__ void producer_body(
         flash::wait_all_buffer_data_arrived<false>(0);
         flash::wait_all_warp_arrived();
     }
-
 
     if (n_stages >= 2) {
         const int s = k_last_stage & 1;
@@ -454,7 +429,6 @@ __device__ __forceinline__ void producer_body(
     flash::wait_all_warp_arrived();
     flash::wait_all_warp_arrived();
 }
-
 
 template <int STAGE_OFF>
 __device__ __forceinline__ void read_matrix_a(uint32_t base, union_vec16_fp8 (&a_regs)[16]) {
@@ -526,14 +500,11 @@ __device__ __forceinline__ void consumer_body(
         __builtin_hcu_readfirstlane(params.m_indices[by * kBlockM]);
     const int b_n32_tiles = N / 32;
 
-
     union_vec4_fp32 acc_o[kSubTilesM * kSubTilesN] = {};
 
     union_vec16_fp8 a_regs[kSubTilesM];
 
-
     union_vec16_dword b_regs[2];
-
 
     const uint32_t a_base_h0 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a_lds_all));
     const uint32_t a_base_h1 = a_base_h0 + 1024;
@@ -561,7 +532,6 @@ __device__ __forceinline__ void consumer_body(
         }
     };
 
-
     const buffer_rsrc_t b_resource = make_buffer_rsrc<false>(
         reinterpret_cast<const int8_t*>(params.b_ptr) + static_cast<int64_t>(expert_id) * N * params.k,
         0, static_cast<uint32_t>(N * params.k));
@@ -581,7 +551,6 @@ __device__ __forceinline__ void consumer_body(
         mmac_half.template operator()<CUR>(0);
         flash::wait_all_warp_arrived();
 
-
         ds_read_a_half.template operator()<STAGE_OFF>(a_base_h1);
         if (k_stage + 1 < n_stages) {
             buffer_load_b.template operator()<NXT>(k_stage + 1);
@@ -591,7 +560,6 @@ __device__ __forceinline__ void consumer_body(
         mmac_half.template operator()<CUR>(1);
         flash::wait_all_warp_arrived();
     };
-
 
     auto stage_body_Cp = [&]<int CUR, bool IS_FIRST>(int k_stage) {
         constexpr int NXT = CUR ^ 1;
@@ -605,7 +573,6 @@ __device__ __forceinline__ void consumer_body(
         ds_read_a_half.template operator()<STAGE_OFF>(a_base_h0);
         flash::wait_all_warp_arrived();
 
-
         flash::wait_lds_data_arrived<false>(0);
         flash::wait_all_buffer_data_arrived<false>(0);
         mmac_half.template operator()<CUR>(0);
@@ -617,7 +584,6 @@ __device__ __forceinline__ void consumer_body(
         flash::wait_all_warp_arrived();
     };
 
-
     buffer_load_b.template operator()<0>(0);
     flash::wait_all_warp_arrived();
 
@@ -625,7 +591,6 @@ __device__ __forceinline__ void consumer_body(
     flash::wait_all_warp_arrived();
 
     const bool is_C_prime = consumer_id >= 4;
-
 
     if (!is_C_prime) {
         #pragma unroll
@@ -636,7 +601,6 @@ __device__ __forceinline__ void consumer_body(
             }
         }
     } else {
-
 
         if ((n_stages & 1) != 0) {
 
@@ -649,7 +613,6 @@ __device__ __forceinline__ void consumer_body(
             flash::wait_lds_data_arrived<false>(0);
             mmac_half.template operator()<0>(1);
         } else {
-
 
             stage_body_Cp.template operator()<0, true>(0);
             #pragma unroll
@@ -677,7 +640,6 @@ __device__ __forceinline__ void consumer_body(
         b_regs[1].d4[0], b_regs[1].d4[1]);
     flash::wait_lds_data_arrived<true>(0);
 
-
     Element_O* d_ptr = reinterpret_cast<Element_O*>(params.d_ptr);
     const int writeback_lane_id = pair32_lane_id_after_vgpr_resize();
     pair32_writeback_bf16<Element_O>(
@@ -687,7 +649,6 @@ __device__ __forceinline__ void consumer_body(
         consumer_id, writeback_lane_id,
         acc_o, b_regs, params.alpha);
 }
-
 
 template<typename Element_O>
 __device__ __forceinline__ void compute_fp8_pair32_wasp(
@@ -709,6 +670,14 @@ __device__ __forceinline__ void compute_fp8_pair32_wasp(
 template<typename Element_O>
 __global__ __launch_bounds__(GemmTraitsPC::kNThreads, 1)
 void fp8_pair32_wasp_persistent_kernel(DeepGemm_params params, int64_t num_tasks) {
+    const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / 64);
+    if (wave_id < GemmTraitsPC::kNProducerWaves) {
+        __builtin_amdgcn_s_setprio(0);
+    } else if (wave_id < GemmTraitsPC::kNProducerWaves + 4) {
+        __builtin_amdgcn_s_setprio(1);
+    } else {
+        __builtin_amdgcn_s_setprio(2);
+    }
     const int n_tiles = params.n / GemmTraitsPC::kBlockN;
     for (int64_t task = blockIdx.x; task < num_tasks; task += gridDim.x) {
         const int by = static_cast<int>(task / n_tiles);
