@@ -641,25 +641,53 @@ void mega_moe_fp8_kernel_decode_phased(
          job += kBlocks * Waves) {
         const uint32_t token = job / combine_chunks;
         const uint32_t chunk = job % combine_chunks;
-        float weights[topk];
+        const uint32_t elem = chunk * kWarpSize + lane;
+        // A negative top-k id means the token was never dispatched to that slot,
+        // so combine_token_buffer[token][k] still holds bytes from an earlier
+        // launch (or is uninitialized): the slot must contribute nothing, and
+        // its bytes must not even reach an FMA because a stale NaN would
+        // survive the zero weight. One warp-uniform pass builds the validity
+        // mask that both the early-out and the selects below reuse.
+        const int64_t* topk_idx =
+            slices.input_topk_idx_buffer.get_data_buffer<int64_t>(token);
+        uint32_t valid_mask = 0u;
         #pragma unroll
         for (uint32_t k = 0; k < topk; ++k)
-            weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token)[k];
+            valid_mask |= static_cast<uint32_t>(topk_idx[k] >= 0) << k;
         float values[8]{};
-        #pragma unroll
-        for (uint32_t k = 0; k < topk; ++k) {
-            const auto* input = reinterpret_cast<const int4*>(slices.combine_token_buffer.get_data_buffer(token, k));
-            const int4 packed = input[chunk * kWarpSize + lane];
-            const auto* elements = reinterpret_cast<const hip_bfloat16*>(&packed);
+        // Fully unrouted token (the common case for graph-padded batches): the
+        // weighted sum is exactly zero, so store zeros without issuing a load.
+        if (valid_mask != 0u) {
+            // Unrouted slots take weight 0 and borrow the lowest routed slot's
+            // row, which is guaranteed to hold real finite data. Keeping the
+            // slot count fixed lets all topk loads issue back-to-back instead of
+            // serializing behind per-slot branches. ctz is a single scalar op,
+            // replacing the serial first-valid search.
+            const float* weights =
+                slices.input_topk_weights_buffer.get_data_buffer<float>(token);
+            const auto* fallback_row = reinterpret_cast<const int4*>(
+                slices.combine_token_buffer.get_data_buffer(
+                    token, __builtin_ctz(valid_mask)));
             #pragma unroll
-            for (uint32_t c = 0; c < 8; ++c)
-                values[c] += weights[k] * static_cast<float>(elements[c]);
+            for (uint32_t k = 0; k < topk; ++k) {
+                const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
+                const float weight = is_valid ? weights[k] : 0.0f;
+                const auto* row = is_valid
+                    ? reinterpret_cast<const int4*>(
+                          slices.combine_token_buffer.get_data_buffer(token, k))
+                    : fallback_row;
+                const int4 packed = row[elem];
+                const auto* elements = reinterpret_cast<const hip_bfloat16*>(&packed);
+                #pragma unroll
+                for (uint32_t c = 0; c < 8; ++c)
+                    values[c] += weight * static_cast<float>(elements[c]);
+            }
         }
         int4 result;
         auto* elements = reinterpret_cast<hip_bfloat16*>(&result);
         #pragma unroll
         for (uint32_t c = 0; c < 8; ++c) elements[c] = hip_bfloat16(values[c]);
-        reinterpret_cast<int4*>(y + token * hidden)[chunk * kWarpSize + lane] = result;
+        reinterpret_cast<int4*>(y + token * hidden)[elem] = result;
     }
     phase_profile_stamp(profile, 7);
 #endif

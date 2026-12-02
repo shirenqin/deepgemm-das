@@ -1050,7 +1050,7 @@ void mega_moe_fp8_kernel_unified(
                 }
 
                 // Batch-load src_token_topk_idx for all <=8 tokens in parallel
-                // (one vmcnt(0) per chunk instead of breaking the XGMI pipeline
+                // (one vmcnt(0) per chunk instead of breaking the HSL pipeline
                 // on every token).
                 uint32_t my_src_tok_topk = 0;
                 if (lane < chunk_len) {
@@ -2448,20 +2448,65 @@ void mega_moe_fp8_kernel_unified(
              token_idx < num_tokens;
              token_idx += kNumSMs * static_cast<int>(kNumTotalWarps)) {
 
-            // Hoist per-token top-k weights and base byte addresses.
-            float weights[kNumTopk];
-            uint64_t src_addr[kNumTopk];
-            #pragma unroll
-            for (uint32_t k = 0; k < kNumTopk; ++k) {
-                weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx)[k];
-                src_addr[k] = reinterpret_cast<uint64_t>(
-                    slices.combine_token_buffer.get_data_buffer(token_idx, k)) +
-                    static_cast<uint64_t>(lane) * 16ull;
-            }
             const uint64_t dst_addr0 =
                 reinterpret_cast<uint64_t>(y + static_cast<int64_t>(token_idx) * kHidden) +
                 static_cast<uint64_t>(lane) * 16ull;
             constexpr uint64_t kStepBytes = static_cast<uint64_t>(kWarpSizeLocal) * 16ull;
+
+            // A negative top-k id means the token was never dispatched to that
+            // slot, so combine_token_buffer[token][k] still holds bytes from an
+            // earlier launch (or is uninitialized): the slot must contribute
+            // nothing, and its bytes must not even reach an FMA because a stale
+            // NaN would survive the zero weight.
+            //
+            // Build the slot-validity bitmask in one warp-uniform pass; it is
+            // reused for the all-unrouted early-out and for the weight/address
+            // selects below, so topk_idx is compared exactly once per slot.
+            const int64_t* topk_idx_in =
+                slices.input_topk_idx_buffer.get_data_buffer<int64_t>(token_idx);
+            uint32_t valid_mask = 0u;
+            #pragma unroll
+            for (uint32_t k = 0; k < kNumTopk; ++k)
+                valid_mask |= static_cast<uint32_t>(topk_idx_in[k] >= 0) << k;
+
+            // Fully unrouted token (the common case for graph-padded batches):
+            // the weighted sum is exactly zero, so stream zeros and skip the
+            // load pipeline altogether instead of reading kNumTopk dead slots.
+            if (valid_mask == 0u) {
+                const vec4i zero_vec = {0, 0, 0, 0};
+                #pragma unroll
+                for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
+                    gstore_nt_vec4(dst_addr0 + static_cast<uint64_t>(j) * kStepBytes, zero_vec);
+                }
+                continue;
+            }
+
+            // Hoist per-token weights and base byte addresses. The load width
+            // stays kNumTopk so the ping-pong keeps its compile-time vmcnt
+            // immediate and its memory-level parallelism; unrouted slots take
+            // weight 0 and borrow the lowest routed slot's address, which is
+            // guaranteed to hold real, finite data. ctz is a single scalar op,
+            // replacing the serial first-valid search.
+            const uint32_t fallback_k = __builtin_ctz(valid_mask);
+            const float* weights_in =
+                slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx);
+            const uint64_t fallback_addr = reinterpret_cast<uint64_t>(
+                slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k)) +
+                static_cast<uint64_t>(lane) * 16ull;
+            float weights[kNumTopk];
+            uint64_t src_addr[kNumTopk];
+            #pragma unroll
+            for (uint32_t k = 0; k < kNumTopk; ++k) {
+                const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
+                weights[k] = is_valid ? weights_in[k] : 0.0f;
+                // k is a compile-time constant here, so the routed address stays
+                // a strength-reduced offset and the select costs two cndmasks.
+                src_addr[k] = is_valid
+                    ? reinterpret_cast<uint64_t>(
+                          slices.combine_token_buffer.get_data_buffer(token_idx, k)) +
+                          static_cast<uint64_t>(lane) * 16ull
+                    : fallback_addr;
+            }
 
             auto issue_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
                 const uint64_t off = static_cast<uint64_t>(j_idx) * kStepBytes;

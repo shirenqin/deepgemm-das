@@ -3233,7 +3233,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     if constexpr (kDirectScatter) {
         // D2 Step 2: Banded SMEM transpose direct scatter via dead a_lds.
         // Uses explicit ds_read_b64 for cached destination row pointers,
-        // warp-aligned XGMI bursts (zero /96 split-row warps), and issues
+        // warp-aligned HSL bursts (zero /96 split-row warps), and issues
         // remote stores AFTER freeing band_lds so stores overlap next band.
         constexpr int kBandStrideBf16 = BLOCK_N + 8;
         static_assert(kALdsCapacityBytes >=
@@ -3304,7 +3304,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             // Fast path (94%+ of 4K..16K tiles): 100% branch-free across all 8
             // bands, with remote global_store_dwordx4 BEFORE epi_barrier() so
             // SIInsertWaitcnts inserts ZERO s_waitcnt vmcnt(0) between bands and
-            // XGMI writes overlap epi_barrier() + next band's BF16 packing.
+            // HSL writes overlap epi_barrier() + next band's BF16 packing.
             #pragma unroll
             for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
                 const float row_scale = row_scales[m_loop];
