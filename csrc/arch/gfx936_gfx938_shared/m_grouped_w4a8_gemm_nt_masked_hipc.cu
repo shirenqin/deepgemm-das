@@ -774,83 +774,17 @@ template<
   bool DIRECT_DWORDX4 = false,
   bool PERSISTENT = false,
   bool LDS_ONLY_REUSE = false>
-__global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED(
-  const Element* __restrict__ input,
-  const Element* __restrict__ qweight,
-  scalar_t* __restrict__ output,
-  float* __restrict__ input_scale,
-  float* __restrict__ weight_scale,
-  const int32_t* __restrict__ masked_m,
-  uint32_t size_m,
-  uint32_t size_n, 
-  uint32_t size_k, 
-  uint32_t stride_asm,
-  uint32_t stride_ask,
-  uint32_t stride_bse,
-  uint32_t stride_bsn, 
-  uint32_t stride_bsk,
-  uint32_t experts,
-  uint32_t blocks_per_expert,
-  bool enable_overlap,
-  int32_t* signal
-) {
-
-  int bidy = 0;
-  uint32_t expert_id = 0;
-  int block_in_expert = 0;
-  int block_m_base = 0;
-  int valid_m = 0;
-  int scan_task = blockIdx.x;
-  int scan_n_blocks = 0;
-  int scan_expert = 0;
-  int scan_last_expert_end = 0;
-  bool static_done = false;
-  // signal 槽位按 64 行粒度组织（E * ceil(M/64)）；block_m<64 时
-  // 一个槽位聚合 64/block_m 个 m tile 的完成计数。
-  const int m_bands_per_expert = DIVIDE(size_m, 64);
-  constexpr int kTilesPerBand = 64 / BLOCK_SIZE_M;
-
-  while (true) {
-    if constexpr (PERSISTENT) {
-      if (scan_n_blocks == 0) {
-        scan_n_blocks = DIVIDE(size_n, BLOCK_SIZE_N * N_LOOP_NUM);
-      }
-      bool found_task = false;
-      #pragma unroll 1
-      for (; scan_expert < int(experts); scan_expert++) {
-        const int cur_valid_m = masked_m[scan_expert];
-        const int m_blocks =
-            cur_valid_m > 0 ? DIVIDE(cur_valid_m, BLOCK_SIZE_M) : 0;
-        const int cur_expert_tiles = m_blocks * scan_n_blocks;
-        while (scan_task >= scan_last_expert_end &&
-               scan_task < scan_last_expert_end + cur_expert_tiles) {
-          const int local_tile = scan_task - scan_last_expert_end;
-          block_in_expert = local_tile / scan_n_blocks;
-          bidy = local_tile - block_in_expert * scan_n_blocks;
-          expert_id = scan_expert;
-          block_m_base = block_in_expert * BLOCK_SIZE_M;
-          valid_m = cur_valid_m;
-          scan_task += int(gridDim.x);
-          found_task = true;
-          break;
-        }
-        if (found_task) break;
-        scan_last_expert_end += cur_expert_tiles;
-      }
-      if (!found_task) break;
-    } else {
-      if (static_done) break;
-      static_done = true;
-      const int bidx = blockIdx.z;
-      bidy = blockIdx.y;
-      expert_id = bidx / blocks_per_expert;
-      block_in_expert = bidx - expert_id * blocks_per_expert;
-      block_m_base = block_in_expert * BLOCK_SIZE_M;
-      valid_m = masked_m[expert_id];
-    }
-
-  if (block_m_base >= valid_m) return;
-
+__device__ __forceinline__ void compute_w4a8_masked_tile(
+    const Element* __restrict__ input,
+    const Element* __restrict__ qweight,
+    scalar_t* __restrict__ output,
+    float* __restrict__ input_scale,
+    float* __restrict__ weight_scale,
+    uint32_t size_m, uint32_t size_n, uint32_t size_k,
+    uint32_t stride_asm, uint32_t stride_ask,
+    uint32_t stride_bse, uint32_t stride_bsn, uint32_t stride_bsk,
+    uint32_t expert_id, int block_in_expert, int block_m_base,
+    int valid_m, int bidy) {
   const uint64_t expert_offset = ((uint64_t)size_n) * size_k / 2 * expert_id;
   
 
@@ -867,7 +801,7 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   const int warp_k_num = BLOCK_SIZE_K / WARP_K;
   int warp_n_id = warp_id / warp_k_num;
   extern __shared__ Element smem[];
-  Element* input_lds = (Element*)&(smem);
+  Element* input_lds = (Element*)&smem;
   Element* qweight_lds = input_lds;
 
   union_vec_opt<Element, WARP_K / 4> A_reg[WARP_M / mfma_m][STAGES]; 
@@ -992,7 +926,8 @@ constexpr int store_size = WARP_M  / 4;
             const float scaled = static_cast<float>(acc) *
                                  a_scale_value *
                                  b_scale_dwordx4[n_loop][reg_id * 2 + pair_id];
-            packed_store_value.data[reg_id * 2 + pair_id] =
+            // HIP vector elements use _Float16, while conversion returns __half.
+            reinterpret_cast<scalar_t*>(&packed_store_value)[reg_id * 2 + pair_id] =
                 b32_to_b16<scalar_t>(scaled);
           }
           }
@@ -1088,6 +1023,151 @@ constexpr int store_size = WARP_M  / 4;
       }
     }
 
+}
+
+template<
+  typename scalar_t,
+  typename Element,
+  int WARP_NUM,
+  int BLOCK_SIZE_M,
+  int BLOCK_SIZE_N,
+  int BLOCK_SIZE_K,
+  int WARP_M,
+  int WARP_N,
+  int WARP_K,
+  int GROUP_N,
+  int GROUP_K,
+  int STAGES,
+  int N_LOOP_NUM = 4,
+  bool DIRECT_DWORDX4 = false,
+  bool PERSISTENT = false,
+  bool LDS_ONLY_REUSE = false,
+  bool ADAPTIVE = false>
+__global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED(
+  const Element* __restrict__ input,
+  const Element* __restrict__ qweight,
+  scalar_t* __restrict__ output,
+  float* __restrict__ input_scale,
+  float* __restrict__ weight_scale,
+  const int32_t* __restrict__ masked_m,
+  uint32_t size_m,
+  uint32_t size_n,
+  uint32_t size_k,
+  uint32_t stride_asm,
+  uint32_t stride_ask,
+  uint32_t stride_bse,
+  uint32_t stride_bsn,
+  uint32_t stride_bsk,
+  uint32_t experts,
+  uint32_t blocks_per_expert,
+  bool enable_overlap,
+  int32_t* signal
+) {
+
+  static_assert(!ADAPTIVE ||
+                    (PERSISTENT && BLOCK_SIZE_M == 64 && WARP_M == 64 &&
+                     DIRECT_DWORDX4), "adaptive tiles require persistent BM64");
+  int bidy = 0;
+  uint32_t expert_id = 0;
+  int block_in_expert = 0;
+  int block_m_base = 0;
+  int valid_m = 0;
+  int scan_task = blockIdx.x;
+  int scan_n_blocks = 0;
+  int scan_expert = 0;
+  int scan_last_expert_end = 0;
+  bool static_done = false;
+  // signal 槽位按 64 行粒度组织（E * ceil(M/64)）；block_m<64 时
+  // 一个槽位聚合 64/block_m 个 m tile 的完成计数。
+  const int m_bands_per_expert = DIVIDE(size_m, 64);
+  constexpr int kTilesPerBand = 64 / BLOCK_SIZE_M;
+
+  while (true) {
+    if constexpr (PERSISTENT) {
+      if (scan_n_blocks == 0) {
+        scan_n_blocks = DIVIDE(size_n, BLOCK_SIZE_N * N_LOOP_NUM);
+      }
+      bool found_task = false;
+      #pragma unroll 1
+      for (; scan_expert < int(experts); scan_expert++) {
+        const int cur_valid_m = masked_m[scan_expert];
+        const int m_blocks =
+            cur_valid_m > 0 ? DIVIDE(cur_valid_m, BLOCK_SIZE_M) : 0;
+        const int cur_expert_tiles = m_blocks * scan_n_blocks;
+        while (scan_task >= scan_last_expert_end &&
+               scan_task < scan_last_expert_end + cur_expert_tiles) {
+          const int local_tile = scan_task - scan_last_expert_end;
+          block_in_expert = local_tile / scan_n_blocks;
+          bidy = local_tile - block_in_expert * scan_n_blocks;
+          expert_id = scan_expert;
+          block_m_base = block_in_expert * BLOCK_SIZE_M;
+          valid_m = cur_valid_m;
+          scan_task += int(gridDim.x);
+          found_task = true;
+          break;
+        }
+        if (found_task) break;
+        scan_last_expert_end += cur_expert_tiles;
+      }
+      if (!found_task) break;
+    } else {
+      if (static_done) break;
+      static_done = true;
+      const int bidx = blockIdx.z;
+      bidy = blockIdx.y;
+      expert_id = bidx / blocks_per_expert;
+      block_in_expert = bidx - expert_id * blocks_per_expert;
+      block_m_base = block_in_expert * BLOCK_SIZE_M;
+      valid_m = masked_m[expert_id];
+    }
+
+  if (block_m_base >= valid_m) return;
+
+  if constexpr (ADAPTIVE) {
+    // Keep scheduling and overlap completion in 64-row bands. Only the final
+    // band can use a smaller tile, chosen from device-resident expert counts.
+    const int remaining = __builtin_hcu_readfirstlane(valid_m - block_m_base);
+    if (remaining <= 16) {
+      compute_w4a8_masked_tile<
+        scalar_t, Element, WARP_NUM, 16, BLOCK_SIZE_N, BLOCK_SIZE_K,
+        16, WARP_N, WARP_K, GROUP_N, GROUP_K, STAGES, N_LOOP_NUM,
+        DIRECT_DWORDX4, false, LDS_ONLY_REUSE>(
+            input, qweight, output, input_scale, weight_scale,
+            size_m, size_n, size_k, stride_asm, stride_ask,
+            stride_bse, stride_bsn, stride_bsk, expert_id,
+            block_m_base / 16, block_m_base, valid_m, bidy);
+    } else if (remaining <= 32) {
+      compute_w4a8_masked_tile<
+        scalar_t, Element, WARP_NUM, 32, BLOCK_SIZE_N, BLOCK_SIZE_K,
+        32, WARP_N, WARP_K, GROUP_N, GROUP_K, STAGES, N_LOOP_NUM,
+        DIRECT_DWORDX4, false, LDS_ONLY_REUSE>(
+            input, qweight, output, input_scale, weight_scale,
+            size_m, size_n, size_k, stride_asm, stride_ask,
+            stride_bse, stride_bsn, stride_bsk, expert_id,
+            block_m_base / 32, block_m_base, valid_m, bidy);
+    } else {
+      compute_w4a8_masked_tile<
+        scalar_t, Element, WARP_NUM, 64, BLOCK_SIZE_N, BLOCK_SIZE_K,
+        64, WARP_N, WARP_K, GROUP_N, GROUP_K, STAGES, N_LOOP_NUM,
+        DIRECT_DWORDX4, false, LDS_ONLY_REUSE>(
+            input, qweight, output, input_scale, weight_scale,
+            size_m, size_n, size_k, stride_asm, stride_ask,
+            stride_bse, stride_bsn, stride_bsk, expert_id,
+            block_m_base / 64, block_m_base, valid_m, bidy);
+    }
+    // A subsequent persistent task may instantiate a different tile size.
+    __syncthreads();
+  } else {
+    compute_w4a8_masked_tile<
+        scalar_t, Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
+        WARP_M, WARP_N, WARP_K, GROUP_N, GROUP_K, STAGES, N_LOOP_NUM,
+        DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE>(
+            input, qweight, output, input_scale, weight_scale,
+            size_m, size_n, size_k, stride_asm, stride_ask,
+            stride_bse, stride_bsn, stride_bsk, expert_id,
+            block_m_base / BLOCK_SIZE_M, block_m_base, valid_m, bidy);
+  }
+
     if (enable_overlap) {
       vmcnt_only_wait(0);
       __syncthreads();
@@ -1112,7 +1192,7 @@ constexpr int store_size = WARP_M  / 4;
   }
 }
 
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false, bool LDS_ONLY_REUSE = false>
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false, bool LDS_ONLY_REUSE = false, bool ADAPTIVE = false>
 void launch_w4a8_hipc_masked_prefill_kernel(
     const GemmParams_w4a8<T,T_hidden>& params) {
     const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
@@ -1147,7 +1227,7 @@ void launch_w4a8_hipc_masked_prefill_kernel(
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
     DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED<T_hidden,char, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE><<<gridDim, blockDim, shared_mem_size, stream>>>(
+    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE, ADAPTIVE><<<gridDim, blockDim, shared_mem_size, stream>>>(
     params.ptr_A,
     params.ptr_B0,
     params.ptr_C,
@@ -1172,7 +1252,7 @@ namespace deepgemm {
 
 constexpr int kW4A8HipcBlockM = 64;
 
-template <int BLOCK_SIZE_M, int N_LOOP_NUM, typename scalar_t, bool LDS_ONLY_REUSE = false>
+template <int BLOCK_SIZE_M, int N_LOOP_NUM, typename scalar_t, bool LDS_ONLY_REUSE = false, bool ADAPTIVE = false>
 void launch_w4a8_hipc_masked_persistent(
     const torch::Tensor& input,
     const torch::Tensor& b_qweight,
@@ -1210,7 +1290,7 @@ void launch_w4a8_hipc_masked_persistent(
       signal);
   launch_w4a8_hipc_masked_prefill_kernel<
       BLOCK_SIZE_M, 128, 64, BLOCK_SIZE_M, 32, 64, 2,
-      char, scalar_t, N_LOOP_NUM, true, true, LDS_ONLY_REUSE>(
+      char, scalar_t, N_LOOP_NUM, true, true, LDS_ONLY_REUSE, ADAPTIVE>(
           persistent_params);
 }
 
@@ -1321,6 +1401,26 @@ std::pair<int, int> launch_w4a8_hipc_masked_prefill(
         experts, size_m, size_n, size_k, persistent_multiplier,
         enable_overlap, signal);
     return {64, DIVIDE(size_n, 128 * 2)};
+  } else if (mode == 1662 || mode == 1663) {
+    // Opt-in adaptive BM16/32/64 with two or three adjacent N tiles.
+    const int loops = mode == 1662 ? 2 : 3;
+    TORCH_CHECK(size_k % 128 == 0,
+                "adaptive W4A8 modes require K divisible by 128");
+    TORCH_CHECK(size_n % (128 * loops) == 0,
+                "adaptive W4A8 mode ", mode, " requires N divisible by ",
+                128 * loops);
+    if (mode == 1662) {
+      launch_w4a8_hipc_masked_persistent<64, 2, scalar_t, false, true>(
+          input, b_qweight, output, a_scale, b_scale, masked_m,
+          experts, size_m, size_n, size_k, persistent_multiplier,
+          enable_overlap, signal);
+    } else {
+      launch_w4a8_hipc_masked_persistent<64, 3, scalar_t, false, true>(
+          input, b_qweight, output, a_scale, b_scale, masked_m,
+          experts, size_m, size_n, size_k, persistent_multiplier,
+          enable_overlap, signal);
+    }
+    return {64, size_n / (128 * loops)};
   } else if (mode == 1070){
     m_grouped_w4a8_gemm_nt_masked_pair32_bm128_bn256_bk128::launch(
             input, b_qweight, a_scale, b_scale, masked_m, output,
@@ -1382,7 +1482,8 @@ std::tuple<int64_t, int64_t> m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
           mode == 1061 || mode == 1062 || mode == 1070 ||
           mode == 1161 || mode == 1162 || mode == 1164 ||
           mode == 1321 || mode == 1322 || mode == 1324 ||
-          mode == 1641 || mode == 1642 || mode == 1644 || mode == 2282 ,
+          mode == 1641 || mode == 1642 || mode == 1644 ||
+          mode == 1662 || mode == 1663 || mode == 2282,
       mode, " mode error.");
 
   int32_t* signal_ptr = nullptr;
