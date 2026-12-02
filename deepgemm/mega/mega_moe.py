@@ -292,7 +292,7 @@ class SymmBuffer:
     handles for supernode runs. Both transports use uncached device memory.
 
     W4A8_HANG_FIX=1, set on all ranks before construction, selects a separate
-    experimental BM64 entry for H5120/IH2304/topk6 EP4/EP8 (48 experts/rank)
+    experimental BM64 entry for H5120/IH2304/topk6 EP4 (48), EP8 (48 or 52),
     or EP16 (24 experts/rank), and H6144/IH2048/topk8 EP16 (16 or 17 experts/rank).
     It uses two complete workspaces and eager execution on one stream; graph
     capture is unsupported. Unset/0 keeps the existing production entry.
