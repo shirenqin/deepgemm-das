@@ -655,11 +655,11 @@ __global__ __launch_bounds__(GemmTraitsPC::kNThreads, 1)
 void fp8_pair32_wasp_persistent_kernel(DeepGemm_params params, int64_t num_tasks) {
     const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / 64);
     if (wave_id < GemmTraitsPC::kNProducerWaves) {
-        __builtin_amdgcn_s_setprio(0);
+        asm volatile("s_setprio 0\n" ::: "memory");
     } else if (wave_id < GemmTraitsPC::kNProducerWaves + 4) {
-        __builtin_amdgcn_s_setprio(1);
+        asm volatile("s_setprio 1\n" ::: "memory");
     } else {
-        __builtin_amdgcn_s_setprio(2);
+        asm volatile("s_setprio 2\n" ::: "memory");
     }
     const int n_tiles = params.n / GemmTraitsPC::kBlockN;
     for (int64_t task = blockIdx.x; task < num_tasks; task += gridDim.x) {

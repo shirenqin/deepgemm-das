@@ -513,10 +513,10 @@ __device__ __forceinline__ void consumer_body(
         read_matrix_a<STAGE_OFF>(base, a_regs);
     };
 
-    auto mmac_half = [&]<int BUF>(int k_half) {
+    auto mmac_quarter = [&]<int BUF, int QUARTER>(int k_half) {
         const int b_base = k_half * 4;
 #pragma unroll
-        for (int m = 0; m < kSubTilesM; ++m) {
+        for (int m = QUARTER * (kSubTilesM / 2); m < (QUARTER + 1) * (kSubTilesM / 2); ++m) {
             acc_o[m * 2].f32 = mmac_4interleave_b8(
                 a_regs[m].i8x8[0], b_regs[BUF].v8[b_base + 0],
                 acc_o[m * 2].f32);
@@ -546,9 +546,11 @@ __device__ __forceinline__ void consumer_body(
 
         ds_read_a_half.template operator()<STAGE_OFF>(a_base_h0);
 
-        flash::wait_lds_data_arrived<false>(0);
+        flash::wait_lds_data_arrived<false>(8);
         flash::wait_all_buffer_data_arrived<false>(0);
-        mmac_half.template operator()<CUR>(0);
+        mmac_quarter.template operator()<CUR, 0>(0);
+        flash::wait_lds_data_arrived<false>(0);
+        mmac_quarter.template operator()<CUR, 1>(0);
         flash::wait_all_warp_arrived();
 
         ds_read_a_half.template operator()<STAGE_OFF>(a_base_h1);
@@ -556,8 +558,10 @@ __device__ __forceinline__ void consumer_body(
             buffer_load_b.template operator()<NXT>(k_stage + 1);
         }
 
+        flash::wait_lds_data_arrived<false>(8);
+        mmac_quarter.template operator()<CUR, 0>(1);
         flash::wait_lds_data_arrived<false>(0);
-        mmac_half.template operator()<CUR>(1);
+        mmac_quarter.template operator()<CUR, 1>(1);
         flash::wait_all_warp_arrived();
     };
 
@@ -566,16 +570,20 @@ __device__ __forceinline__ void consumer_body(
         constexpr int STAGE_OFF = CUR * (int)GemmTraitsPC::A_stage_bytes;
 
         if constexpr (!IS_FIRST) {
+            flash::wait_lds_data_arrived<false>(8);
+            mmac_quarter.template operator()<NXT, 0>(1);
             flash::wait_lds_data_arrived<false>(0);
-            mmac_half.template operator()<NXT>(1);
+            mmac_quarter.template operator()<NXT, 1>(1);
         }
 
         ds_read_a_half.template operator()<STAGE_OFF>(a_base_h0);
         flash::wait_all_warp_arrived();
 
-        flash::wait_lds_data_arrived<false>(0);
+        flash::wait_lds_data_arrived<false>(8);
         flash::wait_all_buffer_data_arrived<false>(0);
-        mmac_half.template operator()<CUR>(0);
+        mmac_quarter.template operator()<CUR, 0>(0);
+        flash::wait_lds_data_arrived<false>(0);
+        mmac_quarter.template operator()<CUR, 1>(0);
 
         ds_read_a_half.template operator()<STAGE_OFF>(a_base_h1);
         if (k_stage + 1 < n_stages) {
@@ -610,8 +618,10 @@ __device__ __forceinline__ void consumer_body(
                 stage_body_Cp.template operator()<1, false>(k);
                 stage_body_Cp.template operator()<0, false>(k + 1);
             }
+            flash::wait_lds_data_arrived<false>(8);
+            mmac_quarter.template operator()<0, 0>(1);
             flash::wait_lds_data_arrived<false>(0);
-            mmac_half.template operator()<0>(1);
+            mmac_quarter.template operator()<0, 1>(1);
         } else {
 
             stage_body_Cp.template operator()<0, true>(0);
@@ -621,8 +631,10 @@ __device__ __forceinline__ void consumer_body(
                 stage_body_Cp.template operator()<0, false>(k + 1);
             }
             stage_body_Cp.template operator()<1, false>(n_stages - 1);
+            flash::wait_lds_data_arrived<false>(8);
+            mmac_quarter.template operator()<1, 0>(1);
             flash::wait_lds_data_arrived<false>(0);
-            mmac_half.template operator()<1>(1);
+            mmac_quarter.template operator()<1, 1>(1);
         }
     }
 
@@ -672,11 +684,11 @@ __global__ __launch_bounds__(GemmTraitsPC::kNThreads, 1)
 void fp8_pair32_wasp_persistent_kernel(DeepGemm_params params, int64_t num_tasks) {
     const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / 64);
     if (wave_id < GemmTraitsPC::kNProducerWaves) {
-        __builtin_amdgcn_s_setprio(0);
+        asm volatile("s_setprio 0\n" ::: "memory");
     } else if (wave_id < GemmTraitsPC::kNProducerWaves + 4) {
-        __builtin_amdgcn_s_setprio(1);
+        asm volatile("s_setprio 1\n" ::: "memory");
     } else {
-        __builtin_amdgcn_s_setprio(2);
+        asm volatile("s_setprio 2\n" ::: "memory");
     }
     const int n_tiles = params.n / GemmTraitsPC::kBlockN;
     for (int64_t task = blockIdx.x; task < num_tasks; task += gridDim.x) {
