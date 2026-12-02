@@ -1401,6 +1401,15 @@ std::pair<int, int> launch_w4a8_hipc_masked_prefill(
         experts, size_m, size_n, size_k, persistent_multiplier,
         enable_overlap, signal);
     return {64, DIVIDE(size_n, 128 * 2)};
+  } else if (mode == 1643) {
+    // Fixed BM64 with three adjacent 128-column N tiles.
+    TORCH_CHECK(size_k % 128 == 0 && size_n % 384 == 0,
+                "W4A8 mode 1643 requires K divisible by 128 and N by 384");
+    launch_w4a8_hipc_masked_persistent<64, 3, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, size_n / 384};
   } else if (mode == 1662 || mode == 1663) {
     // Opt-in adaptive BM16/32/64 with two or three adjacent N tiles.
     const int loops = mode == 1662 ? 2 : 3;
@@ -1482,7 +1491,7 @@ std::tuple<int64_t, int64_t> m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
           mode == 1061 || mode == 1062 || mode == 1070 ||
           mode == 1161 || mode == 1162 || mode == 1164 ||
           mode == 1321 || mode == 1322 || mode == 1324 ||
-          mode == 1641 || mode == 1642 || mode == 1644 ||
+          mode == 1641 || mode == 1642 || mode == 1643 || mode == 1644 ||
           mode == 1662 || mode == 1663 || mode == 2282,
       mode, " mode error.");
 

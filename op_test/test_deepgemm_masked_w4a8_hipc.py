@@ -260,7 +260,7 @@ def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100,
     config = None if mode is None else {
         "MODE": mode, "PERSISTENT_MULTIPLIER": persistent_multiplier,
     }
-    if mode in (1662, 1663):
+    if mode in (1643, 1662, 1663):
         n_list, k_list = [6144, 6144], [6144, 3072]
         expected_m_per_group_list = [
             0, 1, 2, 4, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65,
@@ -295,7 +295,7 @@ def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100,
                 int(expected_m_per_group ) # * random.uniform(0.7, 1.3)
                 for _ in range(E)
             ]
-            if mode in (1662, 1663) and expected_m_per_group == 129:
+            if mode in (1643, 1662, 1663) and expected_m_per_group == 129:
                 masked_values = [0, 1, 15, 16, 17, 31, 32, 33,
                                  63, 64, 65, 127, 128, 129, 0, 17]
             masked_m = torch.tensor(masked_values, device="cuda", dtype=torch.int32)
@@ -407,7 +407,7 @@ def main() -> None:
     parser.add_argument("--overlap", action="store_true",
                         help="enable overlap signal mode and verify signal counts")
     parser.add_argument("--mode", type=int, default=None,
-                        help="override kernel mode; 1662/1663 sweep adaptive tile boundaries")
+                        help="override kernel mode; 1643/1662/1663 sweep tile boundaries")
     parser.add_argument("--persistent-multiplier", type=int, default=5)
     args = parser.parse_args()
 
