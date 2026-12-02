@@ -92,8 +92,8 @@ FP4 使用 `q=(BF16_Q, None)`、`kv=(packed_K, packed_scales)`，其中 K 存为
 | [`csrc/arch/wrapper/mqa_logits_dispatch.cu`](csrc/arch/wrapper/mqa_logits_dispatch.cu) | 原生入口，按 dtype 分发 |
 | [`csrc/include/mqa_logits/common/validation.hpp`](csrc/include/mqa_logits/common/validation.hpp) | 三种普通 dtype 共用的设备、dtype、地址跨度和别名校验 |
 | [`csrc/include/mqa_logits/common/`](csrc/include/mqa_logits/common/) | 后端声明、参数结构、输出分配、窗口与写回辅助函数 |
-| [`csrc/arch/gfx936_gfx938_shared/mqa_logits/`](csrc/arch/gfx936_gfx938_shared/mqa_logits/) | `mqa_logits_bf16.cu` / `mqa_logits_bf16_impl.hpp`（BF16）、`mqa_logits_int8.cu` / `mqa_logits_int8_impl.hpp`（INT8）、`mqa_logits_bf16_fp4.cu` / `mqa_logits_bf16_fp4_utils.hpp`（BF16/FP4） |
-| [`csrc/arch/gfx938/mqa_logits/`](csrc/arch/gfx938/mqa_logits/) | `mqa_logits_fp8.cu` / `mqa_logits_fp8_impl.hpp`（FP8），指令封装在 `mqa_logits_fp8_arch.hpp` |
+| [`csrc/arch/gfx936_gfx938_shared/mqa_logits/`](csrc/arch/gfx936_gfx938_shared/mqa_logits/) | `mqa_logits_bf16.cu` / `mqa_logits_bf16_impl.hpp`（BF16）、`mqa_logits_int8.cu` / `mqa_logits_int8_impl.hpp`（INT8）、`mqa_logits_bf16_fp4.cu` / `mqa_logits_bf16_fp4_impl.hpp`（BF16/FP4） |
+| [`csrc/arch/gfx938/mqa_logits/`](csrc/arch/gfx938/mqa_logits/) | `mqa_logits_fp8.cu` / `mqa_logits_fp8_impl.hpp`（FP8） |
 | [`op_test/test_mqa_logits.py`](op_test/test_mqa_logits.py) | 官方 MQA shape / 因果与 CP 窗口适配，含 BF16/INT8/FP8/BF16-FP4 数值误差、偏移和 Graph 回归 |
 
 安装后运行回归测试。
