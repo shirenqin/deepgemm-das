@@ -58,16 +58,20 @@ struct Params {
   int size_k;
 };
 
-template <typename T>
-__device__ __forceinline__ T ds_bpermute(int source_byte_index, T value) {
-  static_assert(std::is_same_v<T, int> || std::is_same_v<T, unsigned int>);
-  T result;
-  asm volatile(
-      "ds_bpermute_b32 %0, %1, %2\n\t"
-      "s_waitcnt lgkmcnt(0)"
-      : "=v"(result)
-      : "v"(source_byte_index), "v"(value));
-  return result;
+// Issue all four packed-pair exchanges; the caller waits before using them.
+__device__ __forceinline__ void ds_bpermute_bf16x8(int source_byte_index, bf16x8& bits) {
+    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
+    const packed_pairs input = __builtin_bit_cast(packed_pairs, bits);
+    packed_pairs shuffled;
+    asm volatile("ds_bpermute_b32 %0, %4, %5\n\t"
+                 "ds_bpermute_b32 %1, %4, %6\n\t"
+                 "ds_bpermute_b32 %2, %4, %7\n\t"
+                 "ds_bpermute_b32 %3, %4, %8\n\t"
+                 : "=&v"(shuffled[0]), "=&v"(shuffled[1]),
+                   "=&v"(shuffled[2]), "=&v"(shuffled[3])
+                 : "v"(source_byte_index), "v"(input[0]), "v"(input[1]),
+                   "v"(input[2]), "v"(input[3]));
+    bits = __builtin_bit_cast(bf16x8, shuffled);
 }
 
 template <int Priority>
@@ -225,21 +229,15 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     const int read_row = lane_id >> 2;
     const int read_group = lane_id & 3;
     const int source_byte_index = (read_row + 16 * read_group) * 4;
-    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
-    packed_pairs pairs = __builtin_bit_cast(packed_pairs, result);
-#pragma unroll
-    for (int pair = 0; pair < 4; ++pair) {
-      const uint32_t packed = pairs[pair];
-      const uint32_t shuffled = ds_bpermute(source_byte_index, packed);
-      pairs[pair] = shuffled;
-    }
-    result = __builtin_bit_cast(bf16x8, pairs);
+    ds_bpermute_bf16x8(source_byte_index, result);
     const int output_row = subtile * 16 + read_row;
     if (output_row < valid_rows) {
       const int output_col = consumer_id * 32 + read_group * 8;
       const int64_t output_offset =
           (static_cast<int64_t>(expert) * params.size_m + row_base + output_row) *
           params.size_n + col_base + output_col;
+      // Wait only when the permuted values are needed by the store.
+      wait_lds();
       *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
     }
   }
