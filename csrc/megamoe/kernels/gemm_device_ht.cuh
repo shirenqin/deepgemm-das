@@ -12,6 +12,7 @@
 //   - Output written directly to GMEM (no SMEM staging)
 
 #include <cstdint>
+#include <type_traits>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include "params.h"
@@ -62,12 +63,19 @@ union BOperandHT {
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ uint32_t pack_bf16x2_ht(float lo, float hi) {
-    const hip_bfloat16 lo_bf16(lo);
-    const hip_bfloat16 hi_bf16(hi);
-    const uint16_t lo_raw = *reinterpret_cast<const uint16_t*>(&lo_bf16);
-    const uint16_t hi_raw = *reinterpret_cast<const uint16_t*>(&hi_bf16);
-    return static_cast<uint32_t>(lo_raw) |
-           (static_cast<uint32_t>(hi_raw) << 16);
+#if defined(__gfx938__)
+    using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
+    const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+    return __builtin_bit_cast(uint32_t, packed);
+#else
+    union {
+        hip_bfloat16 b[2];
+        uint32_t u32;
+    } pk;
+    pk.b[0] = hip_bfloat16(lo);
+    pk.b[1] = hip_bfloat16(hi);
+    return pk.u32;
+#endif
 }
 
 __device__ __forceinline__ uint64_t pack_bf16x4_ht(float v0, float v1,
@@ -85,6 +93,18 @@ __device__ __forceinline__ vec4_u32 make_matrix_resource_ht(const T* ptr,
         reinterpret_cast<uint64_t>(ptr) & 0xffffffffffffULL;
     rsrc[2] = stride;
     rsrc[3] = 0;
+    return rsrc;
+}
+
+__device__ __forceinline__ vec4_u32 make_matrix_resource_uniform_ht(
+    uint64_t addr, int stride) {
+    vec4_u32 rsrc;
+    rsrc[0] = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+        static_cast<int>(static_cast<uint32_t>(addr))));
+    rsrc[1] = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+        static_cast<int>(static_cast<uint32_t>(addr >> 32)))) & 0xffffu;
+    rsrc[2] = static_cast<uint32_t>(stride);
+    rsrc[3] = 0u;
     return rsrc;
 }
 
@@ -129,6 +149,16 @@ __forceinline__ __device__ void buffer_load_i32x4_rsrc_ht(
     // measured neutral-to-faster than keeping them (7.487 vs 7.529 fused_min).
     asm volatile("buffer_load_dwordx4 %0,%1,%2,0, offen offset:0\n"
                  : "=v"(value), "+v"(byte_offset), "+s"(rsrc));
+}
+
+template <int kImmOffset>
+__forceinline__ __device__ void buffer_load_i32x4_rsrc_soff_ht(
+    const ht_rsrc_t& rsrc, vec4_i32& value, int voffset, int soffset) {
+    static_assert(kImmOffset >= 0 && kImmOffset < 4096,
+                  "buffer_load immediate offset must fit 12-bit unsigned");
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:%c4\n\t"
+                 : "=v"(value)
+                 : "v"(voffset), "s"(rsrc), "s"(soffset), "n"(kImmOffset));
 }
 
 __device__ __forceinline__ void wait_vmcnt_zero_ht() {
@@ -315,6 +345,15 @@ __device__ __forceinline__ void wait_lgkmcnt0_subset_barrier_ht(
     __builtin_amdgcn_sched_barrier(0);                                         \
   } while (0)
 
+// Fast path when SRSRC and SOFFSET (LDS addr | 0x80000000) are warp-uniform
+// SGPRs; omits the conservative s_nop 4 and outer sched_barriers.
+#define MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(SOFFSET, SRSRC)                    \
+  do {                                                                         \
+    asm volatile("matrix_load_64x16_b8 %0, %1, moffset:0 t lds\n\t"           \
+                 :: "s"(SRSRC), "s"(SOFFSET)                                  \
+                 : "memory");                                                  \
+  } while (0)
+
 #define MATRIX_LOAD_128X16_B8_T_LDS_HT(LDSADDR, SRSRC)                        \
   do {                                                                         \
     int soffset = (LDSADDR) + 0x80000000;                                      \
@@ -335,6 +374,17 @@ __device__ __forceinline__ void wait_lgkmcnt0_subset_barrier_ht(
                  : "=v"((A_REG).i32x4[0])                                     \
                  : "v"(a_lds_read_addr)                                      \
                  : "memory");                                                \
+  } while (0)
+
+#define DS_READ_A_M16_OFF_FROM_LDS_HT(STAGE_LANE_ADDR, M_LOOP, A_REG)          \
+  do {                                                                         \
+    static_assert(((M_LOOP) * kALdsTileBytes) >= 0 &&                          \
+                  ((M_LOOP) * kALdsTileBytes) < 65536,                         \
+                  "ds_read_b128 offset must fit 16-bit unsigned");             \
+    asm volatile("ds_read_b128 %0, %1 offset:%c2\n\t"                          \
+                 : "=v"((A_REG).i32x4[0])                                      \
+                 : "v"(STAGE_LANE_ADDR), "n"((M_LOOP) * kALdsTileBytes)        \
+                 : "memory");                                                  \
   } while (0)
 
 __device__ __forceinline__ vec4_f32 fp8_mmac_16x16x32_ht(
@@ -923,6 +973,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     constexpr int kALoadsPerWarp =
         (kMSubtiles + NUM_WARPS - 1) / NUM_WARPS;
     constexpr int kLoadsPerTile = kALoadsPerWarp + kNFragments;
+    const int valid_m_u = broadcast_lane0(valid_m);
     // Per-warp vmcnt budget: the allowance must match the number of
     // loads this warp itself issued last iteration.  With
     // NUM_WARPS > kMSubtiles some warps skip their A matrix_load, so
@@ -933,70 +984,6 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // half-iteration that just elapsed (0 or 2 per k-tile); the
     // allowance keeps exactly that half's loads (A + B fragments) in
     // flight.
-    auto stage_sync = [&](int n_a_issued) {
-        const int my_wid = (threadIdx.x - math_warp_offset) / kWarpSize;
-        const bool full_a =
-            (my_wid * kMmacRows < BLOCK_M) &&
-            (kALoadsPerWarp == 1 ||
-             my_wid * kMmacRows + NUM_WARPS * kMmacRows < BLOCK_M);
-        if constexpr (kNonUniformFrags) {
-            // Non-uniform split: a warp owns kBaseFrags or kBaseFrags + 1 B
-            // fragments, so its vmcnt allowance must match its own count --
-            // one spare slot would let a stale B load survive the barrier and
-            // feed the next tile's mma.
-            const int b_frags = kBaseFrags + ((my_wid < kExtraFrags) ? 1 : 0);
-            if (b_frags > kBaseFrags) {
-                if constexpr (kAllWaveBarrier) {
-                    if (full_a && n_a_issued)
-                        wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kBaseFrags + 1>();
-                    else
-                        wait_vmcnt_all_barrier_ht<kBaseFrags + 1>();
-                } else {
-                    if (full_a && n_a_issued)
-                        wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kBaseFrags + 1>(
-                            p_bar_count, p_bar_sense, NUM_WARPS);
-                    else
-                        wait_vmcnt_subset_barrier_ht<kBaseFrags + 1>(
-                            p_bar_count, p_bar_sense, NUM_WARPS);
-                }
-            } else {
-                if constexpr (kAllWaveBarrier) {
-                    if (full_a && n_a_issued)
-                        wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kBaseFrags>();
-                    else
-                        wait_vmcnt_all_barrier_ht<kBaseFrags>();
-                } else {
-                    if (full_a && n_a_issued)
-                        wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kBaseFrags>(
-                            p_bar_count, p_bar_sense, NUM_WARPS);
-                    else
-                        wait_vmcnt_subset_barrier_ht<kBaseFrags>(
-                            p_bar_count, p_bar_sense, NUM_WARPS);
-                }
-            }
-        } else if constexpr (kAllWaveBarrier) {
-            if (full_a && n_a_issued)
-                wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kNFragments>();
-            else
-                wait_vmcnt_all_barrier_ht<kNFragments>();
-        } else {
-            if (full_a && n_a_issued)
-                wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kNFragments>(
-                    p_bar_count, p_bar_sense, NUM_WARPS);
-            else
-                wait_vmcnt_subset_barrier_ht<kNFragments>(
-                    p_bar_count, p_bar_sense, NUM_WARPS);
-        }
-    };
-    auto stage_sync_drain = [&]() {
-        if constexpr (kAllWaveBarrier) {
-            wait_vmcnt_all_barrier_ht<0>();
-        } else {
-            wait_vmcnt_subset_barrier_ht<0>(
-                p_bar_count, p_bar_sense, NUM_WARPS);
-        }
-    };
-
     // Split M-subtiles into two halves to reduce peak VGPR pressure.
     constexpr int kMSubtilesHalf = kMSubtiles / 2;  // 4
 
@@ -1013,8 +1000,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // expression (kAbsNColBaseArg is a compile-time constant).
     const int n_block_start = kAbsNColBaseArg ? n_col_base : (tile_n * BLOCK_N);
     const int m_block_start = tile_m * BLOCK_M;
-    const int k_tiles = K / BLOCK_K;
-    const int b_n_tiles = N / kMmacCols;
+    constexpr int k_tiles = K / BLOCK_K;
+    constexpr int b_n_tiles = N / kMmacCols;
 
     // Fragments this warp owns.  Uniform tiles fold this to kNFragments (a
     // compile-time constant), so every loop below keeps its original trip
@@ -1032,7 +1019,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         : warp_id * kNFragments;
     const int my_out_base = my_frag_start * 8;
 
-    // A LDS addresses
+    // A LDS addresses & loop-invariant per-warp A-load counts
     constexpr int kNumALoadsPerWarp = (kMSubtiles + NUM_WARPS - 1) / NUM_WARPS;
     const int a_lds_base_addr = static_cast<int>(reinterpret_cast<size_t>(a_lds));
     const int a_load_m0 = warp_id * kMmacRows;
@@ -1040,6 +1027,54 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const int a_lds_write_bytes0 = a_load_m0 * BLOCK_K;
     const int a_lds_write_bytes1 = a_load_m1 * BLOCK_K;
     const int a_lds_write_bytes = a_lds_write_bytes0;
+    const bool do_load_a0 = (a_load_m0 < valid_m_u);
+    const bool do_load_a1 = (kNumALoadsPerWarp > 1) && (a_load_m1 < valid_m_u);
+    const int my_a_per_tile = (do_load_a0 ? 1 : 0) + (do_load_a1 ? 1 : 0);
+
+    // Stage barrier using hoisted per-warp A/B counts (avoids readfirstlane in K-loop).
+    auto stage_sync = [&](int n_a_issued) {
+        const int my_a = n_a_issued ? my_a_per_tile : 0;
+        auto dispatch_b = [&](auto a_tag) {
+            constexpr int kAInFlight = decltype(a_tag)::value;
+            if constexpr (kNonUniformFrags) {
+                const int b_frags = kBaseFrags + ((warp_id < kExtraFrags) ? 1 : 0);
+                if (b_frags > kBaseFrags) {
+                    if constexpr (kAllWaveBarrier)
+                        wait_vmcnt_all_barrier_ht<kAInFlight + kBaseFrags + 1>();
+                    else
+                        wait_vmcnt_subset_barrier_ht<kAInFlight + kBaseFrags + 1>(
+                            p_bar_count, p_bar_sense, NUM_WARPS);
+                } else {
+                    if constexpr (kAllWaveBarrier)
+                        wait_vmcnt_all_barrier_ht<kAInFlight + kBaseFrags>();
+                    else
+                        wait_vmcnt_subset_barrier_ht<kAInFlight + kBaseFrags>(
+                            p_bar_count, p_bar_sense, NUM_WARPS);
+                }
+            } else {
+                if constexpr (kAllWaveBarrier)
+                    wait_vmcnt_all_barrier_ht<kAInFlight + kNFragments>();
+                else
+                    wait_vmcnt_subset_barrier_ht<kAInFlight + kNFragments>(
+                        p_bar_count, p_bar_sense, NUM_WARPS);
+            }
+        };
+        if (my_a == 0) {
+            dispatch_b(std::integral_constant<int, 0>{});
+        } else if (my_a == 1 || kALoadsPerWarp == 1) {
+            dispatch_b(std::integral_constant<int, 1>{});
+        } else {
+            dispatch_b(std::integral_constant<int, 2>{});
+        }
+    };
+    auto stage_sync_drain = [&]() {
+        if constexpr (kAllWaveBarrier) {
+            wait_vmcnt_all_barrier_ht<0>();
+        } else {
+            wait_vmcnt_subset_barrier_ht<0>(
+                p_bar_count, p_bar_sense, NUM_WARPS);
+        }
+    };
 
     // N base for this warp
     const int logical_n_base =
@@ -1047,21 +1082,16 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
 
     // B byte offset is affine in the K-tile index: b_k = KT*64+lane_group*16
     // stays inside one 64-row band, so b_k_band==KT, b_k_mid==lane_group and
-    // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
-    // each buffer_load then costs one IADD instead of ~10 ALU ops.
-    const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    // Per-frag byte offset is affine: logical_n advances exactly one
-    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
-    // One scalar instead of a kNFragments table (the f*step term folds
-    // into the load's immediate add).
-    const int b_off_base0 = expert_b_base +
+    // b_k_inner==0. Fold expert_b_base into the read-only buffer resource and
+    // pass KT * b_stride_bytes in SGPR soffset + compile-time imm offset.
+    constexpr int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
+    const int b_off_base0 =
         ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
         (logical_n_base & (kMmacCols - 1)) * 16;
     constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
-    // A1: descriptor is invariant over the K loop.  expert_b_base stays
-    // inside b_off_base0 -- adding it here too would double-count it.
-    ht_rsrc_t b_rsrc = make_buffer_resource_ht(matrixB_w6);
+    const ht_rsrc_t b_rsrc = make_buffer_resource_ht(
+        matrixB_w6 + static_cast<int64_t>(expert_b_base));
 
     // Accumulators.  The non-uniform split sizes this by the per-warp maximum,
     // so the light warps carry one idle fragment's worth of VGPRs (8 for BM128).
@@ -1075,59 +1105,87 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         }
     }
 
-    // LDS read parameters
+    // LDS read parameters (hoisted base lane offset; M_LOOP*kALdsTileBytes fits 16-bit ds_read offset)
     const int a_lane_row_pair = (lane_id & 15) >> 1;
     const int a_lane_col_group = lane_id >> 4;
     const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3;
     const int a_lane_odd_k = (lane_id & 1) * kK64Tile;
+    const int a_lds_read_base_lane = a_lds_base_addr +
+        a_lane_row_pair * kALdsRowPairStride +
+        a_col_swizzle * 16 + a_lane_odd_k;
 
-    // B register quad-buffer: two sets per parity so the next phase's B
-    // tiles issue at the top of the current one (lead ~1 full iteration
-    // instead of ~half).  Named sets keep the selector compile-time
-    // constant (a runtime index would spill to local memory).
+    // B register ring buffer: 3 sets when VGPR budget permits (256-VGPR
+    // 12-warp layouts) so B(k+2) is completely free during tile k and its
+    // 4 buffer_loads interleave evenly across M-subtiles (m=0,2,4,6 for BM128,
+    // m=0,1,2,3 for BM64), giving ~1.7x deeper B prefetch and 4x lower VMEM
+    // issue burst.  16-warp reg-opt layouts (192-VGPR cap) keep 2 sets.
+    constexpr bool kUse3BufB = !kRegOptTile && (kMSubtiles == 8 || kMSubtiles == 4) && (kNFragMax <= 4);
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
+    BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
 
     #define B_EVEN_AT_HT(IDX) \
         ((IDX) == 0 ? b_even0 : (IDX) == 1 ? b_even1 : (IDX) == 2 ? b_even2 : b_even3)
     #define B_ODD_AT_HT(IDX) \
         ((IDX) == 0 ? b_odd0 : (IDX) == 1 ? b_odd1 : (IDX) == 2 ? b_odd2 : b_odd3)
+    #define B_TRI_AT_HT(IDX) \
+        ((IDX) == 0 ? b_tri0 : (IDX) == 1 ? b_tri1 : (IDX) == 2 ? b_tri2 : b_tri3)
 
-    const char* a_ptr_base0 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K;
-    const char* a_ptr_base1 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m1) * K;
+    const uint64_t a_raw_base0 = reinterpret_cast<uint64_t>(
+        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K);
+    const uint64_t a_addr_base0 =
+        static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0))))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0 >> 32))))) << 32);
+    const uint64_t a_addr_base1 =
+        a_addr_base0 + static_cast<uint64_t>(static_cast<int64_t>(NUM_WARPS * kMmacRows) * K);
+    const uint32_t a_lds_soffset_base0 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes0) | 0x80000000u)));
+    const uint32_t a_lds_soffset_base1 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes1) | 0x80000000u)));
 
-    #define LOAD_A_TILE_PAIR_HT(STAGE_BASE, K_OFFSET) \
+    #define LOAD_A_TILE_PAIR_HT(STAGE_OFF, K_OFFSET) \
         do { \
-            if (a_load_m0 < BLOCK_M) { \
-                const char* a0 = a_ptr_base0 + static_cast<int64_t>(K_OFFSET); \
-                vec4_u32 srsrc0 = make_matrix_resource_ht(a0, K); \
-                MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes0, srsrc0); \
+            if (do_load_a0) { \
+                const vec4_u32 srsrc0 = make_matrix_resource_uniform_ht( \
+                    a_addr_base0 + static_cast<uint64_t>(K_OFFSET), K); \
+                const uint32_t soff0 = a_lds_soffset_base0 + static_cast<uint32_t>(STAGE_OFF); \
+                MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff0, srsrc0); \
             } \
             if constexpr (kNumALoadsPerWarp > 1) { \
-                if (a_load_m1 < BLOCK_M) { \
-                    const char* a1 = a_ptr_base1 + static_cast<int64_t>(K_OFFSET); \
-                    vec4_u32 srsrc1 = make_matrix_resource_ht(a1, K); \
-                    MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes1, srsrc1); \
+                if (do_load_a1) { \
+                    const vec4_u32 srsrc1 = make_matrix_resource_uniform_ht( \
+                        a_addr_base1 + static_cast<uint64_t>(K_OFFSET), K); \
+                    const uint32_t soff1 = a_lds_soffset_base1 + static_cast<uint32_t>(STAGE_OFF); \
+                    MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff1, srsrc1); \
                 } \
             } \
         } while (0)
 
-    // Fragment trip count is kNFragMax with a guard that folds away on
-    // uniform tiles (kNonUniformFrags == false), so their codegen is
-    // unchanged; the non-uniform tail only issues the fragments its warp owns.
-    #define LOAD_B_TILE_HT(KT, B_SEL)                                          \
-        do {                                                                   \
-            _Pragma("unroll")                                                  \
-            for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {               \
-                if (!kNonUniformFrags || n_frag < my_frags) {                  \
-                    buffer_load_i32x4_rsrc_ht(b_rsrc, B_SEL(n_frag).i32x4,      \
-                                         b_off_base0 +                         \
-                                         (n_frag) * kBOffFragStep +           \
-                                         (KT) * b_stride_bytes);               \
+    #define LOAD_B_FRAG_HT(F, B_SEL)                                           \
+        if constexpr ((F) < kNFragMax) {                                       \
+            if (!kNonUniformFrags || (F) < my_frags) {                         \
+                if constexpr ((F) * kBOffFragStep < 4096) {                    \
+                    buffer_load_i32x4_rsrc_soff_ht<(F) * kBOffFragStep>(       \
+                        b_rsrc, B_SEL(F).i32x4, b_off_base0, s_k_off);         \
+                } else {                                                       \
+                    buffer_load_i32x4_rsrc_soff_ht<0>(                         \
+                        b_rsrc, B_SEL(F).i32x4,                                \
+                        b_off_base0 + (F) * kBOffFragStep, s_k_off);           \
                 }                                                              \
             }                                                                  \
+        }
+
+    #define LOAD_B_TILE_HT(KT, B_SEL)                                          \
+        do {                                                                   \
+            const int s_k_off = (KT) * b_stride_bytes;                         \
+            LOAD_B_FRAG_HT(0, B_SEL);                                          \
+            LOAD_B_FRAG_HT(1, B_SEL);                                          \
+            LOAD_B_FRAG_HT(2, B_SEL);                                          \
+            LOAD_B_FRAG_HT(3, B_SEL);                                          \
         } while (0)
 
     // Compute one K-tile.
@@ -1170,16 +1228,15 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                                          : (kMSubtiles - (M))) - 1>();          \
                 MFMA_M_BLOCK_HT(M, (M) % kASlots, B_SEL);                       \
                 if constexpr ((M) + (kAPrefetch) < kMSubtiles) {                \
-                    DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c,                   \
-                                              (M) + (kAPrefetch),               \
-                                              a_regs[((M) + kAPrefetch) % kASlots]);           \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr,            \
+                                                  (M) + (kAPrefetch),           \
+                                                  a_regs[((M) + kAPrefetch) % kASlots]); \
                 }                                                               \
             }                                                                   \
         } while (0)
 
     // Legacy path for kMSubtiles > 8 (BM256 HT), where the manual 8-way
-    // expansion below cannot cover all subtiles.  Keep it behaviourally as the
-    // pre-rewrite baseline so BM256 codegen is untouched.
+    // expansion below cannot cover all subtiles.
     #define COMPUTE_TILE_HT_LEGACY(KT, B_SEL)                                  \
         do {                                                                   \
             const int a_stage_base_c =                                         \
@@ -1219,15 +1276,15 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #define COMPUTE_TILE_HT(KT, B_SEL)                                         \
         do {                                                                   \
             if constexpr (kMSubtiles <= 8) {                                   \
-                const int a_stage_base_c =                                     \
-                    a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);      \
+                const int a_stage_lane_addr =                                  \
+                    a_lds_read_base_lane + (((KT) % kAStages) * kAStageBytes); \
                 AOperandHT a_regs[kASlots];                                    \
-                _Pragma("unroll")                                              \
-                for (int p = 0; p < kAPrefetch; ++p) {                         \
-                    if (p < kMSubtiles) {                                      \
-                        DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, p,           \
-                                                  a_regs[p]);                  \
-                    }                                                          \
+                static_assert(kAPrefetch <= 2, "explicit prefetch unroll assumes <=2"); \
+                if constexpr (0 < kAPrefetch && 0 < kMSubtiles) {              \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 0, a_regs[0]); \
+                }                                                              \
+                if constexpr (1 < kAPrefetch && 1 < kMSubtiles) {              \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 1, a_regs[1]); \
                 }                                                              \
                 COMPUTE_M_HT(0, B_SEL); COMPUTE_M_HT(1, B_SEL);                \
                 COMPUTE_M_HT(2, B_SEL); COMPUTE_M_HT(3, B_SEL);                \
@@ -1238,70 +1295,146 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             }                                                                  \
         } while (0)
 
+    #define COMPUTE_M_HT_3BUF(M, B_CUR, B_NXT, DO_LOAD_B)                      \
+        do {                                                                   \
+            if constexpr ((M) < kMSubtiles) {                                  \
+                wait_lgkmcnt_raw_ht<(((kAPrefetch) < (kMSubtiles - (M)))       \
+                                         ? (kAPrefetch)                        \
+                                         : (kMSubtiles - (M))) - 1>();         \
+                MFMA_M_BLOCK_HT(M, (M) % kASlots, B_CUR);                      \
+                if constexpr ((M) + (kAPrefetch) < kMSubtiles) {               \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr,           \
+                                                  (M) + (kAPrefetch),          \
+                                                  a_regs[((M) + kAPrefetch) % kASlots]); \
+                }                                                              \
+                if constexpr ((DO_LOAD_B) &&                                   \
+                              ((kMSubtiles == 8 && ((M) == 0 || (M) == 2 || (M) == 4 || (M) == 6)) || \
+                               (kMSubtiles == 4 && ((M) < 4)))) {              \
+                    LOAD_B_FRAG_HT((kMSubtiles == 8) ? ((M) / 2) : (M), B_NXT);\
+                }                                                              \
+            }                                                                  \
+        } while (0)
+
+    #define COMPUTE_TILE_HT_3BUF(KT, B_CUR, B_NXT, DO_LOAD_A, DO_LOAD_B)       \
+        do {                                                                   \
+            const int a_stage_lane_addr =                                      \
+                a_lds_read_base_lane + (((KT) % kAStages) * kAStageBytes);     \
+            const int s_k_off = ((KT) + 2) * b_stride_bytes;                   \
+            AOperandHT a_regs[kASlots];                                        \
+            DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 0, a_regs[0]);    \
+            DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 1, a_regs[1]);    \
+            if constexpr (DO_LOAD_A) {                                         \
+                LOAD_A_TILE_PAIR_HT((((KT) + 2) % kAStages) * kAStageBytes,    \
+                                    ((KT) + 2) * BLOCK_K);                     \
+            }                                                                  \
+            COMPUTE_M_HT_3BUF(0, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(1, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(2, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(3, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(4, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(5, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(6, B_CUR, B_NXT, DO_LOAD_B);                     \
+            COMPUTE_M_HT_3BUF(7, B_CUR, B_NXT, DO_LOAD_B);                     \
+        } while (0)
+
     // =========================================================================
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> regs
     // =========================================================================
     {
-        LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        LOAD_A_TILE_PAIR_HT(0, 0);
         LOAD_B_TILE_HT(0, B_EVEN_AT_HT);
         if (k_tiles > 1) {
-            LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            LOAD_A_TILE_PAIR_HT(kAStageBytes, BLOCK_K);
             LOAD_B_TILE_HT(1, B_ODD_AT_HT);
         }
     }
 
     // =========================================================================
-    // Main loop: 4-stage A LDS pipeline (kAStages), one stage barrier per
-    // half-iteration.  Baseline ordering: A(k+2) issues in the alpha half,
-    // A(k+3) after the beta barrier (its stage's last reader is then
-    // ordered for both 3- and 4-stage layouts).  B(k+2) goes into the
-    // just-consumed register slot after compute.  vmcnt(N) at the barrier
-    // keeps the half's own loads in flight (s_barrier alone does not
-    // drain the counters).
+    // Main loop & Epilogue
     // =========================================================================
-    int k_tile = 0;
-    for (; k_tile + 2 < k_tiles; k_tile += 2) {
-        stage_sync(1);
-        LOAD_A_TILE_PAIR_HT(
-            a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
-            (k_tile + 2) * BLOCK_K);
-        COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
-        LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
+    if constexpr (kUse3BufB && k_tiles >= 5) {
+        constexpr int kMainTrips = (k_tiles - 2) / 3;
+        constexpr int kRem = k_tiles - kMainTrips * 3;  // in {2, 3, 4}
+        int k_tile = 0;
+        for (int trip = 0; trip < kMainTrips; ++trip, k_tile += 3) {
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true, true);
 
-        // Beta barrier: required for 3 stages and measurably better for 4
-        // too -- the vmcnt wait forces B(k+1) stragglers and A(k+2) to
-        // land (dropping it cost ~0.3ms @16384 in testing).
-        stage_sync(1);
-        if (k_tile + 3 < k_tiles) {
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true, true);
+
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, true, true);
+        }
+        if constexpr (kRem == 4) {
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true, true);
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true, true);
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false, false);
+            stage_sync_drain();
+            COMPUTE_TILE_HT_3BUF(k_tile + 3, B_EVEN_AT_HT, B_TRI_AT_HT, false, false);
+        } else if constexpr (kRem == 3) {
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true, true);
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false, false);
+            stage_sync_drain();
+            COMPUTE_TILE_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false, false);
+        } else {
+            // kRem == 2
+            stage_sync(1);
+            COMPUTE_TILE_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, false, false);
+            stage_sync_drain();
+            COMPUTE_TILE_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false, false);
+        }
+    } else {
+        int k_tile = 0;
+        for (; k_tile + 2 < k_tiles; k_tile += 2) {
+            stage_sync(1);
             LOAD_A_TILE_PAIR_HT(
-                a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
-                (k_tile + 3) * BLOCK_K);
-        }
-        COMPUTE_TILE_HT(k_tile + 1, B_ODD_AT_HT);
-        if (k_tile + 3 < k_tiles) {
-            LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
-        }
-    }
-
-    // =========================================================================
-    // Epilogue: drain the last 1-2 tiles (loads already issued)
-    // =========================================================================
-    {
-        const int remaining_tiles = k_tiles - k_tile;
-        if (remaining_tiles >= 1) {
-            if (remaining_tiles == 2) {
-                stage_sync(1);  // tile k_tile+1's loads may still be in flight
-            } else {
-                stage_sync_drain();
-            }
+                (((k_tile + 2) % kAStages) * kAStageBytes),
+                (k_tile + 2) * BLOCK_K);
             COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
-            ++k_tile;
-            if (k_tile < k_tiles) {
-                stage_sync_drain();
-                COMPUTE_TILE_HT(k_tile, B_ODD_AT_HT);
+            LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
+
+            // Beta barrier: required for 3 stages and measurably better for 4
+            // too -- the vmcnt wait forces B(k+1) stragglers and A(k+2) to
+            // land (dropping it cost ~0.3ms @16384 in testing).
+            stage_sync(1);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_A_TILE_PAIR_HT(
+                    (((k_tile + 3) % kAStages) * kAStageBytes),
+                    (k_tile + 3) * BLOCK_K);
+            }
+            COMPUTE_TILE_HT(k_tile + 1, B_ODD_AT_HT);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
+            }
+        }
+
+        // Epilogue: drain the last 1-2 tiles (loads already issued)
+        {
+            const int remaining_tiles = k_tiles - k_tile;
+            if (remaining_tiles >= 1) {
+                if (remaining_tiles == 2) {
+                    stage_sync(1);  // tile k_tile+1's loads may still be in flight
+                } else {
+                    stage_sync_drain();
+                }
+                COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
+                ++k_tile;
+                if (k_tile < k_tiles) {
+                    stage_sync_drain();
+                    COMPUTE_TILE_HT(k_tile, B_ODD_AT_HT);
+                }
             }
         }
     }
+    #undef COMPUTE_M_HT_3BUF
+    #undef COMPUTE_TILE_HT_3BUF
+    #undef B_TRI_AT_HT
 
     // =========================================================================
     // Fused SwiGLU + group-wise FP8 quant epilogue
@@ -1349,36 +1482,18 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // progressively as each (m,n) fragment is consumed; the packed values
     // carry the same bf16 precision the GMEM staging used.  N-fragments are
     // processed in two halves so acc[m][first-half] dies early.
+    constexpr bool kHalfWavePair = !kNonUniformFrags && ((kNFragMax % 2) == 0);
+    constexpr int kSiluSlots = kHalfWavePair ? (kNFragMax / 2) : kNFragMax;
     constexpr int kFragHalf = (kNFragMax + 1) / 2;
-    // Row-round count of the fused epilogue.  2 (historical) keeps
-    // silu_pk[kMSubtiles/2][kNFragments] live (32 VGPR for BM128/BN512); 4
-    // cuts that to 16 VGPR -- the headroom that removes the last VGPR spills
-    // of the 12-wave instantiation -- at the cost of 2 extra row-amax
-    // barriers per tile.
-    // Four row rounds are only safe when the kernel has no mirror warps:
-    // mega_moe_kernel_unified.cuh counts exactly two row-amax barriers per
-    // L1 call in its mirror loop.  8-math-warp layouts (BN512 and the L1
-    // tail) keep two rounds even when bit 1 is set.
+    // Row-round count of the fused epilogue.  With half-wave pairing (kSiluSlots
+    // halves silu_pk), W12-P/BN512 fit in 1 round (16 VGPR for silu_pk[8][2])
+    // and W16 fits in 2 rounds (16 VGPR for silu_pk[4][2]), saving 1-2 barriers
+    // per L1 tile.
     constexpr int kEpilogueMRounds = (kMSubtiles <= 4) ? 1
-        : ((kRegOptArg && (kRegOptMask & 2)) ? 4 : 2);
-    // Process the epilogue in two row-half rounds when the tile
-    // has many M-subtiles: each round keeps only
-    // kMHalf*kNFragments packed BF16 silu values live
-    // (silu_pk[4][4] = 32 regs for BM128/BN512 instead of 64),
-    // roughly halving epilogue peak VGPR pressure at the cost of
-    // one extra row-amax barrier per tile.  Tiles with <=4
-    // M-subtiles (BM64) keep a single round.
+        : (kHalfWavePair
+              ? ((kRegOptArg && (kRegOptMask & 2)) ? 2 : 1)
+              : ((kRegOptArg && (kRegOptMask & 2)) ? 4 : 2));
     constexpr int kMHalf = (kMSubtiles > 4) ? (kMSubtiles / kEpilogueMRounds) : kMSubtiles;
-    // smem_amax is overlaid on the (dead) a_lds region when NUM_WARPS >
-    // kMSubtiles or the caller uses a 4-stage pipeline -- wait for every
-    // warp's stage reads to land before writing it.
-    if constexpr (NUM_WARPS > kMSubtiles || kAStages > 3) {
-        if constexpr (kAllWaveBarrier) {
-            wait_lgkmcnt0_all_barrier_ht();
-        } else {
-            wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
-        }
-    }
     // Opaque fence: derived per-row address tables ((m_idx+row)*ih,
     // row*K, (m_idx+row)*sf) must rematerialize inside the epilogue
     // instead of living across the whole K loop as early-hoisted
@@ -1390,7 +1505,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     for (int mh = 0; mh < (kMSubtiles + kMHalf - 1) / kMHalf; ++mh) {
     // Phase 1: dequant + SwiGLU -> packed BF16 silu values in regs.
     float part[kMHalf];
-    uint64_t silu_pk[kMHalf][kNFragMax];
+    uint64_t silu_pk[kMHalf][kSiluSlots];
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) part[m_loc] = 0.0f;
     // R-A: row_scale / row_ok only depend on the row, not on `half` (that loop
@@ -1402,7 +1517,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
         const int m_loop = mh * kMHalf + m_loc;
-        if (m_loop >= kMSubtiles) {
+        if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) {
             row_scale_cache[m_loc] = 0.0f;
             row_ok_cache[m_loc] = false;
             continue;
@@ -1413,41 +1528,98 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         row_ok_cache[m_loc] = row_ok;
         row_scale_cache[m_loc] = row_ok ? matrixA_scale[row] : 0.0f;
     }
-    #pragma unroll
-    for (int half = 0; half * kFragHalf < kNFragMax; ++half) {
+    if constexpr (kHalfWavePair) {
+        const bool fast_math_u = __builtin_amdgcn_readfirstlane(
+            static_cast<int>(fast_math)) != 0;
         #pragma unroll
-        for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
-            const int m_loop = mh * kMHalf + m_loc;
-            if (m_loop >= kMSubtiles) break;
-            const float row_scale = row_scale_cache[m_loc];
+        for (int p = 0; p < kSiluSlots; ++p) {
+            const int col_base0 = n_block_start +
+                (my_frag_start + 2 * p) * kMmacCols + lane_group * kMmacVgprs;
+            const int col_base1 = col_base0 + kMmacCols;
+            const float4 cs0 = *reinterpret_cast<const float4*>(&matrixB_scale[col_base0]);
+            const float4 cs1 = *reinterpret_cast<const float4*>(&matrixB_scale[col_base1]);
+            const float c0[4] = {cs0.x, cs0.y, cs0.z, cs0.w};
+            const float c1[4] = {cs1.x, cs1.y, cs1.z, cs1.w};
             #pragma unroll
-            for (int n_frag = half * kFragHalf;
-                 n_frag < min((half + 1) * kFragHalf, kNFragMax); ++n_frag) {
-                if (kNonUniformFrags && n_frag >= my_frags) break;
-                const int col_base = n_block_start +
-                    my_frag_start * kMmacCols +
-                    n_frag * kMmacCols + lane_group * kMmacVgprs;
-                uint64_t sv;
+            for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
+                const int m_loop = mh * kMHalf + m_loc;
+                if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
+                const float row_scale = row_scale_cache[m_loc];
+                float g4[kMmacVgprs], u4[kMmacVgprs];
                 #pragma unroll
                 for (int i = 0; i < kMmacVgprs; ++i) {
-                    const float v = MmaT::to_float(acc[m_loop][n_frag][i])
-                        * row_scale * matrixB_scale[col_base + i];
-                    const float partner = __shfl_xor(v, 32);
-                    // lg<2: v=gate, partner=up; lg>=2: v=up, partner=gate.
-                    const float g = (lane_group < 2) ? v : partner;
-                    const float u = (lane_group < 2) ? partner : v;
-                    const float s = swiglu_nv(g, u, activation_clamp, fast_math);
-                    part[m_loc] = fmaxf(part[m_loc], fabsf(s));
-                    reinterpret_cast<hip_bfloat16*>(&sv)[i] = hip_bfloat16(s);
+                    const float v0 = MmaT::to_float(acc[m_loop][2 * p][i]) * row_scale * c0[i];
+                    const float v1 = MmaT::to_float(acc[m_loop][2 * p + 1][i]) * row_scale * c1[i];
+                    const float send_v = (lane_group < 2) ? v1 : v0;
+                    const float recv_v = __shfl_xor(send_v, 32);
+                    const float g = (lane_group < 2) ? v0 : recv_v;
+                    const float u = (lane_group < 2) ? recv_v : v1;
+                    g4[i] = fminf(g, activation_clamp);
+                    u4[i] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
                 }
-                silu_pk[m_loc][n_frag] = sv;
+                // Keep fast_math branch per-row (only 4 floats live across the
+                // diamond, preventing acc/silu_pk register spills) and block
+                // SimplifyCFG from speculatively executing expf() on the hot path.
+                float s4[kMmacVgprs];
+                if (__builtin_expect(fast_math_u, 1)) {
+                    asm volatile("");
+                    #pragma unroll
+                    for (int i = 0; i < kMmacVgprs; ++i) {
+                        const float denom = 1.0f + __expf(-g4[i]);
+                        s4[i] = (g4[i] * __frcp_rn(denom)) * u4[i];
+                    }
+                } else {
+                    asm volatile("");
+                    #pragma unroll
+                    for (int i = 0; i < kMmacVgprs; ++i) {
+                        const float denom = 1.0f + expf(-g4[i]);
+                        s4[i] = (g4[i] / denom) * u4[i];
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < kMmacVgprs; ++i) {
+                    part[m_loc] = fmaxf(part[m_loc], fabsf(s4[i]));
+                }
+                silu_pk[m_loc][p] = pack_bf16x4_ht(s4[0], s4[1], s4[2], s4[3]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int half = 0; half * kFragHalf < kNFragMax; ++half) {
+            #pragma unroll
+            for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
+                const int m_loop = mh * kMHalf + m_loc;
+                if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
+                const float row_scale = row_scale_cache[m_loc];
+                #pragma unroll
+                for (int n_frag = half * kFragHalf;
+                     n_frag < min((half + 1) * kFragHalf, kNFragMax); ++n_frag) {
+                    if (kNonUniformFrags && n_frag >= my_frags) break;
+                    const int col_base = n_block_start +
+                        my_frag_start * kMmacCols +
+                        n_frag * kMmacCols + lane_group * kMmacVgprs;
+                    uint64_t sv;
+                    #pragma unroll
+                    for (int i = 0; i < kMmacVgprs; ++i) {
+                        const float v = MmaT::to_float(acc[m_loop][n_frag][i])
+                            * row_scale * matrixB_scale[col_base + i];
+                        const float partner = __shfl_xor(v, 32);
+                        // lg<2: v=gate, partner=up; lg>=2: v=up, partner=gate.
+                        const float g = (lane_group < 2) ? v : partner;
+                        const float u = (lane_group < 2) ? partner : v;
+                        const float s = swiglu_nv(g, u, activation_clamp, fast_math);
+                        part[m_loc] = fmaxf(part[m_loc], fabsf(s));
+                        reinterpret_cast<hip_bfloat16*>(&sv)[i] = hip_bfloat16(s);
+                    }
+                    silu_pk[m_loc][n_frag] = sv;
+                }
             }
         }
     }
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
         const int m_loop = mh * kMHalf + m_loc;
-        if (m_loop >= kMSubtiles) break;
+        if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
         const int row_local = m_loop * kMmacRows + lane_row;
         const bool row_ok = row_ok_cache[m_loc];
         float p = row_ok ? part[m_loc] : 0.0f;
@@ -1480,7 +1652,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
         const int m_loop = mh * kMHalf + m_loc;
-        if (m_loop >= kMSubtiles) break;
+        if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
         const int row_local = m_loop * kMmacRows + lane_row;
         const bool row_ok = row_ok_cache[m_loc];
         float row_amax = 0.0f;
@@ -1494,16 +1666,20 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 fmaxf(fmaxf(a4.x, a4.y), fmaxf(a4.z, a4.w)));
         }
         const float qmax = kIsInt8 ? 127.0f : 448.0f;
+        constexpr float kInvQmax = kIsInt8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
         const float clamped_amax = fmaxf(row_amax, kIsInt8 ? 1.0e-6f : 1.0e-4f);
-        const float scale = clamped_amax / qmax;
-        const float inv_scale = qmax / clamped_amax;
+        const float scale = clamped_amax * kInvQmax;
+        float inv_scale = qmax * __frcp_rn(clamped_amax);
+        // Prevent -ffast-math from reassociating (s * (qmax * rcp)) into
+        // separate (s * qmax) * rcp multiplies per element inside the loop.
+        asm volatile("" : "+v"(inv_scale));
 
-        uint32_t packed[kNFragMax];
+        uint32_t packed[kSiluSlots];
         #pragma unroll
-        for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {
-            if (kNonUniformFrags && n_frag >= my_frags) break;
+        for (int s_idx = 0; s_idx < kSiluSlots; ++s_idx) {
+            if (!kHalfWavePair && kNonUniformFrags && s_idx >= my_frags) break;
             const hip_bfloat16* svb =
-                reinterpret_cast<const hip_bfloat16*>(&silu_pk[m_loc][n_frag]);
+                reinterpret_cast<const hip_bfloat16*>(&silu_pk[m_loc][s_idx]);
             float q[kMmacVgprs];
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
@@ -1519,6 +1695,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                           << (i * 8));
                 }
             } else {
+#if defined(__gfx938__)
+                p = __builtin_hcu_cvt_pk_fp8_f32(q[0], q[1], p, false);
+                p = __builtin_hcu_cvt_pk_fp8_f32(q[2], q[3], p, true);
+#else
                 #pragma unroll
                 for (int i = 0; i < kMmacVgprs; i += 2) {
                     float2 f2{q[i], q[i + 1]};
@@ -1527,59 +1707,85 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                     p |= (static_cast<uint32_t>(
                               *reinterpret_cast<uint16_t*>(&fp8x2)) << (i * 8));
                 }
+#endif
             }
-            packed[n_frag] = p;
+            packed[s_idx] = p;
         }
 
         // Repack: the warp's out cols are spread over lanes r/r+16 (frag
         // pairs).  A two-fragment warp gathers one 16B chunk, the light warps
         // of a non-uniform split own 8 columns and emit one 8B store.  All
         // indices stay compile-time so packed[] never spills to local memory.
+        // Use explicit global_store_dwordx4/dword so the opaque pointer fence
+        // above does not degrade writes into flat_store + lgkmcnt(0) stalls.
         if (row_ok) {
-            if constexpr (kNonUniformFrags) {
+            if constexpr (kHalfWavePair) {
+                const uint64_t row_out_addr =
+                    reinterpret_cast<uint64_t>(l2_token_out) +
+                    static_cast<uint64_t>(static_cast<int64_t>(m_idx + row_local) * ih +
+                                          out_base + warp_id * kOutPerWarp);
+                #pragma unroll
+                for (int chunk = 0; chunk < kOutPerWarp / 16; ++chunk) {
+                    vec4_u32 v4;
+                    v4[0] = packed[chunk];
+                    v4[1] = static_cast<uint32_t>(__shfl(packed[chunk], lane_id + 16));
+                    v4[2] = static_cast<uint32_t>(__shfl(packed[chunk], lane_id + 32));
+                    v4[3] = static_cast<uint32_t>(__shfl(packed[chunk], lane_id + 48));
+                    if (lane_id < 16) {
+                        const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(chunk * 16);
+                        asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                     : : "v"(dst_addr), "v"(v4));
+                    }
+                }
+            } else if constexpr (kNonUniformFrags) {
+                const uint64_t row_out_addr =
+                    reinterpret_cast<uint64_t>(l2_token_out) +
+                    static_cast<uint64_t>(static_cast<int64_t>(m_idx + row_local) * ih +
+                                          out_base + my_out_base);
                 #pragma unroll
                 for (int pair = 0; pair < kNFragMax / 2; ++pair) {
                     if (pair * 2 + 1 < my_frags) {
-                        uint4 v4;
-                        v4.x = __shfl(packed[pair * 2 + 0], lane_id);
-                        v4.y = __shfl(packed[pair * 2 + 0], lane_id + 16);
-                        v4.z = __shfl(packed[pair * 2 + 1], lane_id);
-                        v4.w = __shfl(packed[pair * 2 + 1], lane_id + 16);
+                        vec4_u32 v4;
+                        v4[0] = packed[pair * 2 + 0];
+                        v4[1] = static_cast<uint32_t>(__shfl(packed[pair * 2 + 0], lane_id + 16));
+                        v4[2] = packed[pair * 2 + 1];
+                        v4[3] = static_cast<uint32_t>(__shfl(packed[pair * 2 + 1], lane_id + 16));
                         if (lane_id < 16) {
-                            *reinterpret_cast<uint4*>(
-                                l2_token_out +
-                                static_cast<int64_t>(m_idx + row_local) * ih +
-                                out_base + my_out_base + pair * 16) = v4;
+                            const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(pair * 16);
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         : : "v"(dst_addr), "v"(v4));
                         }
                     }
                 }
                 #pragma unroll
                 for (int f = 0; f < kNFragMax; ++f) {
                     if ((my_frags & 1) && f == my_frags - 1) {
-                        uint2 v2;
-                        v2.x = __shfl(packed[f], lane_id);
-                        v2.y = __shfl(packed[f], lane_id + 16);
+                        const uint32_t lo = packed[f];
+                        const uint32_t hi = static_cast<uint32_t>(__shfl(packed[f], lane_id + 16));
+                        const uint64_t v2 = (static_cast<uint64_t>(hi) << 32) | lo;
                         if (lane_id < 16) {
-                            *reinterpret_cast<uint2*>(
-                                l2_token_out +
-                                static_cast<int64_t>(m_idx + row_local) * ih +
-                                out_base + my_out_base + f * 8) = v2;
+                            const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(f * 8);
+                            asm volatile("global_store_dwordx2 %0, %1, off\n\t"
+                                         : : "v"(dst_addr), "v"(v2));
                         }
                     }
                 }
             } else {
+                const uint64_t row_out_addr =
+                    reinterpret_cast<uint64_t>(l2_token_out) +
+                    static_cast<uint64_t>(static_cast<int64_t>(m_idx + row_local) * ih +
+                                          out_base + warp_id * kOutPerWarp);
                 #pragma unroll
                 for (int chunk = 0; chunk < kOutPerWarp / 16; ++chunk) {
-                    uint4 v4;
-                    v4.x = __shfl(packed[chunk * 2 + 0], lane_id);
-                    v4.y = __shfl(packed[chunk * 2 + 0], lane_id + 16);
-                    v4.z = __shfl(packed[chunk * 2 + 1], lane_id);
-                    v4.w = __shfl(packed[chunk * 2 + 1], lane_id + 16);
+                    vec4_u32 v4;
+                    v4[0] = packed[chunk * 2 + 0];
+                    v4[1] = static_cast<uint32_t>(__shfl(packed[chunk * 2 + 0], lane_id + 16));
+                    v4[2] = packed[chunk * 2 + 1];
+                    v4[3] = static_cast<uint32_t>(__shfl(packed[chunk * 2 + 1], lane_id + 16));
                     if (lane_id < 16) {
-                        *reinterpret_cast<uint4*>(
-                            l2_token_out +
-                            static_cast<int64_t>(m_idx + row_local) * ih +
-                            out_base + warp_id * kOutPerWarp + chunk * 16) = v4;
+                        const uint64_t dst_addr = row_out_addr + static_cast<uint64_t>(chunk * 16);
+                        asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                     : : "v"(dst_addr), "v"(v4));
                     }
                 }
             }
@@ -1588,18 +1794,23 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         // group share row_amax; guard to the first warp of the group).
         if (lane_id < 16 && row_ok &&
             warp_id % kWarpsPerGroup == 0) {
-            l2_sf[static_cast<int64_t>(m_idx + row_local) * sf_stride
-                  + group_idx] = scale;
+            const uint64_t sf_addr = reinterpret_cast<uint64_t>(
+                &l2_sf[static_cast<int64_t>(m_idx + row_local) * sf_stride + group_idx]);
+            asm volatile("global_store_dword %0, %1, off\n\t"
+                         : : "v"(sf_addr), "v"(scale));
         }
     }
 #else
     (void)silu_pk; (void)group_warp_base; (void)kWarpsPerGroup;
 #endif
     }  // mh round
+    // Drain all global_store writes before caller signals L2 arrival.
+    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
 
     #undef B_EVEN_AT_HT
     #undef B_ODD_AT_HT
     #undef LOAD_A_TILE_PAIR_HT
+    #undef LOAD_B_FRAG_HT
     #undef LOAD_B_TILE_HT
     #undef MFMA_M_BLOCK_HT
     #undef COMPUTE_M_HT
@@ -2245,17 +2456,8 @@ __device__ void gemm_ht_tile_bm64_bk128_silu_quant(
     const int group_warp_base = (warp_id / kWarpsPerGroup) * kWarpsPerGroup;
     const int group_idx = out_base / kGS;  // == tile_n
 
-    // smem_amax is overlaid on the (dead) a_lds region when the caller runs
-    // >8 math warps or a >3-stage pipeline -- wait for every warp's stage
-    // reads to land before writing it (mirrors kAmaxOnALds in the kernel;
-    // the non-math mirror loop already counts this barrier).
-    if constexpr (NUM_WARPS > 8 || kAStages > 3) {
-        if constexpr (kAllWaveBarrier) {
-            wait_lgkmcnt0_all_barrier_ht();
-        } else {
-            wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
-        }
-    }
+    // smem_amax lives in smem_silu_result (disjoint from a_lds), so no
+    // pre-amax LDS drain barrier is needed.
     // Phase 1: dequant + SwiGLU, keep BF16-packed silu values in registers.
     constexpr int kFragHalf = (kNFragments + 1) / 2;
     float part[kMSubtiles];
@@ -2418,7 +2620,8 @@ template <int32_t N, int K, int32_t GROUP_SIZE,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
-          bool kRegOptArg = false>
+          bool kRegOptArg = false, bool kDirectScatter = false,
+          int kALdsCapacityBytes = kAStagesArg * BLOCK_M * BLOCK_K>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -2436,7 +2639,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     char* a_lds,
     volatile uint32_t* p_bar_count,
     volatile uint32_t* p_bar_sense,
-    const int32_t n_block_base = -1)
+    const int32_t n_block_base = -1,
+    uint8_t* const* smem_dst_row_ptr = nullptr,
+    uint32_t smem_dst_row_ptr_lds = 0)
 {
     constexpr int kMmacRows = 16;
     constexpr int kMmacCols = 16;
@@ -2478,6 +2683,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     constexpr int kALoadsPerWarp =
         (kMSubtiles + NUM_WARPS - 1) / NUM_WARPS;
     constexpr int kLoadsPerTile = kALoadsPerWarp + kNFragments;
+    const int valid_m_u = broadcast_lane0(valid_m);
     // Per-warp vmcnt budget: the allowance must match the number of
     // loads this warp itself issued last iteration.  With
     // NUM_WARPS > kMSubtiles some warps skip their A matrix_load, so
@@ -2488,35 +2694,6 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // half-iteration that just elapsed (0 or 2 per k-tile); the
     // allowance keeps exactly that half's loads (A + B fragments) in
     // flight.
-    auto stage_sync = [&](int n_a_issued) {
-        const int my_wid = (threadIdx.x - math_warp_offset) / kWarpSize;
-        const bool full_a =
-            (my_wid * kMmacRows < BLOCK_M) &&
-            (kALoadsPerWarp == 1 ||
-             my_wid * kMmacRows + NUM_WARPS * kMmacRows < BLOCK_M);
-        if constexpr (kAllWaveBarrier) {
-            if (full_a && n_a_issued)
-                wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kNFragments>();
-            else
-                wait_vmcnt_all_barrier_ht<kNFragments>();
-        } else {
-            if (full_a && n_a_issued)
-                wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kNFragments>(
-                    p_bar_count, p_bar_sense, NUM_WARPS);
-            else
-                wait_vmcnt_subset_barrier_ht<kNFragments>(
-                    p_bar_count, p_bar_sense, NUM_WARPS);
-        }
-    };
-    auto stage_sync_drain = [&]() {
-        if constexpr (kAllWaveBarrier) {
-            wait_vmcnt_all_barrier_ht<0>();
-        } else {
-            wait_vmcnt_subset_barrier_ht<0>(
-                p_bar_count, p_bar_sense, NUM_WARPS);
-        }
-    };
-
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
     const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
@@ -2529,8 +2706,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // the end of the row).
     const int n_block_start = (n_block_base >= 0) ? n_block_base : tile_n * BLOCK_N;
     const int m_block_start = tile_m * BLOCK_M;
-    const int k_tiles = K / BLOCK_K;
-    const int b_n_tiles = N / kMmacCols;
+    constexpr int k_tiles = K / BLOCK_K;
+    constexpr int b_n_tiles = N / kMmacCols;
 
     constexpr int kNumALoadsPerWarp = (kMSubtiles + NUM_WARPS - 1) / NUM_WARPS;
     const int a_lds_base_addr = static_cast<int>(reinterpret_cast<size_t>(a_lds));
@@ -2539,27 +2716,51 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const int a_lds_write_bytes0 = a_load_m0 * BLOCK_K;
     const int a_lds_write_bytes1 = a_load_m1 * BLOCK_K;
     const int a_lds_write_bytes = a_lds_write_bytes0;
+    const bool do_load_a0 = (a_load_m0 < valid_m_u);
+    const bool do_load_a1 = (kNumALoadsPerWarp > 1) && (a_load_m1 < valid_m_u);
+    const int my_a_per_tile = (do_load_a0 ? 1 : 0) + (do_load_a1 ? 1 : 0);
+
+    auto stage_sync = [&](int n_a_issued) {
+        const int my_a = n_a_issued ? my_a_per_tile : 0;
+        auto wait_a = [&](auto a_tag) {
+            constexpr int kTot = decltype(a_tag)::value + kNFragments;
+            if constexpr (kAllWaveBarrier)
+                wait_vmcnt_all_barrier_ht<kTot>();
+            else
+                wait_vmcnt_subset_barrier_ht<kTot>(p_bar_count, p_bar_sense, NUM_WARPS);
+        };
+        if (my_a == 0) {
+            wait_a(std::integral_constant<int, 0>{});
+        } else if (my_a == 1 || kALoadsPerWarp == 1) {
+            wait_a(std::integral_constant<int, 1>{});
+        } else {
+            wait_a(std::integral_constant<int, 2>{});
+        }
+    };
+    auto stage_sync_drain = [&]() {
+        if constexpr (kAllWaveBarrier) {
+            wait_vmcnt_all_barrier_ht<0>();
+        } else {
+            wait_vmcnt_subset_barrier_ht<0>(
+                p_bar_count, p_bar_sense, NUM_WARPS);
+        }
+    };
 
     const int logical_n_base =
         n_block_start + warp_id * kNFragments * kMmacCols + (lane_id & 15);
 
     // B byte offset is affine in the K-tile index: b_k = KT*64+lane_group*16
     // stays inside one 64-row band, so b_k_band==KT, b_k_mid==lane_group and
-    // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
-    // each buffer_load then costs one IADD instead of ~10 ALU ops.
-    const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    // Per-frag byte offset is affine: logical_n advances exactly one
-    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
-    // One scalar instead of a kNFragments table (the f*step term folds
-    // into the load's immediate add).
-    const int b_off_base0 = expert_b_base +
+    // b_k_inner==0. Fold expert_b_base into the read-only buffer resource and
+    // pass KT * b_stride_bytes in SGPR soffset + compile-time imm offset.
+    constexpr int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
+    const int b_off_base0 =
         ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
         (logical_n_base & (kMmacCols - 1)) * 16;
     constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
-    // A1: descriptor is invariant over the K loop.  expert_b_base stays
-    // inside b_off_base0 -- adding it here too would double-count it.
-    ht_rsrc_t b_rsrc = make_buffer_resource_ht(matrixB_w6);
+    const ht_rsrc_t b_rsrc = make_buffer_resource_ht(
+        matrixB_w6 + static_cast<int64_t>(expert_b_base));
 
     using MmaT = GemmMmaTraits<kIsInt8>;
     typename MmaT::acc_t acc[kMSubtiles][kNFragments];
@@ -2575,36 +2776,57 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const int a_lane_col_group = lane_id >> 4;
     const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3;
     const int a_lane_odd_k = (lane_id & 1) * kK64Tile;
+    const int a_lds_read_base_lane = a_lds_base_addr +
+        a_lane_row_pair * kALdsRowPairStride +
+        a_col_swizzle * 16 + a_lane_odd_k;
 
-    // B register quad-buffer: two sets per parity so the next phase's B
-    // tiles issue at the top of the current one (lead ~1 full iteration
-    // instead of ~half).  Named sets keep the selector compile-time
-    // constant (a runtime index would spill to local memory).
+    // B register ring buffer: 3 sets when VGPR budget permits (256-VGPR
+    // 12-warp layouts) so B(k+2) is completely free during tile k and its
+    // 4 buffer_loads interleave evenly across M-subtiles (m=0,2,4,6 for BM128,
+    // m=0,1,2,3 for BM64), giving ~1.7x deeper B prefetch and 4x lower VMEM
+    // issue burst.  16-warp reg-opt layouts (192-VGPR cap) keep 2 sets.
+    constexpr bool kUse3BufB = !kRegOptTile && (kMSubtiles == 8 || kMSubtiles == 4) && (kNFragments <= 4);
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
+    BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
 
     #define B_EVEN_AT_HT(IDX) \
         ((IDX) == 0 ? b_even0 : (IDX) == 1 ? b_even1 : (IDX) == 2 ? b_even2 : b_even3)
     #define B_ODD_AT_HT(IDX) \
         ((IDX) == 0 ? b_odd0 : (IDX) == 1 ? b_odd1 : (IDX) == 2 ? b_odd2 : b_odd3)
+    #define B_TRI_AT_HT(IDX) \
+        ((IDX) == 0 ? b_tri0 : (IDX) == 1 ? b_tri1 : (IDX) == 2 ? b_tri2 : b_tri3)
 
-    const char* a_ptr_base0 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K;
-    const char* a_ptr_base1 =
-        matrixA + static_cast<int64_t>(m_block_start + a_load_m1) * K;
+    const uint64_t a_raw_base0 = reinterpret_cast<uint64_t>(
+        matrixA + static_cast<int64_t>(m_block_start + a_load_m0) * K);
+    const uint64_t a_addr_base0 =
+        static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0))))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_raw_base0 >> 32))))) << 32);
+    const uint64_t a_addr_base1 =
+        a_addr_base0 + static_cast<uint64_t>(static_cast<int64_t>(NUM_WARPS * kMmacRows) * K);
+    const uint32_t a_lds_soffset_base0 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes0) | 0x80000000u)));
+    const uint32_t a_lds_soffset_base1 =
+        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<int>(static_cast<uint32_t>(a_lds_base_addr + a_lds_write_bytes1) | 0x80000000u)));
 
-    #define LOAD_A_TILE_PAIR_HT(STAGE_BASE, K_OFFSET) \
+    #define LOAD_A_TILE_PAIR_HT(STAGE_OFF, K_OFFSET) \
         do { \
-            if (a_load_m0 < BLOCK_M) { \
-                const char* a0 = a_ptr_base0 + static_cast<int64_t>(K_OFFSET); \
-                vec4_u32 srsrc0 = make_matrix_resource_ht(a0, K); \
-                MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes0, srsrc0); \
+            if (do_load_a0) { \
+                const vec4_u32 srsrc0 = make_matrix_resource_uniform_ht( \
+                    a_addr_base0 + static_cast<uint64_t>(K_OFFSET), K); \
+                const uint32_t soff0 = a_lds_soffset_base0 + static_cast<uint32_t>(STAGE_OFF); \
+                MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff0, srsrc0); \
             } \
             if constexpr (kNumALoadsPerWarp > 1) { \
-                if (a_load_m1 < BLOCK_M) { \
-                    const char* a1 = a_ptr_base1 + static_cast<int64_t>(K_OFFSET); \
-                    vec4_u32 srsrc1 = make_matrix_resource_ht(a1, K); \
-                    MATRIX_LOAD_64X16_B8_T_LDS_HT((STAGE_BASE) + a_lds_write_bytes1, srsrc1); \
+                if (do_load_a1) { \
+                    const vec4_u32 srsrc1 = make_matrix_resource_uniform_ht( \
+                        a_addr_base1 + static_cast<uint64_t>(K_OFFSET), K); \
+                    const uint32_t soff1 = a_lds_soffset_base1 + static_cast<uint32_t>(STAGE_OFF); \
+                    MATRIX_LOAD_64X16_B8_T_LDS_FAST_HT(soff1, srsrc1); \
                 } \
             } \
         } while (0)
@@ -2616,10 +2838,11 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // persistent scale registers 鈥?each boundary reads r_g with a single
     // LDS load per row, no frcp in the warp loop.  Invalid rows are padded
     // with 1.0f by the fill, giving rg == 1 (outputs are masked downstream).
-    //   smem_scale[(m*kMmacRows + lane_row) * K_OUT_ITERS + g] = r_row(g)
+    //   smem_scale[(m*kMmacRows + lane_row) * (K_OUT_ITERS + 1) + g] = r_row(g)
+    //   (+1 stride avoids LDS bank conflicts when K_OUT_ITERS is even).
     // ---------------------------------------------------------------------
     #define SMEM_SCALE_ROW(m) \
-        (smem_scale + (m * kMmacRows + lane_row) * K_OUT_ITERS)
+        (smem_scale + (m * kMmacRows + lane_row) * (K_OUT_ITERS + 1))
 #ifdef DG_MEGA_GW_NORESCALE
     // Diagnostic build: skip the boundary rescale multiply entirely.
     // Results are wrong (each group's partial stays in its own scale
@@ -2646,24 +2869,27 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             }                                                                \
         } while (0)
 
+    #define LOAD_B_FRAG_GW_HT(F, B_SEL)                                        \
+        if constexpr ((F) < kNFragments) {                                     \
+            if constexpr ((F) * kBOffFragStep < 4096) {                        \
+                buffer_load_i32x4_rsrc_soff_ht<(F) * kBOffFragStep>(           \
+                    b_rsrc, B_SEL(F).i32x4, b_off_base0, s_k_off);             \
+            } else {                                                           \
+                buffer_load_i32x4_rsrc_soff_ht<0>(                             \
+                    b_rsrc, B_SEL(F).i32x4,                                    \
+                    b_off_base0 + (F) * kBOffFragStep, s_k_off);               \
+            }                                                                  \
+        }
+
     #define LOAD_B_TILE_HT(KT, B_SEL)                                          \
         do {                                                                   \
-            _Pragma("unroll")                                                  \
-            for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {             \
-                buffer_load_i32x4_rsrc_ht(b_rsrc, B_SEL(n_frag).i32x4,          \
-                                     b_off_base0 +                           \
-                                     (n_frag) * kBOffFragStep +             \
-                                     (KT) * b_stride_bytes);                 \
-            }                                                                  \
+            const int s_k_off = (KT) * b_stride_bytes;                         \
+            LOAD_B_FRAG_GW_HT(0, B_SEL);                                       \
+            LOAD_B_FRAG_GW_HT(1, B_SEL);                                       \
+            LOAD_B_FRAG_GW_HT(2, B_SEL);                                       \
+            LOAD_B_FRAG_GW_HT(3, B_SEL);                                       \
         } while (0)
 
-    // Compute one K-tile: stage (KT % kAStages), B regs via B_SEL.  When
-    // GW_BOUNDARY is true the per-row boundary ratios in gw_rg[] rescale
-    // acc[m] just before the row's MMAs.
-    // Same k-loop structure as the L1 silu_quant pass above (see there for the
-    // derivation of the per-subtile wait budget and why the add order -- and
-    // therefore the result -- is bit-identical to the baseline).
-    // bit1: deep prefetch = whole slot ring; off falls back to depth 2.
     constexpr int kAPrefetch = 2;
     static_assert(kAPrefetch >= 1 && kAPrefetch <= kASlots,
                   "prefetch depth must fit the A-frag slot ring");
@@ -2681,18 +2907,17 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             } \
         } while (0)
 
-    #define COMPUTE_M_GW_HT(M, B_SEL, GW_BOUNDARY)                             \
+    #define COMPUTE_M_GW_HT(M, B_SEL)                                          \
         do {                                                                   \
             if constexpr ((M) < kMSubtiles) {                                   \
                 wait_lgkmcnt_raw_ht<(((kAPrefetch) < (kMSubtiles - (M)))        \
                                          ? (kAPrefetch)                         \
                                          : (kMSubtiles - (M))) - 1>();          \
-                if (GW_BOUNDARY) { RESCALE_GW_M(M, gw_rg[M]); }                 \
                 MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_SEL);                    \
                 if constexpr ((M) + (kAPrefetch) < kMSubtiles) {                \
-                    DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c,                   \
-                                              (M) + (kAPrefetch),               \
-                                              a_regs[((M) + kAPrefetch) % kASlots]);           \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr,            \
+                                                  (M) + (kAPrefetch),           \
+                                                  a_regs[((M) + kAPrefetch) % kASlots]); \
                 }                                                               \
             }                                                                   \
         } while (0)
@@ -2732,159 +2957,466 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             }                                                                  \
         } while (0)
 
-    #define COMPUTE_TILE_GW_HT(KT, B_SEL, GW_BOUNDARY)                         \
+    #define COMPUTE_TILE_GW_HT(KT, B_SEL, GW_BOUNDARY, G_IDX)                  \
         do {                                                                   \
             if constexpr (kMSubtiles <= 8) {                                   \
-                const int a_stage_base_c =                                     \
-                    a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);      \
-                AOperandHT a_regs[kASlots];                                    \
-                _Pragma("unroll")                                              \
-                for (int p = 0; p < kAPrefetch; ++p) {                         \
-                    if (p < kMSubtiles) {                                      \
-                        DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, p,           \
-                                                  a_regs[p]);                  \
+                if (GW_BOUNDARY) {                                             \
+                    float gw_rg[kMSubtiles];                                   \
+                    _Pragma("unroll")                                          \
+                    for (int m = 0; m < kMSubtiles; ++m) {                     \
+                        gw_rg[m] = SMEM_SCALE_ROW(m)[G_IDX];                   \
+                    }                                                          \
+                    _Pragma("unroll")                                          \
+                    for (int m = 0; m < kMSubtiles; ++m) {                     \
+                        RESCALE_GW_M(m, gw_rg[m]);                             \
                     }                                                          \
                 }                                                              \
-                COMPUTE_M_GW_HT(0, B_SEL, GW_BOUNDARY);                        \
-                COMPUTE_M_GW_HT(1, B_SEL, GW_BOUNDARY);                        \
-                COMPUTE_M_GW_HT(2, B_SEL, GW_BOUNDARY);                        \
-                COMPUTE_M_GW_HT(3, B_SEL, GW_BOUNDARY);                        \
-                COMPUTE_M_GW_HT(4, B_SEL, GW_BOUNDARY);                        \
-                COMPUTE_M_GW_HT(5, B_SEL, GW_BOUNDARY);                        \
-                COMPUTE_M_GW_HT(6, B_SEL, GW_BOUNDARY);                        \
-                COMPUTE_M_GW_HT(7, B_SEL, GW_BOUNDARY);                        \
+                const int a_stage_lane_addr =                                  \
+                    a_lds_read_base_lane + (((KT) % kAStages) * kAStageBytes); \
+                AOperandHT a_regs[kASlots];                                    \
+                static_assert(kAPrefetch <= 2, "explicit prefetch unroll assumes <=2"); \
+                if constexpr (0 < kAPrefetch && 0 < kMSubtiles) {              \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 0, a_regs[0]); \
+                }                                                              \
+                if constexpr (1 < kAPrefetch && 1 < kMSubtiles) {              \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 1, a_regs[1]); \
+                }                                                              \
+                COMPUTE_M_GW_HT(0, B_SEL);                                     \
+                COMPUTE_M_GW_HT(1, B_SEL);                                     \
+                COMPUTE_M_GW_HT(2, B_SEL);                                     \
+                COMPUTE_M_GW_HT(3, B_SEL);                                     \
+                COMPUTE_M_GW_HT(4, B_SEL);                                     \
+                COMPUTE_M_GW_HT(5, B_SEL);                                     \
+                COMPUTE_M_GW_HT(6, B_SEL);                                     \
+                COMPUTE_M_GW_HT(7, B_SEL);                                     \
             } else {                                                           \
+                float gw_rg[kMSubtiles];                                       \
+                if (GW_BOUNDARY) {                                             \
+                    _Pragma("unroll")                                          \
+                    for (int m = 0; m < kMSubtiles; ++m) {                     \
+                        gw_rg[m] = SMEM_SCALE_ROW(m)[G_IDX];                   \
+                    }                                                          \
+                }                                                              \
                 COMPUTE_TILE_GW_HT_LEGACY(KT, B_SEL, GW_BOUNDARY);             \
             }                                                                  \
+        } while (0)
+
+    #define COMPUTE_M_GW_HT_3BUF(M, B_CUR, B_NXT, DO_LOAD_B)                   \
+        do {                                                                   \
+            if constexpr ((M) < kMSubtiles) {                                  \
+                wait_lgkmcnt_raw_ht<(((kAPrefetch) < (kMSubtiles - (M)))       \
+                                         ? (kAPrefetch)                        \
+                                         : (kMSubtiles - (M))) - 1>();         \
+                MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_CUR);                   \
+                if constexpr ((M) + (kAPrefetch) < kMSubtiles) {               \
+                    DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr,           \
+                                                  (M) + (kAPrefetch),          \
+                                                  a_regs[((M) + kAPrefetch) % kASlots]); \
+                }                                                              \
+                if constexpr ((DO_LOAD_B) &&                                   \
+                              ((kMSubtiles == 8 && ((M) == 0 || (M) == 2 || (M) == 4 || (M) == 6)) || \
+                               (kMSubtiles == 4 && ((M) < 4)))) {              \
+                    LOAD_B_FRAG_GW_HT((kMSubtiles == 8) ? ((M) / 2) : (M), B_NXT); \
+                }                                                              \
+            }                                                                  \
+        } while (0)
+
+    #define COMPUTE_TILE_GW_HT_3BUF(KT, B_CUR, B_NXT, DO_LOAD_A, DO_LOAD_B, GW_BOUNDARY, G_IDX) \
+        do {                                                                   \
+            const int a_stage_lane_addr =                                      \
+                a_lds_read_base_lane + (((KT) % kAStages) * kAStageBytes);     \
+            const int s_k_off = ((KT) + 2) * b_stride_bytes;                   \
+            AOperandHT a_regs[kASlots];                                        \
+            if (GW_BOUNDARY) {                                                 \
+                float gw_rg[kMSubtiles];                                       \
+                _Pragma("unroll")                                              \
+                for (int m = 0; m < kMSubtiles; ++m) {                         \
+                    gw_rg[m] = SMEM_SCALE_ROW(m)[G_IDX];                       \
+                }                                                              \
+                if constexpr (DO_LOAD_A) {                                     \
+                    LOAD_A_TILE_PAIR_HT((((KT) + 2) % kAStages) * kAStageBytes,\
+                                        ((KT) + 2) * BLOCK_K);                 \
+                }                                                              \
+                constexpr int kGwSplit = (kMSubtiles >= 6) ? (kMSubtiles - 2)  \
+                                                           : (kMSubtiles / 2); \
+                _Pragma("unroll")                                              \
+                for (int m = 0; m < kGwSplit; ++m) {                           \
+                    RESCALE_GW_M(m, gw_rg[m]);                                 \
+                }                                                              \
+                _Pragma("unroll")                                              \
+                for (int m = kGwSplit; m < kMSubtiles; ++m) {                  \
+                    asm volatile("" : "+v"(gw_rg[m]));                         \
+                }                                                              \
+                DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 0, a_regs[0]);\
+                DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 1, a_regs[1]);\
+                _Pragma("unroll")                                              \
+                for (int m = kGwSplit; m < kMSubtiles; ++m) {                  \
+                    RESCALE_GW_M(m, gw_rg[m]);                                 \
+                }                                                              \
+            } else {                                                           \
+                DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 0, a_regs[0]);\
+                DS_READ_A_M16_OFF_FROM_LDS_HT(a_stage_lane_addr, 1, a_regs[1]);\
+                if constexpr (DO_LOAD_A) {                                     \
+                    LOAD_A_TILE_PAIR_HT((((KT) + 2) % kAStages) * kAStageBytes,\
+                                        ((KT) + 2) * BLOCK_K);                 \
+                }                                                              \
+            }                                                                  \
+            COMPUTE_M_GW_HT_3BUF(0, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(1, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(2, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(3, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(4, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(5, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(6, B_CUR, B_NXT, DO_LOAD_B);                  \
+            COMPUTE_M_GW_HT_3BUF(7, B_CUR, B_NXT, DO_LOAD_B);                  \
         } while (0)
 
     // =========================================================================
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> set A
     // =========================================================================
     {
-        LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        LOAD_A_TILE_PAIR_HT(0, 0);
         LOAD_B_TILE_HT(0, B_EVEN_AT_HT);
         if (k_tiles > 1) {
-            LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            LOAD_A_TILE_PAIR_HT(kAStageBytes, BLOCK_K);
             LOAD_B_TILE_HT(1, B_ODD_AT_HT);
         }
     }
 
     // =========================================================================
-    // Main loop: 4-stage A LDS pipeline (kAStages), one stage barrier per
-    // half-iteration.  Baseline ordering: A(k+2) in the alpha half,
-    // A(k+3) after the beta barrier.  A GROUP boundary can only land on an
-    // even tile (K_IN_ITERS is even), so only the B_EVEN compute carries
-    // the rescale.
+    // Main loop & Epilogue
     // =========================================================================
-    int k_tile = 0;
-    for (; k_tile + 2 < k_tiles; k_tile += 2) {
-        stage_sync(1);
-        LOAD_A_TILE_PAIR_HT(
-            a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
-            (k_tile + 2) * BLOCK_K);
-
-        const bool gw_boundary =
-            (k_tile > 0 && (k_tile % K_IN_ITERS) == 0);
-        float gw_rg[kMSubtiles];
-        if (gw_boundary) {
-            const int g = k_tile / K_IN_ITERS;
-            #pragma unroll
-            for (int m = 0; m < kMSubtiles; ++m) {
-                gw_rg[m] = SMEM_SCALE_ROW(m)[g];
+    if constexpr (kUse3BufB && k_tiles >= 5) {
+        constexpr int kMainTrips = (k_tiles - 2) / 3;
+        constexpr int kRem = k_tiles - kMainTrips * 3;  // in {2, 3, 4}
+        int k_tile = 0;
+        int in_grp = 0;
+        int grp_idx = 0;
+        auto adv_grp = [&]() {
+            if (++in_grp == K_IN_ITERS) {
+                in_grp = 0;
+                ++grp_idx;
             }
-        }
-        COMPUTE_TILE_GW_HT(k_tile, B_EVEN_AT_HT, gw_boundary);
-        LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
+        };
+        for (int trip = 0; trip < kMainTrips; ++trip, k_tile += 3) {
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true, true,
+                                    (k_tile > 0 && in_grp == 0), grp_idx);
+            adv_grp();
 
-        stage_sync(1);
-        if (k_tile + 3 < k_tiles) {
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true, true,
+                                    ((K_IN_ITERS % 3) != 0 && in_grp == 0), grp_idx);
+            adv_grp();
+
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, true, true,
+                                    ((K_IN_ITERS % 3) != 0 && in_grp == 0), grp_idx);
+            adv_grp();
+        }
+        if constexpr (kRem == 4) {
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true, true,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, true, true,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false, false,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync_drain();
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 3, B_EVEN_AT_HT, B_TRI_AT_HT, false, false,
+                                    (in_grp == 0), grp_idx);
+        } else if constexpr (kRem == 3) {
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, true, true,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false, false,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync_drain();
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 2, B_TRI_AT_HT, B_ODD_AT_HT, false, false,
+                                    (in_grp == 0), grp_idx);
+        } else {
+            // kRem == 2
+            stage_sync(1);
+            COMPUTE_TILE_GW_HT_3BUF(k_tile, B_EVEN_AT_HT, B_TRI_AT_HT, false, false,
+                                    (in_grp == 0), grp_idx);
+            adv_grp();
+            stage_sync_drain();
+            COMPUTE_TILE_GW_HT_3BUF(k_tile + 1, B_ODD_AT_HT, B_EVEN_AT_HT, false, false,
+                                    (in_grp == 0), grp_idx);
+        }
+    } else {
+        int k_tile = 0;
+        int in_grp = 0;
+        int grp_idx = 0;
+        for (; k_tile + 2 < k_tiles; k_tile += 2) {
+            stage_sync(1);
             LOAD_A_TILE_PAIR_HT(
-                a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
-                (k_tile + 3) * BLOCK_K);
-        }
-        COMPUTE_TILE_GW_HT(k_tile + 1, B_ODD_AT_HT, false);
-        if (k_tile + 3 < k_tiles) {
-            LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
-        }
-    }
+                (((k_tile + 2) % kAStages) * kAStageBytes),
+                (k_tile + 2) * BLOCK_K);
 
-    // =========================================================================
-    // Epilogue: drain the last 1-2 tiles (loads already issued)
-    // =========================================================================
-    {
-        const int remaining_tiles = k_tiles - k_tile;
-        if (remaining_tiles >= 1) {
-            if (remaining_tiles == 2) {
-                stage_sync(1);
-            } else {
-                stage_sync_drain();
+            const bool gw_boundary = (k_tile > 0 && in_grp == 0);
+            COMPUTE_TILE_GW_HT(k_tile, B_EVEN_AT_HT, gw_boundary, grp_idx);
+            LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
+
+            stage_sync(1);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_A_TILE_PAIR_HT(
+                    (((k_tile + 3) % kAStages) * kAStageBytes),
+                    (k_tile + 3) * BLOCK_K);
             }
-            const bool gw_boundary =
-                (k_tile > 0 && (k_tile % K_IN_ITERS) == 0);
-            float gw_rg[kMSubtiles];
-            if (gw_boundary) {
-                const int g = k_tile / K_IN_ITERS;
-                #pragma unroll
-                for (int m = 0; m < kMSubtiles; ++m) {
-                    gw_rg[m] = SMEM_SCALE_ROW(m)[g];
+            COMPUTE_TILE_GW_HT(k_tile + 1, B_ODD_AT_HT, false, grp_idx);
+            if (k_tile + 3 < k_tiles) {
+                LOAD_B_TILE_HT(k_tile + 3, B_ODD_AT_HT);
+            }
+            in_grp += 2;
+            if (in_grp == K_IN_ITERS) {
+                in_grp = 0;
+                ++grp_idx;
+            }
+        }
+
+        // Epilogue: drain the last 1-2 tiles (loads already issued)
+        {
+            const int remaining_tiles = k_tiles - k_tile;
+            if (remaining_tiles >= 1) {
+                if (remaining_tiles == 2) {
+                    stage_sync(1);
+                } else {
+                    stage_sync_drain();
+                }
+                const bool gw_boundary = (k_tile > 0 && in_grp == 0);
+                COMPUTE_TILE_GW_HT(k_tile, B_EVEN_AT_HT, gw_boundary, grp_idx);
+                ++k_tile;
+                if (k_tile < k_tiles) {
+                    stage_sync_drain();
+                    COMPUTE_TILE_GW_HT(k_tile, B_ODD_AT_HT, false, grp_idx);
                 }
             }
-            COMPUTE_TILE_GW_HT(k_tile, B_EVEN_AT_HT, gw_boundary);
-            ++k_tile;
-            if (k_tile < k_tiles) {
-                stage_sync_drain();
-                COMPUTE_TILE_GW_HT(k_tile, B_ODD_AT_HT, false);
-            }
         }
     }
+    #undef COMPUTE_M_GW_HT_3BUF
+    #undef COMPUTE_TILE_GW_HT_3BUF
+    #undef B_TRI_AT_HT
 
     // =========================================================================
     // Dequant and output: acc * s_last(row) * col_scale -> BF16
     // =========================================================================
+    if constexpr (kDirectScatter) {
+        asm volatile("" : "+s"(matrixB_scale));
+    }
     const bool full_block_valid =
-        (m_block_start + BLOCK_M <= M) && (valid_m >= BLOCK_M);
+        (m_block_start + BLOCK_M <= M) && (valid_m_u >= BLOCK_M);
 
-    // Column scales are m-loop invariant: hoist them out (one load per
-    // fragment instead of one per row).
+    // Column scales are m-loop invariant: hoist them out (one float4 load per
+    // fragment instead of four scalar loads or per-row loads).
     float col_scale[kNFragments][kMmacVgprs];
     #pragma unroll
     for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
         const int col_base = n_block_start +
                              warp_id * kNFragments * kMmacCols +
                              n_frag * kMmacCols + lane_group * kMmacVgprs;
-        #pragma unroll
-        for (int elem = 0; elem < kMmacVgprs; ++elem) {
-            col_scale[n_frag][elem] = matrixB_scale[col_base + elem];
-        }
+        const float4 cs = *reinterpret_cast<const float4*>(&matrixB_scale[col_base]);
+        col_scale[n_frag][0] = cs.x;
+        col_scale[n_frag][1] = cs.y;
+        col_scale[n_frag][2] = cs.z;
+        col_scale[n_frag][3] = cs.w;
     }
 
-    #pragma unroll
-    for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
-        const int row = m_block_start + m_loop * kMmacRows + lane_row;
-        if (!full_block_valid &&
-            (row >= M || m_loop * kMmacRows + lane_row >= valid_m)) {
-            continue;
+    if constexpr (kDirectScatter) {
+        // D2 Step 2: Banded SMEM transpose direct scatter via dead a_lds.
+        // Uses explicit ds_read_b64 for cached destination row pointers,
+        // warp-aligned HSL bursts (zero /96 split-row warps), and issues
+        // remote stores AFTER freeing band_lds so stores overlap next band.
+        constexpr int kBandStrideBf16 = BLOCK_N + 8;
+        static_assert(kALdsCapacityBytes >=
+                          kMmacRows * kBandStrideBf16 * static_cast<int>(sizeof(hip_bfloat16)),
+                      "a_lds must hold 16 rows x (BLOCK_N+8) BF16 for direct scatter");
+        constexpr int kChunksPerRow = BLOCK_N / 8;  // 8 bf16 = 16B vec4i
+        constexpr int kTotalLanes = NUM_WARPS * kWarpSize;
+        static_assert((kTotalLanes % kChunksPerRow) == 0,
+                      "NUM_WARPS*64 must be a multiple of BLOCK_N/8");
+        constexpr bool kWarpAlignedBurst =
+            (BLOCK_N == 768 && NUM_WARPS == 12) || (BLOCK_N == 512 && NUM_WARPS == 8);
+        constexpr int kRowsPerPass =
+            kWarpAlignedBurst ? 8 : (kTotalLanes / kChunksPerRow);
+        static_assert((kMmacRows % kRowsPerPass) == 0,
+                      "16 rows must divide evenly by kRowsPerPass");
+        constexpr int kScatterPasses = kMmacRows / kRowsPerPass;
+        using vec4i = __attribute__((__vector_size__(16))) int32_t;
+        hip_bfloat16* const band_lds = reinterpret_cast<hip_bfloat16*>(a_lds);
+
+        int r_off0, c_off0;
+        if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
+            r_off0 = (warp_id < 8) ? warp_id : ((warp_id - 8) * 2 + (lane_id >> 5));
+            c_off0 = (warp_id < 8) ? lane_id : (64 + (lane_id & 31));
+        } else if constexpr (BLOCK_N == 512 && NUM_WARPS == 8) {
+            r_off0 = warp_id;
+            c_off0 = lane_id;
+        } else {
+            const int flat_tid = warp_id * kWarpSize + lane_id;
+            r_off0 = flat_tid / kChunksPerRow;
+            c_off0 = flat_tid % kChunksPerRow;
         }
-        const float row_scale = SMEM_SCALE_ROW(m_loop)[0];  // slot 0 = s_last
+        const int valid_rows = (valid_m_u < M) ? valid_m_u : M;
+        const int dst_vec4_col = (n_block_start / 8) + c_off0;
+
+        auto load_dst_ptr_lds = [&](int r_global) -> uint8_t* {
+            uint64_t raw;
+            const uint32_t lds_addr =
+                smem_dst_row_ptr_lds + static_cast<uint32_t>(r_global) * 8u;
+            asm volatile("ds_read_b64 %0, %1\n\t"
+                         : "=v"(raw)
+                         : "v"(lds_addr)
+                         : "memory");
+            return reinterpret_cast<uint8_t*>(raw);
+        };
+
+        auto epi_barrier = [&]() {
+            if constexpr (kAllWaveBarrier)
+                wait_lgkmcnt0_all_barrier_ht();
+            else
+                wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
+        };
+
+        // Pre-hoist s_last row scales before the band loop and use explicit
+        // global_store_dwordx4 so LLVM emits zero s_waitcnt vmcnt(0) between bands.
+        float row_scales[kMSubtiles];
         #pragma unroll
-        for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
-            const int col_base = n_block_start +
-                                 warp_id * kNFragments * kMmacCols +
-                                 n_frag * kMmacCols + lane_group * kMmacVgprs;
-            const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
-            const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
-            const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
-            const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
-            *reinterpret_cast<uint64_t*>(
-                MatrixC + static_cast<int64_t>(row) * C_stride + col_base) =
-                pack_bf16x4_ht(v0, v1, v2, v3);
+        for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+            row_scales[m_loop] =
+                (full_block_valid || (m_loop * kMmacRows + lane_row < valid_rows))
+                    ? SMEM_SCALE_ROW(m_loop)[0]
+                    : 0.0f;
+        }
+
+        // Drain final K-tile a_lds reads before band 0 writes a_lds.
+        epi_barrier();
+
+        if (full_block_valid) {
+            // Fast path (94%+ of 4K..16K tiles): 100% branch-free across all 8
+            // bands, with remote global_store_dwordx4 BEFORE epi_barrier() so
+            // SIInsertWaitcnts inserts ZERO s_waitcnt vmcnt(0) between bands and
+            // HSL writes overlap epi_barrier() + next band's BF16 packing.
+            #pragma unroll
+            for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+                const float row_scale = row_scales[m_loop];
+                #pragma unroll
+                for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+                    const int local_col = warp_id * kNFragments * kMmacCols +
+                                          n_frag * kMmacCols + lane_group * kMmacVgprs;
+                    const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
+                    const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
+                    const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
+                    const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
+                    *reinterpret_cast<uint64_t*>(
+                        band_lds + lane_row * kBandStrideBf16 + local_col) =
+                        pack_bf16x4_ht(v0, v1, v2, v3);
+                }
+                epi_barrier();
+                vec4i p[kScatterPasses];
+                uint8_t* dst_p[kScatterPasses];
+                #pragma unroll
+                for (int pass = 0; pass < kScatterPasses; ++pass) {
+                    const int r_in_band = r_off0 + pass * kRowsPerPass;
+                    const int r_global = m_loop * kMmacRows + r_in_band;
+                    p[pass] = *reinterpret_cast<const vec4i*>(
+                        band_lds + r_in_band * kBandStrideBf16 + c_off0 * 8);
+                    dst_p[pass] = smem_dst_row_ptr[r_global];
+                }
+                #pragma unroll
+                for (int pass = 0; pass < kScatterPasses; ++pass) {
+                    const uint64_t gaddr = reinterpret_cast<uint64_t>(dst_p[pass]) +
+                                           static_cast<uint64_t>(dst_vec4_col) * 16ull;
+                    asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                 :
+                                 : "v"(gaddr), "v"(p[pass]));
+                }
+                if (m_loop + 1 < kMSubtiles) {
+                    epi_barrier();
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+                const int band_row_base = m_loop * kMmacRows;
+                if (band_row_base < valid_rows) {
+                    if (band_row_base + lane_row < valid_rows) {
+                        const float row_scale = row_scales[m_loop];
+                        #pragma unroll
+                        for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+                            const int local_col = warp_id * kNFragments * kMmacCols +
+                                                  n_frag * kMmacCols + lane_group * kMmacVgprs;
+                            const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
+                            const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
+                            const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
+                            const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
+                            *reinterpret_cast<uint64_t*>(
+                                band_lds + lane_row * kBandStrideBf16 + local_col) =
+                                pack_bf16x4_ht(v0, v1, v2, v3);
+                        }
+                    }
+                }
+                epi_barrier();
+                if (band_row_base < valid_rows) {
+                    #pragma unroll
+                    for (int pass = 0; pass < kScatterPasses; ++pass) {
+                        const int r_in_band = r_off0 + pass * kRowsPerPass;
+                        const int r_global = band_row_base + r_in_band;
+                        if (r_global < valid_rows) {
+                            const vec4i packed = *reinterpret_cast<const vec4i*>(
+                                band_lds + r_in_band * kBandStrideBf16 + c_off0 * 8);
+                            uint8_t* dp = smem_dst_row_ptr[r_global];
+                            const uint64_t gaddr = reinterpret_cast<uint64_t>(dp) +
+                                                   static_cast<uint64_t>(dst_vec4_col) * 16ull;
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         :
+                                         : "v"(gaddr), "v"(packed));
+                        }
+                    }
+                }
+                if (m_loop + 1 < kMSubtiles) {
+                    epi_barrier();
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+            if (m_loop * kMmacRows >= valid_m_u) break;
+            const int row = m_block_start + m_loop * kMmacRows + lane_row;
+            if (!full_block_valid &&
+                (row >= M || m_loop * kMmacRows + lane_row >= valid_m)) {
+                continue;
+            }
+            const float row_scale = SMEM_SCALE_ROW(m_loop)[0];  // slot 0 = s_last
+            #pragma unroll
+            for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+                const int col_base = n_block_start +
+                                     warp_id * kNFragments * kMmacCols +
+                                     n_frag * kMmacCols + lane_group * kMmacVgprs;
+                const float v0 = MmaT::to_float(acc[m_loop][n_frag][0]) * row_scale * col_scale[n_frag][0];
+                const float v1 = MmaT::to_float(acc[m_loop][n_frag][1]) * row_scale * col_scale[n_frag][1];
+                const float v2 = MmaT::to_float(acc[m_loop][n_frag][2]) * row_scale * col_scale[n_frag][2];
+                const float v3 = MmaT::to_float(acc[m_loop][n_frag][3]) * row_scale * col_scale[n_frag][3];
+                *reinterpret_cast<uint64_t*>(
+                    MatrixC + static_cast<int64_t>(row) * C_stride + col_base) =
+                    pack_bf16x4_ht(v0, v1, v2, v3);
+            }
         }
     }
 
     #undef B_EVEN_AT_HT
     #undef B_ODD_AT_HT
     #undef LOAD_A_TILE_PAIR_HT
+    #undef LOAD_B_FRAG_GW_HT
     #undef LOAD_B_TILE_HT
     #undef MFMA_M_BLOCK_GW_HT
     #undef COMPUTE_M_GW_HT
@@ -3757,9 +4289,9 @@ __device__ void gemm_ht_tile_bm64_bk128_groupwise(
     };
 
     // Groupwise scale table: smem_scale[(m*kMmacRows + lane_row) *
-    // K_OUT_ITERS + g] = r_row(g); slot 0 holds s_last for the epilogue.
+    // (K_OUT_ITERS + 1) + g] = r_row(g); slot 0 holds s_last for the epilogue.
     #define SMEM_SCALE_ROW_BM64(m) \
-        (smem_scale + (m * kMmacRows + lane_row) * K_OUT_ITERS)
+        (smem_scale + (m * kMmacRows + lane_row) * (K_OUT_ITERS + 1))
     #define RESCALE_GW_BM64(g)                                            \
         do {                                                              \
             _Pragma("unroll")                                             \

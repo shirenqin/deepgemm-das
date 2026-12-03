@@ -9,6 +9,8 @@
 //   - Fused kernel launch (fp8_mega_moe)
 //   - Combine kernel launch (combine)
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -374,14 +376,30 @@ static bool l1_ring_enabled_for_shape(int64_t hidden, int64_t intermediate_hidde
 
 // MegaMoE kernels are gfx938-only (HCU builtins, wave64).  Under multi-arch
 // builds the device side compiles empty stubs for other targets, so check
-// the runtime arch on the host side as well.
-static void mega_moe_check_arch() {
+// the runtime arch on the host side as well.  Cache the validated CU count
+// per device id to avoid repeated getCurrentDeviceProperties() + std::string
+// allocations on every kernel launch.
+static int mega_moe_check_arch_and_get_sms() {
+    static std::array<std::atomic<int>, 64> cached_sms = {};
+    const int dev = static_cast<int>(c10::cuda::current_device());
+    if (dev >= 0 && dev < static_cast<int>(cached_sms.size())) {
+        const int v = cached_sms[dev].load(std::memory_order_relaxed);
+        if (v > 0) return v;
+    }
     const auto* props = at::cuda::getCurrentDeviceProperties();
-    const std::string arch =
-        props && props->gcnArchName ? props->gcnArchName : "";
-    TORCH_CHECK(arch.rfind("gfx938", 0) == 0,
+    const char* arch = (props && props->gcnArchName) ? props->gcnArchName : "";
+    TORCH_CHECK(std::strncmp(arch, "gfx938", 6) == 0,
                 "deepgemm.mega (MegaMoE) is only supported on HCU gfx938, got '",
-                arch.empty() ? "<unknown>" : arch, "'");
+                arch[0] ? arch : "<unknown>", "'");
+    const int sms = props->multiProcessorCount;
+    if (dev >= 0 && dev < static_cast<int>(cached_sms.size()) && sms > 0) {
+        cached_sms[dev].store(sms, std::memory_order_relaxed);
+    }
+    return sms;
+}
+
+static void mega_moe_check_arch() {
+    (void)mega_moe_check_arch_and_get_sms();
 }
 
 static std::tuple<int64_t, int64_t, pybind11::object>
@@ -397,7 +415,7 @@ get_symm_buffer_size_for_mega_moe(
 
     // Runtime CU detection: L2 output scratch has one slot per block.
     // Buffer must be sized for the actual CU count, not the default kNumSMs=64.
-    const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int num_sms = mega_moe_check_arch_and_get_sms();
     TORCH_CHECK(num_sms == 64 || num_sms == 72,
                 "Unsupported CU count: ", num_sms, " (only 64 or 72 supported)");
 
@@ -713,8 +731,7 @@ static void fp8_mega_moe_launch(
     const bool cu72_enabled = use_ht
         ? (!std::getenv("DG_MEGA_HT_72CU") || std::atoi(std::getenv("DG_MEGA_HT_72CU")) != 0)
         : (!std::getenv("DG_MEGA_LL_72CU") || std::atoi(std::getenv("DG_MEGA_LL_72CU")) != 0);
-    mega_moe_check_arch();
-    int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    int num_sms = mega_moe_check_arch_and_get_sms();
     if (!cu72_enabled) num_sms = 64;
     if (num_sms != 64 && num_sms != 72) {
         TORCH_CHECK(false, "Unsupported CU count: ", num_sms,

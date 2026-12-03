@@ -1347,6 +1347,22 @@ def test(
         topk_weights[:, 1:] = 0.0
         print(f"[rank {rank_idx}] DG_TOPK1: only k=0 routed "
               f"(expert={topk_idx[:,0].tolist()})", flush=True)
+    # DG_TOPK_M1_KEEPW=1: same -1 injection as DG_TOPK1 but KEEPS the original
+    # non-zero weights.  Reproduces the combine-side hazard: the unified kernel
+    # weights every k slot unconditionally, so a -1 slot contributes
+    # weight[k] * combine_buffer[token][k] even though nothing was dispatched
+    # there.  Do not combine with DG_TOPK1.
+    if os.environ.get("DG_TOPK_M1_KEEPW", "0") == "1":
+        _keepw = topk_weights[:, 1:].clone()
+        _pre_inject_topk_idx = topk_idx.clone()
+        _pre_inject_topk_weights = topk_weights.clone()
+        topk_idx[:, 1:] = -1
+        print(
+            f"[rank {rank_idx}] DG_TOPK_M1_KEEPW: k>=1 -> -1, weights KEPT "
+            f"(min={_keepw.min().item():.4g} max={_keepw.max().item():.4g} "
+            f"sum={_keepw.sum().item():.4g})",
+            flush=True,
+        )
     print(f"[rank {rank_idx}] <<< topk ready, ids={topk_idx.shape} weights={topk_weights.shape}", flush=True)
 
     # NV-style routed row count: all-gather every rank's topk_idx, keep only
@@ -1563,6 +1579,20 @@ def test(
         intermediate_hidden,
     )
     print(f"[rank {rank_idx}] SymmBuffer created", flush=True)
+
+    # DG_TOPK_M1_KEEPW: prime the combine buffers with one all-valid launch so
+    # the slots that are about to be invalidated hold *real* data, the way a
+    # long-running server does after a routing change.  Without this the
+    # invalid slots are simply zero-initialized and the stale-data hazard in
+    # the combine stage cannot manifest.
+    if os.environ.get("DG_TOPK_M1_KEEPW", "0") == "1":
+        _prime_y = torch.empty_like(y)
+        run_fused(x_ref, _pre_inject_topk_idx, _pre_inject_topk_weights,
+                  transformed_l1_weights, transformed_l2_weights,
+                  _prime_y, sym_buffer)
+        torch.cuda.synchronize()
+        print(f"[rank {rank_idx}] DG_TOPK_M1_KEEPW: combine buffers primed "
+              f"with an all-valid launch", flush=True)
 
     # Unified fused entry: one call, C++ picks LL/HT per rank from the
     # expected-tokens-per-expert heuristic -- there is no single "mode" to

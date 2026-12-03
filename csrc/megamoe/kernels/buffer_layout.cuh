@@ -73,12 +73,12 @@ struct Buffer {
 // but with per-token SF layouts.
 //
 // Buffer allocation is split into two regions:
-//   - IPC buffer (fine-grained, no L2 cache): workspace + P2P areas
-//     (input_token, input_sf, input_topk_idx, input_topk_weights, combine_token)
-//   - Local buffer (regular hipMalloc, with L2 cache): non-P2P GEMM areas
-//     (l1_token, l1_sf, l2_token, l2_sf, l2_output)
+//   - IPC buffer (fine-grained/uncached, no L2 cache): workspace + P2P areas
+//     (input_token, input_sf, input_topk_idx, combine_token)
+//   - Local buffer (regular hipMalloc, with L2 cache): non-P2P local areas
+//     (l1_token, l1_sf, l2_token, l2_sf, l2_output, input_topk_weights)
 // The local buffers are only accessed on the local GPU (no sym.map() calls),
-// so they benefit from L2 cache for GEMM performance.
+// so they benefit from L2 cache for GEMM and combine performance.
 struct BufferSlices {
     Buffer input_token_buffer;
     Buffer input_sf_buffer;
@@ -125,19 +125,16 @@ uint64_t get_ipc_buffer_total_bytes(
     const DataLayout bf16_token_layout(hidden * 2);  // sizeof(bf16) = 2
     const DataLayout fp8_sf_layout(sizeof(float), false);              // V1 per-token
     const DataLayout input_topk_idx_layout(num_topk * sizeof(int64_t), false);
-    const DataLayout input_topk_weights_layout(num_topk * sizeof(float), false);
 
     uint64_t offset = workspace_bytes;
 
-    // Registered input area (P2P — written by remote ranks via sym.map)
+    // Registered input area (P2P — written/read by remote ranks via sym.map)
     Buffer input_token_buffer(fp8_token_layout, 1, num_max_tokens_per_rank, nullptr);
     offset += input_token_buffer.get_num_bytes();
     Buffer input_sf_buffer(fp8_sf_layout, 1, num_max_tokens_per_rank, nullptr);
     offset += input_sf_buffer.get_num_bytes();
     Buffer input_topk_idx_buffer(input_topk_idx_layout, 1, num_max_tokens_per_rank, nullptr);
     offset += input_topk_idx_buffer.get_num_bytes();
-    Buffer input_topk_weights_buffer(input_topk_weights_layout, 1, num_max_tokens_per_rank, nullptr);
-    offset += input_topk_weights_buffer.get_num_bytes();
 
     // Combine area (P2P — read by remote ranks via sym.map)
     Buffer combine_token_buffer(bf16_token_layout, num_topk, num_max_tokens_per_rank, nullptr);
@@ -236,6 +233,12 @@ uint64_t get_local_buffer_total_bytes(
     Buffer l2_output_buffer(l2_output_layout, 1, num_sms, nullptr);
     offset += l2_output_buffer.get_num_bytes();
 
+    // Local-only topk weights (written by preprocess, read only locally by
+    // combine — placing in L2-cached local memory avoids uncached DRAM reads).
+    const DataLayout input_topk_weights_layout(num_topk * sizeof(float), false);
+    Buffer input_topk_weights_buffer(input_topk_weights_layout, 1, num_max_tokens_per_rank, nullptr);
+    offset = align_u64(offset + input_topk_weights_buffer.get_num_bytes(), 16);
+
     // Decode-only tail (see BufferSlices): zero bytes unless decode_enabled.
     offset += get_decode_route_bytes(num_ranks, num_max_tokens_per_rank, num_topk, decode_enabled);
     offset += get_decode_l1_activation_bytes(num_max_pool_tokens, intermediate_hidden, decode_enabled);
@@ -306,8 +309,6 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
     ipc_ptr = static_cast<uint8_t*>(input_sf_buffer.get_end_ptr());
     Buffer input_topk_idx_buffer(input_topk_idx_layout, 1, num_max_tokens_per_rank, ipc_ptr);
     ipc_ptr = static_cast<uint8_t*>(input_topk_idx_buffer.get_end_ptr());
-    Buffer input_topk_weights_buffer(input_topk_weights_layout, 1, num_max_tokens_per_rank, ipc_ptr);
-    ipc_ptr = static_cast<uint8_t*>(input_topk_weights_buffer.get_end_ptr());
 
     // Combine area (P2P — placed right after input area in IPC buffer)
     Buffer combine_token_buffer(bf16_token_layout, num_topk, num_max_tokens_per_rank, ipc_ptr);
@@ -331,6 +332,10 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
 
     Buffer l2_output_buffer(l2_output_layout, 1, num_sms, lcl_ptr);
     lcl_ptr = static_cast<uint8_t*>(l2_output_buffer.get_end_ptr());
+
+    Buffer input_topk_weights_buffer(input_topk_weights_layout, 1, num_max_tokens_per_rank, lcl_ptr);
+    lcl_ptr = local_base + align_u64(
+        static_cast<uint64_t>(static_cast<uint8_t*>(input_topk_weights_buffer.get_end_ptr()) - local_base), 16);
 
     // Decode-only tail.  Zero-sized buffers when decode_enabled == false, so
     // their base pointers are simply the end of the region.
