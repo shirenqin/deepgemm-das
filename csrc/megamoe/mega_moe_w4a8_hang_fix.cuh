@@ -55,14 +55,15 @@ static int w4a8_hang_fix_env(const char* name, int fallback) {
 static bool w4a8_hang_fix_check_config(int ranks, int experts_per_rank,
                                       int topk, int hidden, int ih) {
     const bool v41 = hidden == 5120 && ih == 2304 && topk == 6 &&
-        (((ranks == 4 || ranks == 8) && experts_per_rank == 48) ||
+        ((ranks == 4 && experts_per_rank == 48) ||
+         (ranks == 8 && (experts_per_rank == 48 || experts_per_rank == 52)) ||
          (ranks == 16 && experts_per_rank == 24));
     const bool v42 = ranks == 16 &&
         (experts_per_rank == 16 || experts_per_rank == 17) &&
         hidden == 6144 && ih == 2048 && topk == 8;
     TORCH_CHECK(v41 || v42,
-                "W4A8_HANG_FIX supports H5120/IH2304/topk6 with EP4/EP8 "
-                "48 experts/rank or EP16 24 experts/rank, and "
+                "W4A8_HANG_FIX supports H5120/IH2304/topk6 with EP4 48, "
+                "EP8 48 or 52, or EP16 24 experts/rank, and "
                 "H6144/IH2048/topk8 with EP16 16 or 17 experts/rank");
     return v42;
 }
