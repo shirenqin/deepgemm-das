@@ -30,7 +30,6 @@ struct DeepGemm_params {
     int k;
     int a_stride;
     int b_stride;
-    int d_stride;
     int experts;
     float alpha;
     float beta;
@@ -298,7 +297,6 @@ __device__ __forceinline__ void ds_bpermute_bf16x8(int source_byte_index, bf16x8
 template<typename Element_O>
 __device__ __forceinline__ void pair32_writeback_bf16(
     Element_O* output,
-    int ldd,
     int M,
     int N,
     int row_base,
@@ -317,6 +315,14 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     // Original owner: lane = row + 16 * eight-column group.
     // ds_bpermute takes a byte address, not a lane number.
     const int source_byte_index = (read_row + 16 * read_group) * 4;
+    // Contiguous [M, N] output: compute the wave base and lane offset once.
+    Element_O* wave_output = output + static_cast<int64_t>(row_base) * N
+                            + col_base + consumer_id * GemmTraitsPC::kWaveN;
+    const buffer_rsrc_t output_rsrc = make_buffer_rsrc<false>(
+        wave_output, 0, 0xffffffffu);
+    const uint32_t lane_byte_offset =
+        (static_cast<uint32_t>(read_row) * N + read_group * 8) * sizeof(Element_O);
+    const uint32_t row_tile_bytes = static_cast<uint32_t>(16) * N * sizeof(Element_O);
 
 #pragma unroll
     for (int m_loop = 0; m_loop < GemmTraitsPC::kBlockM / 16; ++m_loop) {
@@ -339,12 +345,13 @@ __device__ __forceinline__ void pair32_writeback_bf16(
         // Scaling/conversion happen in the original owner before permutation.
         ds_bpermute_bf16x8(source_byte_index, out_bits);
         // lane 0..3 -> row 0, lane 4..7 -> row 1, ...; 8 BF16/lane.
-        const int output_row = row_base + m_loop * 16 + read_row;
-        const int output_col = col_base + consumer_id * GemmTraitsPC::kWaveN
-                             + read_group * 8;
+        const uint32_t tile_byte_offset = m_loop * row_tile_bytes;
         flash::wait_lds_data_arrived<false>(0);
-        *reinterpret_cast<bf16x8_bits*>(
-            output + static_cast<int64_t>(output_row) * ldd + output_col) = out_bits.u16x8;
+        const dword4_t packed = __builtin_bit_cast(dword4_t, out_bits.u16x8);
+        asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen offset:0\n\t"
+                     :: "v"(packed), "v"(lane_byte_offset),
+                        "s"(output_rsrc), "s"(tile_byte_offset)
+                     : "memory");
         __builtin_hcu_sched_barrier(0);
     }
 }
@@ -519,7 +526,6 @@ __device__ __forceinline__ void consumer_body(
     const int n_stages = ceil_div(params.k, kStageK);
 
     const int M = params.m, N = params.n;
-    const int ldd = params.d_stride;
     const int b_col_start = bx * kBlockN;
     const int32_t expert_id =
         __builtin_hcu_readfirstlane(params.m_indices[by * kBlockM]);
@@ -715,7 +721,7 @@ __device__ __forceinline__ void consumer_body(
     Element_O* d_ptr = reinterpret_cast<Element_O*>(params.d_ptr);
     const int writeback_lane_id = pair32_lane_id_after_vgpr_resize();
     pair32_writeback_bf16<Element_O>(
-        d_ptr, ldd, M, N,
+        d_ptr, M, N,
         by * kBlockM,
         b_col_start,
         consumer_id, writeback_lane_id,
@@ -856,7 +862,6 @@ torch::Tensor run(
     params.k = K;
     params.a_stride = K;
     params.b_stride = 0;
-    params.d_stride = N;
     params.experts = E;
     params.alpha = 1.0f;
     params.beta = 0.0f;
