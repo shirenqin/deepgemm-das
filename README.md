@@ -38,6 +38,74 @@ python3 setup.py bdist_wheel
 | fp8_gemm            | 普通 FP8 GEMM，NT layout，输出 bf16 | gfx938   |
 | einsum / fp8_einsum | 常用 einsum 表达式封装              | gfx938   |
 
+### MQA logits
+
+`deepgemm.mqa_logits` 为每个 query 计算窗口 `[ks, ke)` 内的 key 分数。
+输入 `Q` 为 `[M,H,128]`，`K` 为 `[N,128]`，`Weights` 为 FP32 `[M,H]`。
+各 head 的 QK 点积经过 ReLU 后，按 `Weights` 加权求和，输出 FP32 分数。
+
+| Q / K 类型 | KV scale | 架构支持 |
+| --- | --- | --- |
+| BF16 / BF16 | 省略 | gfx936 / gfx938 |
+| INT8 / INT8 | 每个 key 一个 FP32 scale，必传 | gfx936 / gfx938 |
+| FP8 E4M3FN / FP8 E4M3FN | 每个 key 一个 FP32 scale，可选 | gfx938 |
+| BF16 / packed FP4 E2M1 | 每个 key 的四个 UE8M0 scale 打包为一个 int32 | gfx936 / gfx938 |
+
+普通 BF16、INT8、FP8 路径要求 `H` 为 `[1,128]` 内的 2 的幂。
+量化 Q 的 scale 由调用方提前乘入 `Weights`。`ks`、`ke` 使用同设备的 int32 向量。
+
+下面的例子同时展示完整输出与压缩输出。
+
+```python
+import torch
+from deepgemm import mqa_logits
+
+q = torch.randn(4, 8, 128, device="cuda", dtype=torch.bfloat16)
+k = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+weights = torch.full((4, 8), 1 / 8, device="cuda", dtype=torch.float32)
+ks = torch.zeros(4, device="cuda", dtype=torch.int32)
+ke = torch.full((4,), 64, device="cuda", dtype=torch.int32)
+
+# Tensor 输入返回完整 [M,N] 输出，默认将窗口外填为 -inf。
+logits = mqa_logits(q, k, weights, ks, ke)
+
+# tuple 输入返回按各行窗口起点排列的 [M,W] 压缩输出。
+compact = mqa_logits(
+    q=(q, None), kv=(k, None), weights=weights,
+    cu_seq_len_k_start=ks, cu_seq_len_k_end=ke, max_seqlen_k=64,
+)
+```
+
+完整输出可通过 `D_out` 复用输出内存，`clean_logit=False` 时只保证窗口内的结果有效。
+压缩输出由库分配，行跨度向上对齐到 256 个 FP32 元素，调用方须保证 `W` 覆盖每行窗口长度。
+所有 dtype 的压缩输出仅保证有效前缀，窗口外区域不做填充，内容未指定。
+tuple 接口不提供 `clean_logits` 或 `D_out`；`schedule_meta` 仅支持 `None`。
+下游 `topk` 须遵守每行有效长度和实际行步长；对整个 `[M,W]` 排序前须先掩码无效尾部。
+FP4 使用 `q=(BF16_Q, None)`、`kv=(packed_K, packed_scales)`，其中 K 存为 int8 `[N,64]`。
+完整参数、存储约束和 FP4 示例见 [API 文档](<doc/deepgemm API 接口文档.md#mqa_logits>)。
+
+沿下表可以从公开接口找到校验、发射和计算实现。
+
+| 文件或目录 | 职责 |
+| --- | --- |
+| [`deepgemm/mqa_logits.py`](deepgemm/mqa_logits.py) | Python 参数绑定、类型签名和 Tensor / tuple 路由 |
+| [`csrc/arch/wrapper/mqa_logits_dispatch.cu`](csrc/arch/wrapper/mqa_logits_dispatch.cu) | 原生入口，按 dtype 分发 |
+| [`csrc/include/mqa_logits/common/validation.hpp`](csrc/include/mqa_logits/common/validation.hpp) | 三种普通 dtype 共用的设备、dtype、地址跨度和别名校验 |
+| [`csrc/include/mqa_logits/common/`](csrc/include/mqa_logits/common/) | 后端声明、参数结构、输出分配、窗口与写回辅助函数 |
+| [`csrc/arch/gfx936_gfx938_shared/mqa_logits/`](csrc/arch/gfx936_gfx938_shared/mqa_logits/) | `mqa_logits_bf16.cu` / `mqa_logits_bf16_impl.hpp`（BF16）、`mqa_logits_int8.cu` / `mqa_logits_int8_impl.hpp`（INT8）、`mqa_logits_bf16_fp4.cu` / `mqa_logits_bf16_fp4_impl.hpp`（BF16/FP4） |
+| [`csrc/arch/gfx938/mqa_logits/`](csrc/arch/gfx938/mqa_logits/) | `mqa_logits_fp8.cu` / `mqa_logits_fp8_impl.hpp`（FP8） |
+| [`op_test/test_mqa_logits.py`](op_test/test_mqa_logits.py) | 官方 MQA shape / 因果与 CP 窗口适配，含 BF16/INT8/FP8/BF16-FP4 数值误差、偏移和 Graph 回归 |
+
+安装后运行回归测试。
+
+```bash
+python3 -m pytest -q op_test/test_mqa_logits.py
+```
+
+用例沿用官方 `tests/test_attention.py` 的 M=2048/8192、N=8192/65536、H=32/64 和因果 / CP 窗口，按当前后端的 D=128、FP32 输出及格式适配。
+附加用例覆盖非零窗口起点、存储偏移、非对齐输出、尾块、非有限值和 Graph replay。
+可用 `-k official` / `-k offsets` 分别筛选官方矩阵和偏移回归；设置 `MQA_TEST_REPORT` 可导出逐用例数值误差。
+
 
 
 历史底层接口说明：`deepgemm.op.*` 下部分旧接口仍保留，例如旧的 contiguous ASM 对比路径。这些接口可能使用不同的权重 layout，主要服务于历史兼容和测试验证；不建议框架侧直接依赖。

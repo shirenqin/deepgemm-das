@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // BF16 Tensor adapter mqa_logits_bf16 for dense and compact output: shared
 // tensor validation, then the output mode chosen by max_seqlen_k. Allocates the
-// output, packs MqaBf16Params and launches on the current stream. Host only.
+// output, packs MqaBf16Params and launches the 32 x 256 kernel on the current stream.
 
-#include "mqa_logits/bf16.h"
-#include "dispatch/config.hpp"
-#include "mqa_logits/common/output.hpp"
-#include "mqa_logits/common/memory.hpp"
+#include "mqa_logits/common/backend.hpp"
+#include "mqa_logits/common/dispatch_config.hpp"
+#include "mqa_logits/common/validation.hpp"
+#include "mqa_logits_bf16_impl.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
@@ -17,46 +17,10 @@
 namespace deepgemm::mqa::bf16 {
 namespace {
 using common::ByteRows;
-
-void check_tensor(const torch::Tensor &t, const torch::Tensor &q, at::ScalarType dtype,
-                  const char *name) {
-    TORCH_CHECK(t.defined() && t.is_cuda() && t.device() == q.device(), "mqa_logits BF16: ", name,
-                " must be on Q's CUDA/HIP device");
-    TORCH_CHECK(t.scalar_type() == dtype, "mqa_logits BF16: ", name, " must have dtype ", dtype,
-                ", got ", t.scalar_type());
-}
-
-template <typename Pointer>
-struct CheckedPointer {
-    Pointer data;
-    ByteRows rows;
-};
-
-// Entry checks establish the element sizes. Validate the span before obtaining
-// the pointer, then reuse both the pointer and byte rows in either output mode.
-template <uint64_t Bytes, uint64_t Alignment, typename GetPointer>
-auto checked_pointer(GetPointer get_pointer, int64_t rows, int64_t stride, int64_t width,
-                     const char *name) {
-    const uint64_t bytes = Bytes;
-    const uint64_t limit = uint64_t(std::numeric_limits<int64_t>::max()) / bytes;
-    TORCH_CHECK(rows > 0 && width > 0 && stride >= width && uint64_t(width) <= limit &&
-                    uint64_t(rows - 1) <= (limit - width) / uint64_t(stride),
-                "mqa_logits BF16: ", name, " address span exceeds signed 64-bit range");
-    auto pointer = get_pointer();
-    const uint64_t address = reinterpret_cast<uintptr_t>(pointer);
-    TORCH_CHECK((address & (Alignment - 1)) == 0, "mqa_logits BF16: ", name,
-                " requires ", Alignment, "-byte pointer alignment");
-    const ByteRows result{address, uint64_t(rows), uint64_t(rows == 1 ? width : stride) * bytes,
-                          uint64_t(width) * bytes};
-    TORCH_CHECK(common::valid_rows(result), "mqa_logits BF16: ", name,
-                " address span overflows");
-    return CheckedPointer<decltype(pointer)>{pointer, result};
-}
-
-void check_disjoint(const ByteRows &out, const ByteRows &input, const char *name) {
-    TORCH_CHECK(!common::rows_overlap(out, input), "mqa_logits BF16: D_out overlaps ",
-                name);
-}
+using common::check_tensor;
+using common::checked_pointer;
+using common::check_disjoint;
+constexpr const char *kBackend = "mqa_logits BF16";
 
 struct CheckedInputs {
     MqaBf16Params params{};
@@ -78,13 +42,13 @@ CheckedInputs check_inputs(const torch::Tensor &Q, const torch::Tensor &K,
                 "got strides ", weights.strides());
     const auto q = checked_pointer<2, 16>(
         [&] { return static_cast<const uint8_t *>(Q.data_ptr()); }, m, int64_t(h) * 128,
-        int64_t(h) * 128, "Q");
+        int64_t(h) * 128, "Q", kBackend);
     const auto k = checked_pointer<2, 16>(
-        [&] { return static_cast<const uint8_t *>(K.data_ptr()); }, n, 128, 128, "K");
+        [&] { return static_cast<const uint8_t *>(K.data_ptr()); }, n, 128, 128, "K", kBackend);
     const auto w = checked_pointer<4, 4>(
-        [&] { return weights.data_ptr<float>(); }, m, weights_stride_m, h, "weights");
-    const auto ks_data = checked_pointer<4, 4>([&] { return ks.data_ptr<int32_t>(); }, 1, m, m, "ks");
-    const auto ke_data = checked_pointer<4, 4>([&] { return ke.data_ptr<int32_t>(); }, 1, m, m, "ke");
+        [&] { return weights.data_ptr<float>(); }, m, weights_stride_m, h, "weights", kBackend);
+    const auto ks_data = checked_pointer<4, 4>([&] { return ks.data_ptr<int32_t>(); }, 1, m, m, "ks", kBackend);
+    const auto ke_data = checked_pointer<4, 4>([&] { return ke.data_ptr<int32_t>(); }, 1, m, m, "ke", kBackend);
     // Match FP8's checked maximum weight-row span.
     const int64_t weight_rows = std::min(m, 64);
     TORCH_CHECK(weight_rows <= 1 ||
@@ -111,6 +75,38 @@ CheckedInputs check_inputs(const torch::Tensor &Q, const torch::Tensor &K,
     return inputs;
 }
 
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
+template <bool Compact, bool CleanLogits>
+common::Kernel select_tile(const MqaBf16Params &p) {
+    const bool even_n = p.n % kBlockN == 0;
+    if (p.m % kBlockM == 0)
+        return even_n ? tiled<Compact, true, true, CleanLogits>
+                      : tiled<Compact, true, false, CleanLogits>;
+    return even_n ? tiled<Compact, false, true, CleanLogits>
+                  : tiled<Compact, false, false, CleanLogits>;
+}
+#endif
+
+hipError_t launch_mqa_logits_bf16(const MqaBf16Params &p, hipStream_t stream, uint32_t max_grid_x,
+                                  uint32_t max_grid_y) {
+    constexpr int64_t max_dim = std::numeric_limits<int32_t>::max();
+    common::LaunchGrid grid;
+    if (p.m > max_dim || p.n > max_dim ||
+        !common::make_tiled_grid(p, kBlockM, kBlockN, max_grid_x, max_grid_y, grid))
+        return hipErrorInvalidValue;
+    if (!grid.x || !grid.y)
+        return hipSuccess;
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
+    const common::Kernel kernel = p.output_compact ? select_tile<true, false>(p)
+        : p.clean_logits ? select_tile<false, true>(p)
+                         : select_tile<false, false>(p);
+    hipLaunchKernelGGL(kernel, dim3(grid.x, grid.y), dim3(common::kTiledThreads), 0, stream, p);
+    return hipGetLastError();
+#else
+    return hipErrorInvalidDeviceFunction;
+#endif
+}
+
 // Dense [M,N] output after the shared checks: optional D_out with its real row
 // stride; clean_logits selects -inf filling outside [ks,ke).
 template <class DeviceProps>
@@ -120,7 +116,7 @@ torch::Tensor compute_dense_output(
     bool clean_logits, const torch::optional<torch::Tensor> &out, const DeviceProps *prop) {
     torch::Tensor result;
     if (out.has_value() && out->defined()) {
-        check_tensor(*out, Q, at::kFloat, "D_out");
+        check_tensor(*out, Q, at::kFloat, "D_out", kBackend);
         TORCH_CHECK(out->dim() == 2 && out->size(0) >= m && out->size(1) >= n,
                     "mqa_logits BF16: D_out must cover [M,N]");
         result =
@@ -136,30 +132,30 @@ torch::Tensor compute_dense_output(
                 "mqa_logits BF16: D_out needs contiguous columns and nonoverlapping rows; ",
                 "got strides ", result.strides());
     const auto output = checked_pointer<4, 4>(
-        [&] { return result.data_ptr<float>(); }, m, out_stride_m, n, "D_out");
-    check_disjoint(output.rows, inputs.q, "Q");
-    check_disjoint(output.rows, inputs.k, "K");
-    check_disjoint(output.rows, inputs.weights, "weights");
-    check_disjoint(output.rows, inputs.ks, "ks");
-    check_disjoint(output.rows, inputs.ke, "ke");
+        [&] { return result.data_ptr<float>(); }, m, out_stride_m, n, "D_out", kBackend);
+    check_disjoint(output.rows, inputs.q, "Q", kBackend);
+    check_disjoint(output.rows, inputs.k, "K", kBackend);
+    check_disjoint(output.rows, inputs.weights, "weights", kBackend);
+    check_disjoint(output.rows, inputs.ks, "ks", kBackend);
+    check_disjoint(output.rows, inputs.ke, "ke", kBackend);
     auto &p = inputs.params;
     p.out = output.data;
     p.out_stride_m = out_stride_m;
     p.clean_logits = clean_logits;
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
-    auto status = launch(p, resolve(p), stream, prop->maxGridSize[0], prop->maxGridSize[1]);
+    auto status = launch_mqa_logits_bf16(p, stream, prop->maxGridSize[0], prop->maxGridSize[1]);
     TORCH_CHECK(status == hipSuccess,
                 "mqa_logits BF16 launch/configuration failed: ", hipGetErrorString(status));
     return result;
 }
 
-// Compact [M,align(W,256)] output after the shared checks; returns [:,:W].
+// Compact [M,W] output with align(W,256) row stride, after shared checks.
 template <class DeviceProps>
-torch::Tensor compute_packed_output(
+torch::Tensor compute_compact_output(
     const torch::Tensor &Q, const torch::Tensor &K, const torch::Tensor &weights,
     const torch::Tensor &ks, const torch::Tensor &ke, int m, int n, int h, int d,
     int64_t max_seqlen_k, const DeviceProps *prop) {
-    const int64_t width = common::checked_output_width(true, max_seqlen_k, n);
+    const int64_t width = common::checked_compact_width(max_seqlen_k);
     auto result = common::allocate_compact_output(Q, m, width);
     if (!m || !n)
         return result;
@@ -168,10 +164,10 @@ torch::Tensor compute_packed_output(
     p.out = result.data_ptr<float>();
     p.out_stride_m = result.stride(0);
     p.clean_logits = 0;
-    p.output_compressed = 1;
+    p.output_compact = 1;
     p.output_width = uint32_t(width);
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
-    auto status = launch(p, resolve_compact(p), stream, prop->maxGridSize[0], prop->maxGridSize[1]);
+    auto status = launch_mqa_logits_bf16(p, stream, prop->maxGridSize[0], prop->maxGridSize[1]);
     TORCH_CHECK(status == hipSuccess,
                 "mqa_logits BF16 launch/configuration failed: ", hipGetErrorString(status));
     return result;
@@ -190,10 +186,10 @@ torch::Tensor mqa_logits_bf16(
     TORCH_CHECK((std::strncmp(prop->gcnArchName, "gfx936", 6) == 0 ||
                  std::strncmp(prop->gcnArchName, "gfx938", 6) == 0) && prop->warpSize == 64,
                 "mqa_logits BF16 requires gfx936/gfx938 with wave64");
-    check_tensor(K, Q, at::kBFloat16, "K");
-    check_tensor(weights, Q, at::kFloat, "weights");
-    check_tensor(ks, Q, at::kInt, "ks");
-    check_tensor(ke, Q, at::kInt, "ke");
+    check_tensor(K, Q, at::kBFloat16, "K", kBackend);
+    check_tensor(weights, Q, at::kFloat, "weights", kBackend);
+    check_tensor(ks, Q, at::kInt, "ks", kBackend);
+    check_tensor(ke, Q, at::kInt, "ke", kBackend);
     TORCH_CHECK(m >= 0 && n >= 0 && h >= 1 && h <= 128 && !(h & (h - 1)) && d == 128,
                 "mqa_logits BF16 requires M,N>=0, D=128 and power-of-two H in [1,128]");
     TORCH_CHECK(Q.dim() == 3 && Q.size(0) == m && Q.size(1) == h && Q.size(2) == d &&
@@ -209,8 +205,6 @@ torch::Tensor mqa_logits_bf16(
     if (!max_seqlen_k.has_value())
         return compute_dense_output(Q, K, weights, ks, ke, m, n, h, d, clean_logits, out, prop);
     // Compact output is library-allocated and ignores clean_logits.
-    TORCH_CHECK(!(out.has_value() && out->defined()),
-                "mqa_logits BF16: max_seqlen_k selects compact output; D_out is unsupported");
-    return compute_packed_output(Q, K, weights, ks, ke, m, n, h, d, *max_seqlen_k, prop);
+    return compute_compact_output(Q, K, weights, ks, ke, m, n, h, d, *max_seqlen_k, prop);
 }
 } // namespace deepgemm::mqa::bf16

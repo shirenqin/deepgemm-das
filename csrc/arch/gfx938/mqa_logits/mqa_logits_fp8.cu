@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-#include "mqa_logits/fp8.h"
-#include "dispatch/config.hpp"
-#include "mqa_logits/common/memory.hpp"
-#include "mqa_logits/common/output.hpp"
+#include "mqa_logits/common/backend.hpp"
+#include "mqa_logits/common/dispatch_config.hpp"
+#include "mqa_logits/common/validation.hpp"
+#include "mqa_logits_fp8_impl.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
@@ -14,51 +14,11 @@
 namespace deepgemm::mqa::fp8 {
 namespace {
 using deepgemm::mqa::common::ByteRows;
-
-void check_tensor(const torch::Tensor &t, const torch::Tensor &q, at::ScalarType dtype,
-                  const char *name) {
-    TORCH_CHECK(t.defined() && t.is_cuda() && t.device() == q.device(),
-                "mqa_logits FP8: ", name, " must be on Q's CUDA/HIP device");
-    TORCH_CHECK(t.scalar_type() == dtype, "mqa_logits FP8: ", name, " must have dtype ", dtype,
-                ", got ", t.scalar_type());
-}
-
-template <typename Pointer>
-struct CheckedPointer {
-    Pointer data;
-    ByteRows rows;
-};
-
-// Dense validates spans before obtaining pointers and retains rows for alias
-// checks. Compact only caches pointers here; check_inputs combines alignment
-// checks without constructing or validating byte spans.
-template <uint64_t Bytes, bool CheckSpans, typename GetPointer>
-auto checked_pointer(GetPointer get_pointer, int64_t rows, int64_t stride, int64_t width,
-                     const char *name) {
-    if constexpr (CheckSpans) {
-        const uint64_t limit = uint64_t(std::numeric_limits<int64_t>::max()) / Bytes;
-        TORCH_CHECK(rows > 0 && width > 0 && stride >= width && uint64_t(width) <= limit &&
-                        uint64_t(rows - 1) <= (limit - width) / uint64_t(stride),
-                    "mqa_logits FP8: ", name, " address span exceeds signed 64-bit range");
-    }
-    auto pointer = get_pointer();
-    ByteRows span{};
-    if constexpr (CheckSpans) {
-        const uint64_t address = reinterpret_cast<uintptr_t>(pointer);
-        TORCH_CHECK((address & 3) == 0, "mqa_logits FP8: ", name,
-                    " requires 4-byte pointer alignment");
-        span = {address, uint64_t(rows), uint64_t(rows == 1 ? width : stride) * Bytes,
-                uint64_t(width) * Bytes};
-        TORCH_CHECK(deepgemm::mqa::common::valid_rows(span), "mqa_logits FP8: ", name,
-                    " address span overflows");
-    }
-    return CheckedPointer<decltype(pointer)>{pointer, span};
-}
-
-void check_disjoint(const ByteRows &out, const ByteRows &input, const char *name) {
-    TORCH_CHECK(!deepgemm::mqa::common::rows_overlap(out, input), "mqa_logits FP8: D_out overlaps ",
-                name);
-}
+using common::CheckedPointer;
+using common::check_tensor;
+using common::checked_pointer;
+using common::check_disjoint;
+constexpr const char *kBackend = "mqa_logits FP8";
 
 struct CheckedInputs {
     MqaFp8Params params{};
@@ -80,21 +40,21 @@ CheckedInputs check_inputs(const torch::Tensor &Q, const torch::Tensor &K,
     TORCH_CHECK(weights.stride(1) == 1 && weights_stride_m >= h,
                 "mqa_logits FP8: weights need contiguous columns and nonoverlapping rows; ",
                 "got strides ", weights.strides());
-    const auto q = checked_pointer<1, CheckSpans>(
+    const auto q = checked_pointer<1, 4, CheckSpans>(
         [&] { return static_cast<const uint8_t *>(Q.data_ptr()); }, m, int64_t(h) * 128,
-        int64_t(h) * 128, "Q");
-    const auto k = checked_pointer<1, CheckSpans>(
-        [&] { return static_cast<const uint8_t *>(K.data_ptr()); }, n, 128, 128, "K");
-    const auto w = checked_pointer<4, CheckSpans>(
-        [&] { return weights.data_ptr<float>(); }, m, weights_stride_m, h, "weights");
-    const auto ks_data = checked_pointer<4, CheckSpans>(
-        [&] { return ks.data_ptr<int32_t>(); }, 1, m, m, "ks");
-    const auto ke_data = checked_pointer<4, CheckSpans>(
-        [&] { return ke.data_ptr<int32_t>(); }, 1, m, m, "ke");
+        int64_t(h) * 128, "Q", kBackend);
+    const auto k = checked_pointer<1, 4, CheckSpans>(
+        [&] { return static_cast<const uint8_t *>(K.data_ptr()); }, n, 128, 128, "K", kBackend);
+    const auto w = checked_pointer<4, 4, CheckSpans>(
+        [&] { return weights.data_ptr<float>(); }, m, weights_stride_m, h, "weights", kBackend);
+    const auto ks_data = checked_pointer<4, 4, CheckSpans>(
+        [&] { return ks.data_ptr<int32_t>(); }, 1, m, m, "ks", kBackend);
+    const auto ke_data = checked_pointer<4, 4, CheckSpans>(
+        [&] { return ke.data_ptr<int32_t>(); }, 1, m, m, "ke", kBackend);
     CheckedPointer<float *> scale{};
     if (scaled) {
-        scale = checked_pointer<4, CheckSpans>(
-            [&] { return kv_scale->data_ptr<float>(); }, 1, n, n, "kv_scale");
+        scale = checked_pointer<4, 4, CheckSpans>(
+            [&] { return kv_scale->data_ptr<float>(); }, 1, n, n, "kv_scale", kBackend);
     }
     if constexpr (!CheckSpans) {
         // Library-owned compact output needs no alias checks. Retain the
@@ -132,6 +92,59 @@ CheckedInputs check_inputs(const torch::Tensor &Q, const torch::Tensor &K,
     return inputs;
 }
 
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
+using common::Kernel;
+
+template <bool Compact, bool EvenM, bool EvenN, int AlignN, bool CleanLogits>
+Kernel select_scale(const MqaFp8Params &p) {
+    if (p.kv_scale)
+        return mqa_fp8_64x256_kernel<Compact, EvenM, EvenN, AlignN, CleanLogits, false>;
+    return mqa_fp8_64x256_kernel<Compact, EvenM, EvenN, AlignN, CleanLogits, true>;
+}
+
+template <bool Compact, bool EvenM, bool EvenN, int AlignN>
+Kernel select_store(const MqaFp8Params &p) {
+    if constexpr (!Compact) {
+        if (p.clean_logits)
+            return select_scale<false, EvenM, EvenN, AlignN, true>(p);
+    }
+    return select_scale<Compact, EvenM, EvenN, AlignN, false>(p);
+}
+
+template <bool Compact, bool EvenM>
+Kernel select_n(const MqaFp8Params &p) {
+    if (p.n % common::kM64BlockN == 0)
+        return select_store<Compact, EvenM, true, 4>(p);
+    if (p.n % 4 == 0)
+        return select_store<Compact, EvenM, false, 4>(p);
+    if (p.n % 2 == 0)
+        return select_store<Compact, EvenM, false, 2>(p);
+    return select_store<Compact, EvenM, false, 1>(p);
+}
+
+template <bool Compact>
+Kernel select_m64(const MqaFp8Params &p) {
+    return p.m % common::kM64BlockM == 0 ? select_n<Compact, true>(p) : select_n<Compact, false>(p);
+}
+#endif
+
+hipError_t launch_mqa_logits_fp8(const MqaFp8Params &p, hipStream_t stream, uint32_t max_grid_x,
+                                 uint32_t max_grid_y) {
+    common::LaunchGrid grid;
+    if (!common::make_tiled_grid(p, common::kM64BlockM, common::kM64BlockN, max_grid_x,
+                                 max_grid_y, grid))
+        return hipErrorInvalidValue;
+    if (!grid.x || !grid.y)
+        return hipSuccess;
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
+    const Kernel kernel = p.output_compact ? select_m64<true>(p) : select_m64<false>(p);
+    hipLaunchKernelGGL(kernel, dim3(grid.x, grid.y), dim3(common::kTiledThreads), 0, stream, p);
+    return hipGetLastError();
+#else
+    return hipErrorInvalidDeviceFunction;
+#endif
+}
+
 template <class DeviceProps>
 torch::Tensor compute_dense_output(const torch::Tensor &Q, const torch::Tensor &K,
                                    const torch::Tensor &weights, const torch::Tensor &ks,
@@ -141,7 +154,7 @@ torch::Tensor compute_dense_output(const torch::Tensor &Q, const torch::Tensor &
                                    const DeviceProps *prop) {
     torch::Tensor result;
     if (out.has_value() && out->defined()) {
-        check_tensor(*out, Q, at::kFloat, "D_out");
+        check_tensor(*out, Q, at::kFloat, "D_out", kBackend);
         TORCH_CHECK(out->dim() == 2 && out->size(0) >= m && out->size(1) >= n,
                     "mqa_logits FP8: D_out must cover [M,N]");
         result =
@@ -156,33 +169,34 @@ torch::Tensor compute_dense_output(const torch::Tensor &Q, const torch::Tensor &
     TORCH_CHECK(result.stride(1) == 1 && out_stride_m >= n,
                 "mqa_logits FP8: D_out needs contiguous columns and nonoverlapping rows; ",
                 "got strides ", result.strides());
-    const auto output = checked_pointer<4, true>(
-        [&] { return result.data_ptr<float>(); }, m, out_stride_m, n, "D_out");
-    check_disjoint(output.rows, inputs.q, "Q");
-    check_disjoint(output.rows, inputs.k, "K");
-    check_disjoint(output.rows, inputs.weights, "weights");
-    check_disjoint(output.rows, inputs.ks, "ks");
-    check_disjoint(output.rows, inputs.ke, "ke");
+    const auto output = checked_pointer<4, 4, true>(
+        [&] { return result.data_ptr<float>(); }, m, out_stride_m, n, "D_out", kBackend);
+    check_disjoint(output.rows, inputs.q, "Q", kBackend);
+    check_disjoint(output.rows, inputs.k, "K", kBackend);
+    check_disjoint(output.rows, inputs.weights, "weights", kBackend);
+    check_disjoint(output.rows, inputs.ks, "ks", kBackend);
+    check_disjoint(output.rows, inputs.ke, "ke", kBackend);
     if (scaled)
-        check_disjoint(output.rows, inputs.kv_scale, "kv_scale");
+        check_disjoint(output.rows, inputs.kv_scale, "kv_scale", kBackend);
     auto &p = inputs.params;
     p.out = output.data;
     p.out_stride_m = out_stride_m;
     p.clean_logits = clean_logits;
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
-    auto status = launch(p, resolve(p), stream, prop->maxGridSize[0], prop->maxGridSize[1]);
+    auto status = launch_mqa_logits_fp8(p, stream, prop->maxGridSize[0], prop->maxGridSize[1]);
     TORCH_CHECK(status == hipSuccess,
                 "mqa_logits FP8 launch/configuration failed: ", hipGetErrorString(status));
     return result;
 }
 
+// Compact [M,W] output has align(W,256) row stride and no padding fill.
 template <class DeviceProps>
-torch::Tensor compute_packed_output(const torch::Tensor &Q, const torch::Tensor &K,
+torch::Tensor compute_compact_output(const torch::Tensor &Q, const torch::Tensor &K,
                                     const torch::Tensor &weights, const torch::Tensor &ks,
                                     const torch::Tensor &ke, int m, int n, int h, int d,
                                     const torch::optional<torch::Tensor> &kv_scale, bool scaled,
                                     int64_t max_seqlen_k, const DeviceProps *prop) {
-    const int64_t width = deepgemm::mqa::common::checked_output_width(true, max_seqlen_k, n);
+    const int64_t width = deepgemm::mqa::common::checked_compact_width(max_seqlen_k);
     auto result = deepgemm::mqa::common::allocate_compact_output(Q, m, width);
     if (!m || !n)
         return result;
@@ -191,10 +205,10 @@ torch::Tensor compute_packed_output(const torch::Tensor &Q, const torch::Tensor 
     p.out = result.data_ptr<float>();
     p.out_stride_m = result.stride(0);
     p.clean_logits = 0;
-    p.output_compressed = 1;
+    p.output_compact = 1;
     p.output_width = uint32_t(width);
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
-    auto status = launch(p, resolve_compact(p), stream, prop->maxGridSize[0], prop->maxGridSize[1]);
+    auto status = launch_mqa_logits_fp8(p, stream, prop->maxGridSize[0], prop->maxGridSize[1]);
     TORCH_CHECK(status == hipSuccess,
                 "mqa_logits FP8 launch/configuration failed: ", hipGetErrorString(status));
     return result;
@@ -212,10 +226,10 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
     TORCH_CHECK(Q.defined() && Q.is_cuda(), "mqa_logits FP8 requires CUDA/HIP Q");
     TORCH_CHECK(Q.scalar_type() == at::ScalarType::Float8_e4m3fn,
                 "mqa_logits FP8 supports FP8 E4M3FN only");
-    check_tensor(K, Q, at::ScalarType::Float8_e4m3fn, "K");
-    check_tensor(weights, Q, at::kFloat, "weights");
-    check_tensor(ks, Q, at::kInt, "ks");
-    check_tensor(ke, Q, at::kInt, "ke");
+    check_tensor(K, Q, at::ScalarType::Float8_e4m3fn, "K", kBackend);
+    check_tensor(weights, Q, at::kFloat, "weights", kBackend);
+    check_tensor(ks, Q, at::kInt, "ks", kBackend);
+    check_tensor(ke, Q, at::kInt, "ke", kBackend);
     TORCH_CHECK(m >= 0 && n >= 0 && h >= 1 && h <= 128 && !(h & (h - 1)) && d == 128,
                 "mqa_logits FP8 requires M,N>=0, D=128 and power-of-two H in [1,128]");
     TORCH_CHECK(Q.dim() == 3 && Q.size(0) == m && Q.size(1) == h && Q.size(2) == d &&
@@ -229,15 +243,11 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
         "mqa_logits FP8: ks/ke must be contiguous int32 vectors with at least M elements");
     const bool scaled = kv_scale.has_value() && kv_scale->defined();
     if (scaled) {
-        check_tensor(*kv_scale, Q, at::kFloat, "kv_scale");
+        check_tensor(*kv_scale, Q, at::kFloat, "kv_scale", kBackend);
         TORCH_CHECK(kv_scale->is_contiguous() && kv_scale->numel() >= n,
                     "mqa_logits FP8: kv_scale must be contiguous with at least N elements");
     }
     const c10::cuda::CUDAGuard guard(Q.device());
-    if (max_seqlen_k.has_value()) {
-        TORCH_CHECK(!(out.has_value() && out->defined()),
-                    "mqa_logits FP8: max_seqlen_k selects compact output; D_out is unsupported");
-    }
     // Both output modes use ATen's cached device properties.
     const auto *prop = at::cuda::getDeviceProperties(Q.get_device());
     TORCH_CHECK(std::strncmp(prop->gcnArchName, "gfx938", 6) == 0 && prop->warpSize == 64,
@@ -245,7 +255,7 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
     if (!max_seqlen_k.has_value())
         return compute_dense_output(Q, K, weights, ks, ke, m, n, h, d, kv_scale, scaled,
                                     clean_logits, out, prop);
-    return compute_packed_output(Q, K, weights, ks, ke, m, n, h, d, kv_scale, scaled,
+    return compute_compact_output(Q, K, weights, ks, ke, m, n, h, d, kv_scale, scaled,
                                  *max_seqlen_k, prop);
 }
 } // namespace deepgemm::mqa::fp8
