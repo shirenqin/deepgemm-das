@@ -11,7 +11,7 @@
 //     separate single-scale buffer is needed for the GEMM side;
 //   * L1 weight layout assumption documented below.
 //
-// Weight layout (7D pair32, produced by deepgemm.pack_fp8_weight_pair32):
+// Weight layout (7D pair32, shared by FP8 and INT8):
 //   [E, K/64, N/32, 2, 4, 16, 16]
 // Byte offset for one B operand packet:
 //   k64*(N/32)*2048 + n32*2048 + pair*1024 + col_group*256 + row*16
@@ -126,6 +126,17 @@ __device__ __forceinline__ void accumulate(
     }
 }
 
+__device__ __forceinline__ void accumulate(
+    I32x4 (&acc)[2], const Fragment& a, const WeightPacket& b, int half) {
+    // Pair32 uses the non-interleaved MMA layout, as in the standalone INT8 GEMM.
+    #pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const auto& weight = b.fragments[half * 2 + pair];
+        acc[pair] = __builtin_hcu_mmac_i32_16x16x32_i8(a.halves[0], weight.halves[0], acc[pair]);
+        acc[pair] = __builtin_hcu_mmac_i32_16x16x32_i8(a.halves[1], weight.halves[1], acc[pair]);
+    }
+}
+
 __device__ __forceinline__ uint16_t bf16_bits(float value) {
     return __builtin_bit_cast(uint16_t, hip_bfloat16(value));
 }
@@ -178,7 +189,7 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 //   ScaleStride   : stride (in floats) between consecutive rows of a_scale
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
-          int ScaleStride = 1, int Rows = 16>
+          int ScaleStride = 1, int Rows = 16, bool IsInt8 = false>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
@@ -224,7 +235,8 @@ __device__ __forceinline__ void tile(
     const uint32_t a_second_hi = lds + (row + 16) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
     const uint32_t a_first_third = lds + (row + 32) * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second_third = lds + (row + 32) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
-    F32x4 acc[bands][row_halves][2]{};
+    using Accumulator = std::conditional_t<IsInt8, I32x4, F32x4>;
+    Accumulator acc[bands][row_halves][2]{};
     WeightPacket weights[2][bands];
     if constexpr (WaveLocalA) {
         if (math_wave) {
@@ -314,8 +326,8 @@ __device__ __forceinline__ void tile(
     const bool valid = math_wave && row < valid_rows;
     if constexpr (SplitK) {
         // Both partitions are done with activation LDS at the last tile
-        // barrier. Reuse scratch for the other partition's FP32 partials.
-        auto* partial = reinterpret_cast<F32x4*>(scratch)
+        // barrier. Reuse scratch for the other partition's partials.
+        auto* partial = reinterpret_cast<Accumulator*>(scratch)
             + (local_wave * kWarpSize + lane) * bands * 2;
         if (partition == 1 && valid) {
             #pragma unroll
@@ -340,8 +352,8 @@ __device__ __forceinline__ void tile(
         const float* ws = b_scale + weight_column(band) + panel * 8;
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            result[2 * c] = bf16_bits(acc[band][rh][0][c] * scale * ws[2 * c]);
-            result[2 * c + 1] = bf16_bits(acc[band][rh][1][c] * scale * ws[2 * c + 1]);
+            result[2 * c] = bf16_bits(static_cast<float>(acc[band][rh][0][c]) * scale * ws[2 * c]);
+            result[2 * c + 1] = bf16_bits(static_cast<float>(acc[band][rh][1][c]) * scale * ws[2 * c + 1]);
         }
         return result;
     };

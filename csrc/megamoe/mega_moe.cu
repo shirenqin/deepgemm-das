@@ -556,7 +556,9 @@ static void fp8_mega_moe_launch(
     // native pair32 (gate/up separated halves).  Only the 7D layout can feed
     // the decode phased kernel; both are produced by the same Python entry
     // point (transform_weights_for_mega_moe), so callers never pick manually.
-    const bool pair32_weights = (l1_dim == 7 && l2_dim == 7);
+    TORCH_CHECK((l1_dim == 7) == (l2_dim == 7),
+                "MegaMoE L1 and L2 must both use pair32 or both use w6 weights");
+    const bool pair32_weights = l1_dim == 7;
     if (l1_dim == 3) {
         ep_r1 = l1_sizes[0]; ih2 = l1_sizes[1]; hid1 = l1_sizes[2];
     } else if (l1_dim == 6 || l1_dim == 7) {
@@ -844,7 +846,7 @@ static void fp8_mega_moe_launch(
         (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ||
         (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) ||
         (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304);
-    bool use_decode_phased = decode_requested && !is_int8 &&
+    bool use_decode_phased = decode_requested &&
         num_ranks > 0 && num_experts_per_rank > 0 &&
         num_ranks <= kWarpSize && num_experts_per_rank <= kMaxExpertsPerRank &&
         decode_shape_ok && pair32_weights && decode_buffer;
@@ -1821,7 +1823,7 @@ static void fp8_mega_moe_launch(
     // topk6/topk3).  Adding another model means adding one `if constexpr` arm below
     // plus a matching row in DG_MEGA_DISPATCH_TABLE.
 #if !defined(DG_MEGA_SKIP_DECODE)
-    #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, SCHED_, PACKED_, FUSED_) \
+    #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, SCHED_, PACKED_, FUSED_, INT8_) \
         do { \
             constexpr uint32_t decode_ctas_per_cu = \
                 (BM_) == 48 ? kDecodeBM48CTAsPerCU : 3u; \
@@ -1833,7 +1835,7 @@ static void fp8_mega_moe_launch(
             constexpr size_t decode_smem = \
                 static_cast<size_t>(BM_) * 256 * sizeof(hip_bfloat16); \
             auto decode_kernel = mega_moe_fp8_kernel_decode_phased< \
-                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_>; \
+                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>; \
             int decode_resident = 0; \
             TORCH_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor( \
                             &decode_resident, decode_kernel, decode_threads, decode_smem) == hipSuccess \
@@ -1848,27 +1850,31 @@ static void fp8_mega_moe_launch(
     // Default variant == the best measured Step5 schedule (packed-row scatter +
     // fused completion).  DG_MEGA_DECODE_VARIANT=phased reproduces the plain
     // Step5 baseline for same-run A/B.
-    #define DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_) \
+    #define DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, INT8_) \
         do { \
             const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
             if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
                 DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, \
-                    DecodeG1Schedule::Narrow, false, false); \
+                    DecodeG1Schedule::Narrow, false, false, INT8_); \
             } else { \
                 DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, \
-                    DecodeG1Schedule::Narrow, true, true); \
+                    DecodeG1Schedule::Narrow, true, true, INT8_); \
+            } \
+        } while (0)
+    #define DG_MEGA_DECODE_LAUNCH_VARIANT_TYPED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, INT8_) \
+        do { \
+            if (decode_bm == 48) { \
+                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 48, INT8_); \
+            } else if (decode_bm == 32) { \
+                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 32, INT8_); \
+            } else { \
+                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 16, INT8_); \
             } \
         } while (0)
     #define DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
-        do { \
-            if (decode_bm == 48) { \
-                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 48); \
-            } else if (decode_bm == 32) { \
-                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 32); \
-            } else { \
-                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 16); \
-            } \
-        } while (0)
+        DG_MEGA_IF_INT8_ELSE( \
+            DG_MEGA_DECODE_LAUNCH_VARIANT_TYPED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, true), \
+            DG_MEGA_DECODE_LAUNCH_VARIANT_TYPED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, false))
     #define LAUNCH_MEGA_MOE_DECODE(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
         do { \
             if constexpr ((TOPK_) == 8 && (H_) == 4096 && (IH_) == 1536 && \
@@ -2095,6 +2101,9 @@ static void fp8_mega_moe_launch(
     #undef DISPATCH_TOPK_SPLIT
     #undef LAUNCH_MEGA_MOE_DECODE
     #undef DG_MEGA_DECODE_LAUNCH
+    #undef DG_MEGA_DECODE_LAUNCH_SCHED
+    #undef DG_MEGA_DECODE_LAUNCH_VARIANT_TYPED
+    #undef DG_MEGA_DECODE_LAUNCH_VARIANT
 
     #undef DG_MEGA_LAUNCH_ARGS
 }
@@ -2154,6 +2163,11 @@ static pybind11::dict get_mega_moe_hip_build_config() {
     config["l2_act_scale_mode"] = "channelwise_fp32";
     config["has_fp8_api"] = true;
     config["has_fp4_api"] = false;
+#if defined(DG_MEGA_SKIP_DECODE) || (defined(DG_MEGA_SKIP_LL) && !defined(DG_MEGA_SKIP_HT))
+    config["decode_phased"] = false;
+#else
+    config["decode_phased"] = true;
+#endif
 #if defined(DG_MEGA_HAS_HIP_FABRIC)
     config["fabric_peer_memory"] = true;
 #else

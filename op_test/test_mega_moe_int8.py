@@ -1,383 +1,387 @@
-"""Test script for HCU gfx938 MegaMoE INT8 W8A8.
+"""Exercise MegaMoE with signed INT8 activations and weights.
 
-INT8 (W8A8-INT8) version of test_mega_moe_fp8.py:
-  - Activations and weights are signed int8 (symmetric quantization).
-  - Activation scale: per-token, scale = amax / 127.0
-  - Weight scale: per-channel, scale = amax / 127.0
-  - DeepEP low_latency_dispatch uses quant_type=1 (symmetric INT8).
-  - GEMM: output = (q_a @ w.T) * a_scale * b_scale  (int32 accumulator)
-  - Output: BF16
-
-Reference paths were removed together with the legacy triton helpers;
-framework-mode reference testing is FP8-only for now.  This script supports
-fused-kernel benchmarking only (DG_SKIP_REF=1, the default).
-
-Fused path (unified entry, auto LL/HT by capacity):
-  - deepgemm.mega.fp8_mega_moe(is_int8=True)
+Build a wheel with DG_MEGA_BUILD_INT8=1. The positional token count is per
+rank, for example ``python op_test/test_mega_moe_int8.py 8 512``. The default
+check compares every output row against DeepEP dispatch/combine, DeepGEMM
+INT8 grouped GEMMs, and LightOp SwiGLU/quantization. Set DG_HOT_MULT=2 to
+exercise a rank receiving twice the balanced average. Use DG_SKIP_REF=1
+or --bench-only for timing without comparison.
 """
 
-import torch
+import argparse
 import os
-import torch.multiprocessing as mp
+
+import torch
 import torch.distributed as dist
-import deepgemm.mega as megamoe
+import torch.multiprocessing as mp
 
-# INT8 reference helpers were removed; only fused benchmarking is supported.
-SKIP_REF = os.environ.get("DG_SKIP_REF", "1") == "1"
-# Fused kernel mode threshold: at or above this, use HT fused kernel;
-# below, use low-latency (LL) fused kernel.
-FUSED_MODE_TOKEN_THRESHOLD = int(os.environ.get("FUSED_MODE_TOKEN_THRESHOLD", "256"))
-
-
-def quantize_int8_per_channel_weight(w: torch.Tensor, eps: float = 1e-10):
-    """Per-output-channel symmetric INT8 quantization for weights.
-
-    Args:
-      w: [E, N, K] BF16
-    Returns:
-      wq: [E, N, K] int8
-      scale: [E, N] float32 (amax / 127.0)
-    """
-    amax = w.abs().float().amax(dim=-1, keepdim=True).clamp(min=eps)
-    scale = amax / 127.0
-    wq = torch.round(w.float() / scale).clamp(-127.0, 127.0).to(torch.int8)
-    return wq, scale.squeeze(-1).contiguous()
+if __package__:
+    from . import megamoe_test_report as report
+else:
+    import megamoe_test_report as report
 
 
-# The fused path graphs by default -- a single self-contained kernel launch.
-BENCH_FUSED_CUDAGRAPH = os.environ.get("BENCH_FUSED_CUDAGRAPH", "1") == "1"
-# Graph objects must stay alive as long as their captured output tensors are
-# read (the outputs live in the graph's private memory pool).
-_BENCH_GRAPHS = []
+QMAX = 127.0
+ACTIVATION_CLAMP = 10.0
+DEEPEP_EXPERT_ALIGNMENT = 256
+DEEPEP_DISPATCH_CONFIG = dict(
+    num_sms=48,
+    num_max_nvl_chunked_send_tokens=6,
+    num_max_nvl_chunked_recv_tokens=256,
+    num_max_rdma_chunked_send_tokens=6,
+    num_max_rdma_chunked_recv_tokens=128,
+)
+DEEPEP_COMBINE_CONFIG = dict(DEEPEP_DISPATCH_CONFIG, num_max_nvl_chunked_send_tokens=4)
 
 
-def bench_gpu(fn, warmup=10, iters=50, *args, use_graph=False, **kwargs):
-    for _ in range(warmup):
-        out = fn(*args, **kwargs)
-    torch.cuda.synchronize()
+def quantize_int8(values):
+    values = values.float()
+    amax = values.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+    quantized = (values * (QMAX * amax.reciprocal())).round().clamp(-QMAX, QMAX)
+    return quantized.to(torch.int8), amax * (1.0 / QMAX)
 
-    graph = None
-    if use_graph:
-        try:
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                out = fn(*args, **kwargs)
-            torch.cuda.synchronize()
-            _BENCH_GRAPHS.append(graph)
-        except Exception as e:
-            print(f"bench_gpu: CUDA graph capture failed ({e}); "
-                  f"falling back to eager", flush=True)
-            graph = None
-            torch.cuda.synchronize()
 
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+def make_weights(num_experts, width, depth, device):
+    weights = torch.empty((num_experts, width, depth), dtype=torch.int8, device=device)
+    scales = torch.empty((num_experts, width), dtype=torch.float32, device=device)
+    # Quantize one expert at a time to limit temporary BF16 and FP32 storage.
+    for expert in range(num_experts):
+        source = torch.randn((width, depth), device=device).mul_(depth ** -0.5)
+        quantized, scale = quantize_int8(source.to(torch.bfloat16))
+        weights[expert].copy_(quantized)
+        scales[expert].copy_(scale.squeeze(-1))
+    return weights, scales
 
-    for i in range(iters):
-        starts[i].record()
-        if graph is not None:
-            graph.replay()
+
+def make_routes(rank, args, device, drop_mask=None):
+    tokens, topk, experts = args.tokens, args.topk, args.experts
+    if args.hot_mult:
+        per_rank = experts // args.ranks
+        hot_start = args.hot_rank * per_rank
+        hot = torch.rand((tokens, per_rank), device=device).topk(topk).indices + hot_start
+        cold = torch.rand((tokens, experts - per_rank), device=device).topk(topk).indices
+        cold += (cold >= hot_start) * per_rank
+        # Use a fixed quota across all senders, including for small batches.
+        if drop_mask is None:
+            slots = tokens * topk
+            ordinals = torch.arange(slots, device=device)
         else:
-            out = fn(*args, **kwargs)
-        ends[i].record()
-
-    torch.cuda.synchronize()
-    times = [s.elapsed_time(e) for s, e in zip(starts, ends)]
-    times.sort()
-    return {
-        "median": times[iters // 2],
-        "p95": times[int(iters * 0.95)],
-        "min": times[0],
-        "mean": sum(times) / iters,
-    }, out
-
-
-# ============================================================================
-# Fused kernel wrappers
-# ============================================================================
-def run_fused(
-    x_local: torch.Tensor,
-    topk_idx: torch.Tensor,
-    topk_weights: torch.Tensor,
-    l1_weights,                   # (w6, sf) tuple from transform_weights_for_mega_moe
-    l2_weights,                   # (w6, sf) tuple
-    y: torch.Tensor,
-    sym_buffer: megamoe.SymmBuffer,
-):
-    """Unified fused entry: C++ picks the LL/HT config by capacity."""
-    num_tokens = x_local.shape[0]
-    megamoe.mega_moe_preprocess(
-        x_local, topk_idx, topk_weights, sym_buffer, num_tokens, is_int8=True
-    )
-    megamoe.fp8_mega_moe(
-        y,
-        l1_weights,
-        l2_weights,
-        sym_buffer,
-        is_int8=True,
-    )
-    return y
-
-
-# ============================================================================
-# test: main per-rank entry point
-# ============================================================================
-def test(
-    rank_idx: int,
-    num_ranks: int,
-    num_experts: int,
-    num_topk: int,
-    tokens: int,
-    hidden: int,
-    intermediate_hidden: int,
-    async_mode: bool,
-    debug_mode: bool,
-    print_recv_counts: bool,
-):
-    def init(rank_idx: int):
-        os.environ["MASTER_ADDR"] = "localhost"
-        os.environ["MASTER_PORT"] = os.environ.get("MASTER_PORT", "29500")
-        print(f"[rank {rank_idx}] >>> calling dist.init_process_group(nccl, rank_idx={rank_idx}, world_size={num_ranks})", flush=True)
-        dist.init_process_group("nccl", rank=rank_idx, world_size=num_ranks)
-        print(f"[rank {rank_idx}] <<< dist.init_process_group done", flush=True)
-        torch.cuda.set_device(rank_idx)
-        print(f"[rank {rank_idx}] <<< cuda.set_device({rank_idx}) done, current={torch.cuda.current_device()}", flush=True)
-        group = dist.group.WORLD
-        print(f"[rank {rank_idx}] <<< got WORLD group", flush=True)
-        return group
-
-    group = init(rank_idx)
-
-    print(
-        f"[rank {rank_idx}] HIP_VISIBLE_DEVICES={os.environ.get('HIP_VISIBLE_DEVICES', '<unset>')} "
-        f"device_id={torch.cuda.current_device()} "
-        f"device_name={torch.cuda.get_device_name(rank_idx)}",
-        flush=True,
-    )
-
-    tokens_local = tokens // num_ranks
-
-    # Generate input (BF16)
-    print(f"[rank {rank_idx}] >>> generating input_bf16 [{tokens_local}x{hidden}] on dev={torch.cuda.current_device()}", flush=True)
-    input_fp32 = torch.rand(
-        tokens_local, hidden, dtype=torch.float32, device=torch.cuda.current_device()
-    )
-    if debug_mode:
-        input_fp32 = torch.ones(
-            tokens_local, hidden, device=torch.cuda.current_device(), dtype=torch.float32
-        )
-    input_bf16 = input_fp32.to(torch.bfloat16)
-    del input_fp32
-    torch.cuda.empty_cache()
-    print(f"[rank {rank_idx}] <<< input_bf16 ready, shape={input_bf16.shape}", flush=True)
-
-    # Generate score -- topk
-    print(f"[rank {rank_idx}] >>> generating score/topk", flush=True)
-    score_local = torch.rand(
-        tokens_local, num_experts, device=torch.cuda.current_device(), dtype=torch.float32
-    )
-    score_local = torch.softmax(score_local, dim=-1, dtype=torch.float32)
-    topk_weights, topk_idx = torch.topk(score_local, num_topk)
-    del score_local
-    torch.cuda.empty_cache()
-    topk_idx = topk_idx.to(torch.int64)
-    topk_weights = topk_weights.to(torch.float32)
-    print(f"[rank {rank_idx}] <<< topk ready, ids={topk_idx.shape} weights={topk_weights.shape}", flush=True)
-
-    num_local_experts = num_experts // num_ranks
-
-    # Weights (BF16, then quantize to INT8)
-    # l1 (gate/up): [num_local_experts, 2*intermediate_hidden, hidden]
-    print(f"[rank {rank_idx}] >>> generating l1_weights_bf16 [{num_local_experts}x{2*intermediate_hidden}x{hidden}]", flush=True)
-    l1_weights_bf16 = torch.rand(
-        num_local_experts,
-        2 * intermediate_hidden,
-        hidden,
-        device=torch.cuda.current_device(),
-        dtype=torch.bfloat16,
-    )
-    if debug_mode:
-        l1_weights_bf16 = torch.ones(
-            num_local_experts,
-            2 * intermediate_hidden,
-            hidden,
-            device=torch.cuda.current_device(),
-            dtype=torch.bfloat16,
-        )
-
-    # l2 (down): [num_local_experts, hidden, intermediate_hidden]
-    print(f"[rank {rank_idx}] >>> generating l2_weights_bf16 [{num_local_experts}x{hidden}x{intermediate_hidden}]", flush=True)
-    l2_weights_bf16 = torch.rand(
-        num_local_experts,
-        hidden,
-        intermediate_hidden,
-        device=torch.cuda.current_device(),
-        dtype=torch.bfloat16,
-    )
-    if debug_mode:
-        l2_weights_bf16 = torch.ones(
-            num_local_experts,
-            hidden,
-            intermediate_hidden,
-            device=torch.cuda.current_device(),
-            dtype=torch.bfloat16,
-        )
-
-    # --- INT8 quantize weights (per-channel) ---
-    print(f"[rank {rank_idx}] >>> INT8 quantizing weights", flush=True)
-    l1_weights_int8, l1_weights_sf = quantize_int8_per_channel_weight(l1_weights_bf16)
-    l2_weights_int8, l2_weights_sf = quantize_int8_per_channel_weight(l2_weights_bf16)
-    print(f"[rank {rank_idx}] <<< INT8 weights ready, l1={l1_weights_int8.shape} l2={l2_weights_int8.shape}", flush=True)
-
-    # --- Prepare MegaMoE weights: gate/up interleave + W6 Marlin pack ---
-    # transform_weights_for_mega_moe returns (w6, sf) tuples for the fused
-    # path.
-    print(f"[rank {rank_idx}] >>> preparing MegaMoE weights (transform_weights_for_mega_moe)", flush=True)
-    transformed_l1_weights, transformed_l2_weights = \
-        megamoe.transform_weights_for_mega_moe(
-            (l1_weights_int8, l1_weights_sf),
-            (l2_weights_int8, l2_weights_sf))
-    print(f"[rank {rank_idx}] <<< MegaMoE weights ready", flush=True)
-
-    del l1_weights_bf16, l2_weights_bf16
-    torch.cuda.empty_cache()
-
-    # =====================================================================
-    # 1. Golden reference path
-    # =====================================================================
-
-    y = torch.zeros(
-        tokens_local, hidden, device=torch.cuda.current_device(), dtype=torch.bfloat16
-    )
-
-    x_ref = input_bf16.contiguous()
-
-    if SKIP_REF:
-        # The INT8 reference path relied on removed triton helpers; run the
-        # fused kernel only and report raw timings.
-        combine_ref = None
-        ref_source = "skipped"
-        t_ref_mean = t_ref_median = float("nan")
-
-    torch.cuda.empty_cache()
-
-    # =====================================================================
-    # 2. Fused kernel
-    # =====================================================================
-    num_max_tokens_per_rank = tokens_local
-    sym_buffer = megamoe.get_symm_buffer_for_mega_moe(
-        group,
-        num_experts,
-        num_max_tokens_per_rank,
-        num_topk,
-        hidden,
-        intermediate_hidden,
-    )
-    print(f"[rank {rank_idx}] SymmBuffer created", flush=True)
-
-    use_ht_fused = tokens_local >= FUSED_MODE_TOKEN_THRESHOLD
-    print(f"[rank {rank_idx}] Fused kernel mode: {'HT' if use_ht_fused else 'LL'} (tokens_local={tokens_local}, threshold={FUSED_MODE_TOKEN_THRESHOLD})", flush=True)
-
-    # Unified fused entry: (w6, sf) weight tuples, one Marlin set for both
-    # LL and HT.
-    t_mega, out = bench_gpu(
-        run_fused,
-        2, 10,
-        x_ref, topk_idx, topk_weights,
-        transformed_l1_weights, transformed_l2_weights,
-        y, sym_buffer,
-        use_graph=BENCH_FUSED_CUDAGRAPH,
-    )
-    y = out
-    del x_ref
-    torch.cuda.empty_cache()
-    dist.barrier()
-    t_mega_mean = t_mega["mean"]
-    t_mega_median = t_mega["median"]
-    print(f"---------------- fused_mega_moe_int8 total (including GPU execution): {t_mega}ms, rank_idx:{rank_idx}")
-
-    if combine_ref is None:
-        # Fused-only run: no reference to compare against.
-        print(f"test rank {rank_idx} async mode {async_mode} PASS (INT8, fused-only, DG_SKIP_REF=1)")
+            active = ~drop_mask.flatten()
+            slots = int(active.sum().item())
+            ordinals = active.cumsum(dim=0) - 1
+        total = slots * args.ranks
+        quota = round(slots * args.hot_mult)
+        ordinals += rank * slots
+        is_hot = ((ordinals + 1) * quota // total != ordinals * quota // total)
+        ids = torch.where(is_hot.view(tokens, topk), hot, cold)
     else:
-        speedup = t_ref_median / t_mega_median if t_mega_median > 0 else 0.0
-        print(f"---------------- speedup (ref_median={ref_source} / fused_median): {t_ref_median:.3f} / {t_mega_median:.3f} = {speedup:.2f}x, rank_idx:{rank_idx}")
+        ids = torch.rand((tokens, experts), device=device).topk(topk).indices
+    weights = torch.randn((tokens, topk), device=device).softmax(dim=-1)
+    return ids.contiguous(), weights.contiguous()
 
-        if rank_idx == 0:
-            torch.set_printoptions(profile="full")
 
-        # =====================================================================
-        # 3. Compare golden reference vs fused kernel
-        # =====================================================================
-        print(f"\n{'='*70}")
-        print(f"[rank {rank_idx}] === DETAILED COMPARISON: combine_ref ({ref_source}) vs y (fused INT8) ===")
-        print(f"{'='*70}")
-        print(f"  combine_ref shape={combine_ref.shape} dtype={combine_ref.dtype}")
-        print(f"  y  shape={y.shape} dtype={y.dtype}")
+def verify_route_counts(ids, rank, args):
+    per_rank = args.experts // args.ranks
+    counts = torch.bincount((ids[ids >= 0] // per_rank), minlength=args.ranks)
+    dist.all_reduce(counts)
+    total = int(counts.sum().item())
+    if args.hot_mult:
+        average = total / args.ranks
+        multiple = int(counts[args.hot_rank].item()) / average
+        if rank == 0:
+            print(f"[HOT_RECV_VERIFY] rows_per_rank={counts.tolist()} avg={average:.2f} "
+                  f"hot_rank={args.hot_rank} MULT={multiple:.4f}x (target {args.hot_mult:g}x)", flush=True)
+        # A quota has at most half a slot of rounding error.
+        if abs(multiple - args.hot_mult) > 1 / average:
+            raise AssertionError(f"hot rank received {multiple:.4f}x, expected {args.hot_mult:g}x")
+    elif rank == 0:
+        print(f"[RECV_COUNTS] rows_per_rank={counts.tolist()} total={total}", flush=True)
+    return int(counts[rank].item())
 
-        ref_min, ref_max = combine_ref.min().item(), combine_ref.max().item()
-        fus_min, fus_max = y.min().item(), y.max().item()
-        ref_mean, fus_mean = combine_ref.float().mean().item(), y.float().mean().item()
-        print(f"  combine_ref: min={ref_min:.6f} max={ref_max:.6f} mean={ref_mean:.6f}")
-        print(f"  y : min={fus_min:.6f} max={fus_max:.6f} mean={fus_mean:.6f}")
 
-        diff = (combine_ref.float() - y.float()).abs()
-        abs_diff = diff
-        rel_diff = diff / (combine_ref.float().abs() + 1e-6)
-        print(f"  abs_diff:   max={abs_diff.max().item():.6f} mean={abs_diff.mean().item():.6f} median={abs_diff.median().item():.6f}")
-        print(f"  rel_diff:   max={rel_diff.max().item():.6f} mean={rel_diff.mean().item():.6f} median={rel_diff.median().item():.6f}")
+def run_ref_ll_framework(x, ids, route_weights, l1, l2, args, buffer):
+    from deepgemm import m_grouped_i8_gemm_nt_masked
+    from lightop.fuse_silu_mul_quant import fuse_silu_mul_clamp_quant_ep
 
-        for atol in [1e-3, 1e-2, 1e-1, 0.5, 1.0]:
-            n_pass = (abs_diff <= atol).sum().item()
-            n_total = abs_diff.numel()
-            print(f"  atol={atol:.0e}: {n_pass}/{n_total} pass ({100.0*n_pass/n_total:.2f}%)")
+    dispatched, recv_count, handle, _, _ = buffer.low_latency_dispatch(
+        x, ids, route_weights, args.ll_cap, args.experts,
+        quant_type=1, quant_group_size=0, fp8_round_scale=False,
+    )
+    recv_x, recv_scale = dispatched
+    expert_rows = recv_x.shape[:2]
+    expected_m = min(expert_rows[1], args.tokens * args.ranks * args.topk // args.experts + 1)
+    gateup = torch.empty((*expert_rows, 2 * args.intermediate), dtype=x.dtype, device=x.device)
+    m_grouped_i8_gemm_nt_masked(
+        (recv_x, recv_scale.contiguous()), l1, gateup, recv_count, expected_m,
+    )
+    # LightOp uses recv_count for every expert, including skewed experts whose
+    # counts exceed the GEMM tile-selection hint expected_m.
+    down_in = fuse_silu_mul_clamp_quant_ep(gateup, ACTIVATION_CLAMP, mask_m=recv_count)
+    down_out = torch.empty((*expert_rows, args.hidden), dtype=x.dtype, device=x.device)
+    m_grouped_i8_gemm_nt_masked(down_in, l2, down_out, recv_count, expected_m)
+    combined, _, _ = buffer.low_latency_combine(down_out, ids, route_weights, handle)
+    return combined
 
-        nan_fus = torch.isnan(y).sum().item()
-        inf_fus = torch.isinf(y).sum().item()
-        nan_ref = torch.isnan(combine_ref).sum().item()
-        inf_ref = torch.isinf(combine_ref).sum().item()
-        print(f"  NaN: ref={nan_ref} fus={nan_fus}  |  Inf: ref={inf_ref} fus={inf_fus}")
-        print(f"{'='*70}\n")
 
-        # INT8 has larger numerical error than FP8; use looser tolerance
-        passed = torch.allclose(combine_ref, y, atol=1.0, rtol=3e-1)
-        if passed:
-            print(f"test rank {rank_idx} async mode {async_mode} PASS (INT8)")
+def run_ref_ht_framework(x, ids, route_weights, l1, l2, args, buffer):
+    from deep_ep import Config
+    from deepgemm import m_grouped_i8_gemm_nt_contiguous
+    from lightop.fuse_silu_mul_quant import fuse_silu_mul_clamp_quant
+    from lightop.moe import ep_gather, ep_scatter
+    from lightop.quant import per_token_quant_int8
+
+    xq, scale = per_token_quant_int8(x)
+    rank_counts, rdma_counts, expert_counts, token_in_rank, event = buffer.get_dispatch_layout(ids, args.experts)
+    recv_x, recv_ids, recv_weights, recv_counts, *_, handle, _event = buffer.dispatch(
+        x=(xq, scale.reshape(-1, 1)), topk_idx=ids, topk_weights=route_weights,
+        num_tokens_per_rank=rank_counts, num_tokens_per_rdma_rank=rdma_counts,
+        num_tokens_per_expert=expert_counts, is_token_in_rank=token_in_rank,
+        expert_alignment=DEEPEP_EXPERT_ALIGNMENT, previous_event=event,
+        config=Config(**DEEPEP_DISPATCH_CONFIG),
+    )
+    recv_x, recv_scale = recv_x
+    recv_ids = recv_ids.to(torch.int64).contiguous()
+    rows = sum(recv_counts)
+    num_recv = recv_x.shape[0]
+    gather_out = torch.zeros((num_recv, args.hidden), dtype=x.dtype, device=x.device)
+    if rows:
+        counts = torch.tensor(recv_counts, dtype=torch.int32, device=x.device)
+        grouped_x = torch.empty((rows, args.hidden), dtype=torch.int8, device=x.device)
+        grouped_scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+        m_indices = torch.full((rows,), -1, dtype=torch.int32, device=x.device)
+        output_index = torch.full(recv_ids.shape, -1, dtype=torch.int32, device=x.device)
+        ep_scatter(
+            recv_x.contiguous(), recv_scale.reshape(-1, 1).contiguous(), recv_ids, None, counts,
+            grouped_x, grouped_scale, m_indices, output_index,
+            args.experts // args.ranks, DEEPEP_EXPERT_ALIGNMENT,
+        )
+        gateup = torch.empty((rows, 2 * args.intermediate), dtype=x.dtype, device=x.device)
+        m_grouped_i8_gemm_nt_contiguous((grouped_x, grouped_scale), l1, gateup, m_indices)
+        down_in = fuse_silu_mul_clamp_quant(gateup, ACTIVATION_CLAMP)
+        down_out = torch.empty((rows, args.hidden), dtype=x.dtype, device=x.device)
+        m_grouped_i8_gemm_nt_contiguous(down_in, l2, down_out, m_indices)
+        ep_gather(down_out, recv_ids, recv_weights.float().contiguous(), output_index, None, gather_out)
+
+    return buffer.combine(gather_out, handle=handle, config=Config(**DEEPEP_COMBINE_CONFIG))[0]
+
+
+def benchmark_reference(x, ids, route_weights, l1, l2, args, rank):
+    from deep_ep import Buffer
+    from deepgemm import marlin_i8_contiguous_weight, marlin_i8_masked_weight
+
+    local_experts = args.experts // args.ranks
+    if args.ref_mode == "normal":
+        pack = marlin_i8_contiguous_weight
+        run_reference = run_ref_ht_framework
+        ref_source = "normal(framework)"
+        options = dict(num_nvl_bytes=args.deepep_buffer_bytes,
+                       low_latency_mode=False, num_qps_per_rank=args.deepep_qps)
+    else:
+        pack = marlin_i8_masked_weight
+        run_reference = run_ref_ll_framework
+        ref_source = "low_latency(framework)"
+        os.environ.setdefault("DEEPEP_ENABLE_LL_LAYERED_OPT", "1")
+        os.environ.setdefault("ROCSHMEM_DISABLE_HDP_FLUSH", "1")
+        rdma_bytes = Buffer.get_low_latency_rdma_size_hint(args.ll_cap, args.hidden, args.ranks, args.experts)
+        options = dict(num_rdma_bytes=rdma_bytes, low_latency_mode=True, num_qps_per_rank=local_experts)
+
+    # The standalone GEMMs consume pair32 with separate gate/up halves.
+    ref_l1, ref_l2 = (pack(l1[0]), l1[1]), (pack(l2[0]), l2[1])
+    buffer = Buffer(dist.group.WORLD, explicitly_destroy=True, **options)
+    try:
+        timings, result = report.bench_gpu(
+            run_reference, x, ids, route_weights, ref_l1, ref_l2, args, buffer,
+            warmup=args.warmup, iters=args.iters, barrier_fn=args.barrier,
+            use_graph=args.ref_graph,
+        )
+        report.print_reference_time(timings, rank, normal=args.ref_mode == "normal")
+        return timings, result, ref_source
+    finally:
+        buffer.destroy()
+
+
+def compare(reference, difference):
+    reference = reference.float()
+    row_peak = reference.abs().amax(dim=-1, keepdim=True)
+    # Unified uses groupwise L2 scales. Phased and the framework use per-token
+    # scales. Bound quantization noise and catch errors isolated to one row.
+    limit = 2.5e-4 + 0.06 * row_peak + 0.02 * reference.abs()
+    failed = int((~torch.isfinite(difference) | (difference > limit)).sum().item())
+    rel_l2 = (difference.norm() / reference.norm().clamp_min(1e-6)).item()
+    max_row_rel_l2 = (difference.norm(dim=-1) / reference.norm(dim=-1).clamp_min(1e-6)).max().item()
+    return failed, difference.max().item(), rel_l2, max_row_rel_l2
+
+
+def run(rank, args):
+    import deepgemm.mega as megamoe
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=args.ranks)
+    try:
+        print(f"[rank {rank}] dtype=INT8", flush=True)
+        torch.manual_seed(args.seed + rank)
+        device = torch.device("cuda", rank)
+        x = torch.randn((args.tokens, args.hidden), dtype=torch.bfloat16, device=device)
+        if args.tokens > 2:
+            x[0].zero_()
+        drop_mask = None
+        if args.drop_routes:
+            drop_mask = torch.zeros((args.tokens, args.topk), device=device, dtype=torch.bool)
+            drop_mask[::3, -1] = True
+            if args.tokens > 1:
+                drop_mask[-1].fill_(True)
+        ids, route_weights = make_routes(rank, args, device, drop_mask)
+        local_experts = args.experts // args.ranks
+        l1 = make_weights(local_experts, 2 * args.intermediate, args.hidden, device)
+        l2 = make_weights(local_experts, args.hidden, args.intermediate, device)
+        buffer = megamoe.get_symm_buffer_for_mega_moe(
+            dist.group.WORLD, args.experts, args.tokens, args.topk, args.hidden, args.intermediate,
+        )
+        packed_l1, packed_l2 = megamoe.transform_weights_for_mega_moe(l1, l2)
+        for packed, raw in ((packed_l1, l1), (packed_l2, l2)):
+            experts, n, k = raw[0].shape
+            expected = ((experts, k // 64, n // 32, 2, 4, 16, 16) if buffer.decode
+                        else (experts, k // 64, n // 16, 4, 16, 16))
+            if packed[0].shape != expected:
+                raise AssertionError(f"INT8 MegaMoE expected packed shape {expected}, got {packed[0].shape}")
+        y = torch.full_like(x, float("nan"))
+
+        def launch():
+            megamoe.mega_moe_preprocess(x, ids, route_weights, buffer, args.tokens, is_int8=True)
+            megamoe.fp8_mega_moe(
+                y, packed_l1, packed_l2, buffer, activation_clamp=ACTIVATION_CLAMP, is_int8=True,
+            )
+            return y
+
+        if drop_mask is not None:
+            launch()
+            # Keep nonzero routing weights on skipped slots. The first launch
+            # leaves data in the same combine buffer for the second to ignore.
+            ids.masked_fill_(drop_mask, -1)
+        num_recv_tokens = verify_route_counts(ids, rank, args)
+
+        golden = None
+        t_ref = None
+        ref_source = "skipped"
+        if not args.bench_only:
+            if rank == 0:
+                print(f"[REF-FW] INT8 mode={args.ref_mode} ll_cap={args.ll_cap}", flush=True)
+            t_ref, golden, ref_source = benchmark_reference(x, ids, route_weights, l1, l2, args, rank)
+            dist.barrier()
+        del l1, l2
+
+        t_mega, _ = report.bench_gpu(
+            launch, warmup=args.warmup, iters=args.iters, barrier_fn=args.barrier, use_graph=args.graph,
+        )
+        t_kernel = report.print_fused_kineto(launch, rank, args.iters, args.barrier) if args.kineto else None
+        print(f"---------------- fused_mega_moe total (including GPU execution): {t_mega}ms, rank_idx:{rank}")
+        if t_ref is not None:
+            report.print_speedup(t_ref, t_mega, ref_source, rank)
+        report.print_gemm_throughput(num_recv_tokens, args.hidden, args.intermediate, t_mega, rank,
+                                     t_ref=t_ref, t_kernel=t_kernel)
+
+        prefix = f"[INT8 rank={rank}/{args.ranks}]"
+        fused_finite = bool(torch.isfinite(y).all().item())
+        valid = fused_finite
+        if drop_mask is not None:
+            dropped_rows = drop_mask.all(dim=-1)
+            valid = valid and bool((y[dropped_rows] == 0).all().item())
+            if golden is not None:
+                valid = valid and bool((golden[dropped_rows] == 0).all().item())
+        if args.bench_only:
+            report.print_comparison_header(golden, y, rank, ref_source)
+            print(f"  (SKIP_REF --fused completed; finite={fused_finite}; "
+                  f"{'PASS' if valid else 'FAIL'})")
+            print(f"{prefix} {'BENCH-ONLY' if valid else 'FAIL (invalid output)'}", flush=True)
         else:
-            print(f"test rank {rank_idx} async mode {async_mode} FAIL -- mismatch details above")
-        assert passed, f"rank {rank_idx}: MEGA MOE INT8 output mismatch (golden vs fused)"
+            sample_count = min(args.tokens, args.check_tokens or args.tokens)
+            if sample_count == args.tokens:
+                indices = slice(None)
+            elif sample_count == 1:
+                index = args.tokens // 2 if args.tokens > 2 else 0
+                indices = torch.tensor([index], device=device)
+            else:
+                indices = torch.linspace(0, args.tokens - 1, sample_count, device=device).round().long()
+            reference, output = golden[indices], y[indices]
+            report.print_comparison_header(reference, output, rank, ref_source)
+            difference, finite = report.print_output_stats(
+                reference, output, None if isinstance(indices, slice) else indices,
+            )
+            failures, max_abs, rel_l2, max_row_rel_l2 = compare(reference, difference)
+            print(f"  check: max_abs={max_abs:.6f} tol=0.00025+0.06*row_amax+0.02*|ref| "
+                  f"| tol_fail={failures} | finite={finite} | rel_l2={rel_l2:.6g} "
+                  f"| max_row_rel_l2={max_row_rel_l2:.6g}")
+            valid = valid and finite and failures == 0 and rel_l2 <= 0.035 and max_row_rel_l2 <= 0.05
+            print(f"{prefix} {'PASS' if valid else 'FAIL'} checked={sample_count}/{args.tokens} "
+                  f"ref={args.ref_mode} bad={failures}/{sample_count * args.hidden} "
+                  f"max_abs={max_abs:.6g} rel_l2={rel_l2:.6g} max_row_rel_l2={max_row_rel_l2:.6g}", flush=True)
+        print(f"test rank {rank} async mode False {'PASS' if valid else 'FAIL'}", flush=True)
 
-    sym_buffer.destroy()
-    dist.barrier()
-    dist.destroy_process_group()
+        status = torch.tensor(int(not valid), dtype=torch.int32, device=device)
+        dist.all_reduce(status, op=dist.ReduceOp.MAX)
+        buffer.destroy()
+        if status.item():
+            raise AssertionError("MegaMoE INT8 verification failed on at least one rank")
+    finally:
+        dist.destroy_process_group()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("ranks", nargs="?", type=int, default=8)
+    parser.add_argument("tokens", nargs="?", type=int, default=512, help="tokens per rank")
+    parser.add_argument("--check-tokens", type=int, default=0, help="rows compared per rank, 0 checks all rows")
+    parser.add_argument("--drop-routes", action="store_true", help="exercise skipped expert slots after filling the combine buffer")
+    parser.add_argument("--bench-only", action="store_true",
+                        default=os.getenv("DG_SKIP_REF", os.getenv("SKIP_REF", "0")) == "1")
+    parser.add_argument("--print-recv-counts", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.ranks < 1 or args.tokens < 1 or args.check_tokens < 0:
+        parser.error("ranks and tokens must be positive and --check-tokens must be nonnegative")
+    try:
+        shape = os.getenv("DG_TEST_SHAPE", "").strip()
+        args.hidden, args.intermediate, args.topk, args.experts = (
+            tuple(map(int, shape.split(","))) if shape else report.V41_EPLB_SHAPE
+        )
+        args.seed = int(os.getenv("DG_SEED", "1234"))
+        args.hot_mult = float(os.getenv("DG_HOT_MULT", "0"))
+        args.hot_rank = int(os.getenv("DG_HOT_RECV_RANK", "0"))
+        args.warmup = report.BENCH_WARMUP
+        args.iters = report.BENCH_ITERS
+        args.ll_cap = int(os.getenv("DG_DEEPEP_LL_CAP", "128"))
+        args.deepep_buffer_bytes = int(float(os.getenv("DG_DEEPEP_BUFFER_BYTES", "2.0e9")))
+        args.deepep_qps = int(os.getenv("DG_DEEPEP_QPS", "48"))
+    except ValueError as error:
+        parser.error(f"invalid DG_TEST_SHAPE or numeric environment setting: {error}")
+    args.graph = os.getenv("BENCH_FUSED_CUDAGRAPH", "1") == "1"
+    args.kineto = os.getenv("BENCH_KINETO", "1") == "1"
+    args.barrier = dist.barrier if os.getenv("BENCH_ITER_BARRIER", "1") == "1" else None
+    if (min(args.hidden, args.intermediate, args.topk, args.experts) < 1
+            or args.experts % args.ranks or args.topk > args.experts):
+        parser.error("DG_TEST_SHAPE must be hidden,intermediate,topk,experts with experts divisible by ranks")
+    if not 0 <= args.hot_mult <= args.ranks or not 0 <= args.hot_rank < args.ranks:
+        parser.error("DG_HOT_MULT must be in [0,ranks] and DG_HOT_RECV_RANK must identify a rank")
+    if args.hot_mult and (args.ranks < 2 or args.topk > args.experts // args.ranks):
+        parser.error("skew routing requires multiple ranks and at least topk experts per rank")
+    if args.drop_routes and args.topk < 2:
+        parser.error("--drop-routes needs at least two expert slots per token")
+    if args.iters < 1 or args.warmup < 0:
+        parser.error("BENCH_ITERS must be positive and BENCH_WARMUP must be nonnegative")
+    if not args.bench_only:
+        args.ref_mode = os.getenv("DG_REF_MODE", "framework").strip().lower()
+        if args.ref_mode == "framework":
+            args.ref_mode = "normal" if args.tokens > args.ll_cap else "ll"
+        if args.ref_mode not in ("ll", "normal"):
+            parser.error("DG_REF_MODE must be framework, ll or normal")
+        if args.ref_mode == "ll" and args.tokens > args.ll_cap:
+            parser.error(f"tokens per rank {args.tokens} exceed DeepEP LL capacity {args.ll_cap}")
+        args.ref_graph = (os.getenv("BENCH_REF_CUDAGRAPH_LL", "1") == "1" if args.ref_mode == "ll"
+                          else os.getenv("BENCH_REF_CUDAGRAPH_NORMAL", "0") == "1")
+    return args
 
 
 if __name__ == "__main__":
-    import sys
-    # Default: 4 cards (GPU 0-3), 512 tokens per rank
-    # Set HIP_VISIBLE_DEVICES=0,1,2,3 before running, e.g.:
-    #   HIP_VISIBLE_DEVICES=0,1,2,3 python test_mega_moe_int8.py 4 512
-    num_ranks = int(sys.argv[1]) if len(sys.argv) > 1 else 4
-    local_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else 512
-    print_recv_counts = "--print-recv-counts" in sys.argv[3:]
-
-    num_experts = num_ranks * 48
-    num_topk = 6
-    hidden = 7168
-    intermediate_hidden = 3072
-    mp.spawn(
-        test,
-        args=(
-            num_ranks,
-            num_experts,
-            num_topk,
-            num_ranks * local_tokens,
-            hidden,
-            intermediate_hidden,
-            True,   # async_mode
-            False,  # debug_mode
-            print_recv_counts,
-        ),
-        nprocs=num_ranks,
-        join=True,
-    )
+    options = parse_args()
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29500")
+    mp.spawn(run, args=(options,), nprocs=options.ranks, join=True)

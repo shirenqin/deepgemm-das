@@ -16,7 +16,7 @@
 //     ordinal counters and performs the cross-rank handshake).
 //
 // Preconditions enforced by the host launcher:
-//   * FP8 weights only, topk == kNumTopk, hidden/ih == the instantiated shape;
+//   * FP8 or INT8 weights as selected by kIsInt8, with the instantiated shape;
 //   * exact <experts_per_rank, ranks> use specialized decode instances; other
 //     compatible topologies use the generic <0,0> instance and read topology
 //     from launch arguments;
@@ -276,12 +276,13 @@ __device__ __forceinline__ PhaseGemmTile phase_gemm_tile(
 }
 
 // One persistent kernel with whole-grid phase boundaries.  Every CTA runs
-// dispatch, G1+SwiGLU, FP8 quantization, G2+scatter, and the combine.
+// dispatch, G1+SwiGLU, activation quantization, G2+scatter, and the combine.
 template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kNumExpertsPerRank, uint32_t kNumRanks, uint32_t kBlocks,
           uint32_t kBlockM,
           DecodeG1Schedule kSchedule = DecodeG1Schedule::Narrow,
-          bool kPackScatterRows = true, bool kFuseCompletion = true>
+          bool kPackScatterRows = true, bool kFuseCompletion = true,
+          bool kIsInt8 = false>
 __global__ __launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
                               kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u)
 void mega_moe_fp8_kernel_decode_phased(
@@ -495,7 +496,7 @@ void mega_moe_fp8_kernel_decode_phased(
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows>(
+                                false, false, false, kSfStride, rows, kIsInt8>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
                     l1_weights + static_cast<uint64_t>(tile.expert) * 2 * intermediate * hidden,
@@ -559,7 +560,7 @@ void mega_moe_fp8_kernel_decode_phased(
                 if (h == quant_half) { my_row = resolved; active = true; }
             }
             if (!active) continue;                     // 32-lane half granularity
-            decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, kQuantLanes>(
+            decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, kQuantLanes, kIsInt8>(
                 slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(my_row),
                 slices.l2_token_buffer.get_data_buffer<uint8_t>(my_row),
                 slices.decode_l2_sf_buffer.get_data_buffer<float>(my_row), 1, 0);
@@ -582,7 +583,7 @@ void mega_moe_fp8_kernel_decode_phased(
             const uint64_t compute_begin = phase_profile_clock(profile);
             constexpr uint32_t math_waves = g2_columns / 32 < Waves ? g2_columns / 32 : Waves;
             decode_pair32::tile<hidden, intermediate, g2_columns, false, false, math_waves,
-                                false, false, false, kSfStride, rows>(
+                                false, false, false, kSfStride, rows, kIsInt8>(
                 reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
                 slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
                 l2_weights + static_cast<uint64_t>(gemm_tile.expert) * hidden * intermediate,
