@@ -24,6 +24,20 @@ import deep_ep
 from deepgemm import m_grouped_fp8_gemm_nt_contiguous, marlin_fp8_contiguous_weight
 import deepgemm.mega as megamoe
 
+if __package__:
+    from .megamoe_test_report import (
+        BENCH_ITERS, BENCH_WARMUP, V41_EPLB_SHAPE, bench_gpu,
+        print_comparison_header, print_fused_kineto, print_gemm_throughput,
+        print_output_stats, print_reference_time, print_speedup,
+    )
+else:
+    from megamoe_test_report import (
+        BENCH_ITERS, BENCH_WARMUP, V41_EPLB_SHAPE, bench_gpu,
+        print_comparison_header, print_fused_kineto, print_gemm_throughput,
+        print_output_stats, print_reference_time, print_speedup,
+    )
+
+
 # NOTE: the fused kernel picks LL/HT per rank inside the C++ launcher
 # (expected_tokens_per_expert vs DG_MEGA_HT_EXPECTED/--THRESHOLD, default
 # 13.0 in expected units).  There is no python-side fused threshold anymore.
@@ -86,8 +100,6 @@ DEBUG_ENABLED = os.environ.get("DEBUG_ENABLED", "0") == "1"
 #     (DeepEP all_to_all) ref path cannot be captured, so it stays eager;
 #     the fused path is a single self-contained kernel launch and captures
 #     cleanly (falls back to eager if capture fails).
-BENCH_WARMUP = int(os.environ.get("BENCH_WARMUP", "5"))
-BENCH_ITERS = int(os.environ.get("BENCH_ITERS", "20"))
 BENCH_ITER_BARRIER = os.environ.get("BENCH_ITER_BARRIER", "1") == "1"
 # Ref CUDA graph defaults: the LL-masked ref graphs (NV times its baseline
 # under cudagraph too); the normal-contiguous ref cannot be captured on ROCm
@@ -324,14 +336,6 @@ def _start_hang_watchdog(sym_buffer, rank_idx, num_ranks, num_experts, max_token
     threading.Thread(target=_wd, daemon=True).start()
 
 
-# ============================================================================
-# bench_gpu: identical to V2 test_mega_moe12.py
-# ============================================================================
-# Graph objects must stay alive as long as their captured output tensors are
-# read (the outputs live in the graph's private memory pool).
-_BENCH_GRAPHS = []
-
-
 def _uneven_all_gather(tensor, group=None):
     world_size = dist.get_world_size(group)
     local_size = torch.tensor([tensor.shape[0]], device=tensor.device, dtype=torch.long)
@@ -387,108 +391,6 @@ def trace_stage(tag, rank_idx, fn, *args, **kwargs):
     table = prof.key_averages().table(
         sort_by="cuda_time_total", row_limit=15, max_name_column_width=80)
     print(f"[rank {rank_idx}] [trace {tag}] -> {path}\n{table}", flush=True)
-
-
-def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
-              barrier_fn=None, use_graph=False, **kwargs):
-    for _ in range(warmup):
-        out = fn(*args, **kwargs)
-    torch.cuda.synchronize()
-
-    graph = None
-    if use_graph:
-        try:
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                out = fn(*args, **kwargs)
-            torch.cuda.synchronize()
-            _BENCH_GRAPHS.append(graph)
-        except Exception as e:
-            print(f"bench_gpu: CUDA graph capture failed ({e}); "
-                  f"falling back to eager", flush=True)
-            graph = None
-            torch.cuda.synchronize()
-
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
-
-    for i in range(iters):
-        if barrier_fn is not None:
-            barrier_fn()
-        starts[i].record()
-        if graph is not None:
-            graph.replay()
-        else:
-            out = fn(*args, **kwargs)
-        ends[i].record()
-
-    torch.cuda.synchronize()
-    times = [s.elapsed_time(e) for s, e in zip(starts, ends)]
-    times.sort()
-    return {
-        "median": times[iters // 2],
-        "p95": times[int(iters * 0.95)],
-        "min": times[0],
-        "mean": sum(times) / iters,
-    }, out
-
-
-# ============================================================================
-# bench_kineto: same methodology as NV deep_gemm.testing.bench_kineto --
-#   profiler-measured per-kernel GPU time, L2 flushed before every iteration,
-#   torch.cuda._sleep + optional rank barrier to absorb launch overhead.
-# ============================================================================
-def bench_kineto(fn, kernel_names, num_tests: int = 30,
-                 barrier=None, flush_l2: bool = True):
-    assert isinstance(kernel_names, (str, tuple))
-    is_tuple = isinstance(kernel_names, tuple)
-
-    # By default, flush L2 with an excessive 8 GB memset (same as NV)
-    flush_l2_size = int(8e9 // 4)
-
-    # Warmup once (autotuning kernels may print on first call)
-    fn()
-
-    schedule = torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1)
-    with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CUDA],
-            schedule=schedule, acc_events=True) as profiler:
-        for _ in range(2):
-            for _ in range(num_tests):
-                if flush_l2:
-                    torch.empty(flush_l2_size, dtype=torch.int, device='cuda').zero_()
-                if barrier is not None:
-                    # Large sleep kernel + barrier to eliminate unbalanced CPU
-                    # launch overhead (same as NV)
-                    if hasattr(torch.cuda, "_sleep"):
-                        torch.cuda._sleep(int(2e7))  # ~10ms
-                    barrier()
-                fn()
-            torch.cuda.synchronize()
-            profiler.step()
-
-    # Parse the profiling table
-    prof_lines = profiler.key_averages().table(
-        sort_by='cuda_time_total', max_name_column_width=100).split('\n')
-    kernel_names = (kernel_names,) if isinstance(kernel_names, str) else kernel_names
-
-    units = {'ms': 1e3, 'us': 1e6}
-    kernel_times = []
-    for name in kernel_names:
-        total_time = 0
-        total_num = 0
-        for line in prof_lines:
-            if name in line:
-                time_str = line.split()[-2]
-                num_str = line.split()[-1]
-                for unit, scale in units.items():
-                    if unit in time_str:
-                        total_time += float(time_str.replace(unit, '')) / scale * int(num_str)
-                        total_num += int(num_str)
-                        break
-        kernel_times.append(total_time / total_num if total_num > 0 else 0)
-
-    return tuple(kernel_times) if is_tuple else kernel_times[0]
 
 
 # ============================================================================
@@ -986,6 +888,7 @@ def test(
         flush=True,
     )
 
+    print(f"[rank {rank_idx}] dtype=FP8", flush=True)
     alloc_memory_size = 0
     tokens_local = tokens // num_ranks
     # Imbalanced per-rank token counts: DG_TOKEN_COUNTS="512,16,16,16,16,16,16,16"
@@ -1474,8 +1377,7 @@ def test(
         # Skip the DeepEP reference path entirely (hang-isolation experiments).
         combine_ref = None
         ref_source = "skipped"
-        t_ref = {"mean": 1.0, "median": 1.0, "min": 1.0}
-        t_ref_mean = t_ref_median = t_ref_min = 1.0
+        t_ref = None
     elif use_normal_mode:
         # --- Normal (high-throughput) mode: primary reference ---
         # Framework AUTO mode allocates one buffer for both dispatch modes
@@ -1514,10 +1416,8 @@ def test(
         normal_buffer.destroy()
         torch.cuda.empty_cache()
         dist.barrier()
-        t_ref_mean = t_normal["mean"]
-        t_ref_median = t_normal["median"]
         t_ref = t_normal
-        print(f"---------------- DeepEP Normal + GEMM + SILU + GEMM ref total: {t_normal}ms, rank_idx:{rank_idx}")
+        print_reference_time(t_normal, rank_idx, normal=True)
 
         combine_ref = combine_ref_normal
         ref_source = "normal(framework)"
@@ -1559,9 +1459,7 @@ def test(
         buffer.destroy()
         torch.cuda.empty_cache()
         dist.barrier()
-        t_ref_mean = t_ref["mean"]
-        t_ref_median = t_ref["median"]
-        print(f"---------------- DeepEP + GEMM + SILU + GEMM ref total (including GPU execution): {t_ref}ms, rank_idx:{rank_idx}")
+        print_reference_time(t_ref, rank_idx, normal=False)
 
     torch.cuda.empty_cache()
 
@@ -1624,17 +1522,8 @@ def test(
     # NV-style kineto kernel-only timing (mega kernel + preprocess separately)
     t_kernel = None
     if BENCH_KINETO:
-        try:
-            t_kernel, t_pre = bench_kineto(
-                lambda: run_fused(*fused_args),
-                ('mega_moe_fp8_kernel', 'mega_moe_preprocess'),
-                num_tests=BENCH_ITERS,
-                barrier=dist.barrier if BENCH_ITER_BARRIER else None,
-            )
-            print(f"---------------- fused_mega_moe kineto: mega_kernel={t_kernel*1e3:.3f}ms "
-                  f"preprocess={t_pre*1e3:.3f}ms sum={(t_kernel+t_pre)*1e3:.3f}ms, rank_idx:{rank_idx}")
-        except Exception as e:
-            print(f"[rank {rank_idx}] bench_kineto unavailable ({e}); skipping", flush=True)
+        t_kernel = print_fused_kineto(lambda: run_fused(*fused_args), rank_idx, BENCH_ITERS,
+                                     dist.barrier if BENCH_ITER_BARRIER else None)
 
     # Phase profiling dump (DG_MEGA_PROF=1)
     if os.environ.get("DG_MEGA_PROF"):
@@ -1664,8 +1553,6 @@ def test(
     del x_ref
     torch.cuda.empty_cache()
     dist.barrier()
-    t_mega_mean = t_mega["mean"]
-    t_mega_median = t_mega["median"]
     print(f"---------------- fused_mega_moe total (including GPU execution): {t_mega}ms, rank_idx:{rank_idx}")
 
     # DG_TEST_DUMP=<dir>: save this rank's fused output so two builds (or two
@@ -1680,33 +1567,10 @@ def test(
         except Exception as e:
             print(f"[rank {rank_idx}] dump failed: {e}", flush=True)
 
-    # Speedup comparison (median latency, more stable than mean against outliers)
-    speedup = t_ref_median / t_mega_median if t_mega_median > 0 else 0.0
-    t_ref_min = t_ref["min"]
-    t_mega_min = t_mega["min"]
-    speedup_min = t_ref_min / t_mega_min if t_mega_min > 0 else 0.0
-    print(f"---------------- speedup (ref_median={ref_source} / fused_median): {t_ref_median:.3f} / {t_mega_median:.3f} = {speedup:.2f}x, rank_idx:{rank_idx}")
-    print(f"---------------- speedup (ref_min={ref_source} / fused_min): {t_ref_min:.3f} / {t_mega_min:.3f} = {speedup_min:.2f}x, rank_idx:{rank_idx}")
-
-    # NV-style effective FP8 GEMM throughput:
-    #   num_recv_tokens = gathered topk entries owned by this rank's experts
-    #   FLOPs           = 2 * num_recv_tokens * H * I * 3   (gate + up + down)
-    #   TFLOPS          = FLOPs / fused wall median (default)
-    gemm_flops = 2.0 * num_recv_tokens * hidden * intermediate_hidden * 3.0
-
-    def _nv_tflops(ms):
-        return gemm_flops / (ms * 1e-3) / 1e12 if ms > 0 else 0.0
-
-    print(f"---------------- NV-style GEMM flops: {gemm_flops / 1e12:.4f} TFLOP/rank "
-          f"(num_recv_tokens={num_recv_tokens}, H={hidden}, I={intermediate_hidden})")
-    print(f"---------------- NV-style fused TFLOPS (wall_median={t_mega_median:.3f} ms): "
-          f"{_nv_tflops(t_mega_median):.2f}, rank_idx:{rank_idx}")
-    if t_kernel is not None and t_kernel > 0:
-        print(f"---------------- NV-style fused TFLOPS (kineto_mega_kernel={t_kernel * 1e3:.3f} ms): "
-              f"{_nv_tflops(t_kernel * 1e3):.2f}, rank_idx:{rank_idx}")
-    if not SKIP_REF:
-        print(f"---------------- same-FLOPs ref TFLOPS (wall_median={t_ref_median:.3f} ms): "
-              f"{_nv_tflops(t_ref_median):.2f}, rank_idx:{rank_idx}")
+    if t_ref is not None:
+        print_speedup(t_ref, t_mega, ref_source, rank_idx)
+    print_gemm_throughput(num_recv_tokens, hidden, intermediate_hidden, t_mega, rank_idx,
+                          t_ref=t_ref, t_kernel=t_kernel)
 
     # --- Extra correctness iterations with the same inputs ---
     # Catches intermittent/nondeterministic failures that a single check misses.
@@ -1740,12 +1604,7 @@ def test(
     # =====================================================================
     # 3. Compare golden reference vs fused kernel --detailed diagnostics
     # =====================================================================
-    print(f"\n{'='*70}")
-    print(f"[rank {rank_idx}] === DETAILED COMPARISON: combine_ref ({ref_source}) vs y (fused) ===")
-    print(f"{'='*70}")
-    print(f"  combine_ref shape={None if combine_ref is None else combine_ref.shape} "
-          f"dtype={None if combine_ref is None else combine_ref.dtype}")
-    print(f"  y  shape={y.shape} dtype={y.dtype}")
+    print_comparison_header(combine_ref, y, rank_idx, ref_source)
 
     if combine_ref is None:
         fused_ok = bool(torch.isfinite(y.float()).all().item()) if y.numel() else True
@@ -1773,66 +1632,7 @@ def test(
         dist.destroy_process_group()
         return
 
-    # Basic stats
-    ref_min, ref_max = combine_ref.min().item(), combine_ref.max().item()
-    fus_min, fus_max = y.min().item(), y.max().item()
-    ref_mean, fus_mean = combine_ref.float().mean().item(), y.float().mean().item()
-    print(f"  combine_ref: min={ref_min:.6f} max={ref_max:.6f} mean={ref_mean:.6f}")
-    print(f"  y : min={fus_min:.6f} max={fus_max:.6f} mean={fus_mean:.6f}")
-
-    # Element-wise diff
-    diff = (combine_ref.float() - y.float()).abs()
-    abs_diff = diff
-    rel_diff = diff / (combine_ref.float().abs() + 1e-6)
-    print(f"  abs_diff:   max={abs_diff.max().item():.6f} mean={abs_diff.mean().item():.6f} median={abs_diff.median().item():.6f}")
-    print(f"  rel_diff:   max={rel_diff.max().item():.6f} mean={rel_diff.mean().item():.6f} median={rel_diff.median().item():.6f}")
-
-    # How many elements pass various tolerances
-    for atol in [1e-3, 1e-2, 1e-1, 0.5, 1.0]:
-        n_pass = (abs_diff <= atol).sum().item()
-        n_total = abs_diff.numel()
-        print(f"  atol={atol:.0e}: {n_pass}/{n_total} pass ({100.0*n_pass/n_total:.2f}%)")
-
-    # Per-row max abs diff
-    per_row_max = abs_diff.max(dim=1).values
-    per_row_mean = abs_diff.mean(dim=1)
-    print(f"\n  Per-row max abs_diff: max={per_row_max.max().item():.6f} mean={per_row_max.mean().item():.6f}")
-    worst_rows = per_row_max.argsort(descending=True)
-    print(f"  Top-10 worst rows (by max abs_diff):")
-    for idx in range(min(10, worst_rows.shape[0])):
-        r = worst_rows[idx].item()
-        print(f"    row {r:4d}: max_abs_diff={per_row_max[r].item():.6f} "
-              f"mean_abs_diff={per_row_mean[r].item():.6f} "
-              f"ref[min={combine_ref[r].min().item():.4f} max={combine_ref[r].max().item():.4f}] "
-              f"fus[min={y[r].min().item():.4f} max={y[r].max().item():.4f}]")
-
-    # Show first few elements of worst row
-    worst_row = worst_rows[0].item()
-    n_show = min(16, combine_ref.shape[1])
-    print(f"\n  Worst row {worst_row} --first {n_show} elements:")
-    print(f"    ref: {combine_ref[worst_row, :n_show].tolist()}")
-    print(f"    fus: {y[worst_row, :n_show].tolist()}")
-    print(f"    dif: {[(combine_ref[worst_row, j].float() - y[worst_row, j].float()).item() for j in range(n_show)]}")
-
-    # Check for zero rows in fused output (potential missed tokens)
-    zero_rows_fus = (y.abs().sum(dim=1) == 0).sum().item()
-    zero_rows_ref = (combine_ref.abs().sum(dim=1) == 0).sum().item()
-    print(f"\n  Zero rows: ref={zero_rows_ref} fus={zero_rows_fus}")
-
-    # Check for NaN/Inf
-    nan_fus = torch.isnan(y).sum().item()
-    inf_fus = torch.isinf(y).sum().item()
-    nan_ref = torch.isnan(combine_ref).sum().item()
-    inf_ref = torch.isinf(combine_ref).sum().item()
-    print(f"  NaN: ref={nan_ref} fus={nan_fus}  |  Inf: ref={inf_ref} fus={inf_fus}")
-
-    # Ratio comparison (fused / ref) to detect scale issues
-    ratio = y.float() / (combine_ref.float() + 1e-6)
-    valid_ratio = ratio[combine_ref.float().abs() > 1e-3]
-    if valid_ratio.numel() > 0:
-        print(f"  ratio (fus/ref where |ref|>1e-3): min={valid_ratio.min().item():.4f} "
-              f"max={valid_ratio.max().item():.4f} mean={valid_ratio.mean().item():.4f}")
-    print(f"{'='*70}\n")
+    abs_diff, finite_ok = print_output_stats(combine_ref, y)
 
     # Pass criterion (init-mode aware): every element must satisfy
     #   |fus - ref| <= atol + atol_frac * amax|ref| + rtol * |ref|
@@ -1858,7 +1658,6 @@ def test(
     tol = check_atol + check_atol_frac * ref_amax + check_rtol * combine_ref.float().abs()
     tol_excess = abs_diff - tol
     n_tol_fail = (tol_excess > 0).sum().item()
-    finite_ok = nan_fus == 0 and inf_fus == 0 and nan_ref == 0 and inf_ref == 0
     print(f"  check: max_abs={max_abs_diff:.6f} "
           f"tol={check_atol:g}+{check_atol_frac:g}*amax({ref_amax:.4f})+{check_rtol:g}*|ref| "
           f"| tol_fail={n_tol_fail} | finite={finite_ok}")
@@ -1879,10 +1678,8 @@ def test(
 
 if __name__ == "__main__":
     import sys
-    # Default: 4 cards (GPU 0-3), 512 tokens per rank
-    # Set HIP_VISIBLE_DEVICES=0,1,2,3 before running, e.g.:
-    #   HIP_VISIBLE_DEVICES=0,1,2,3 python test_mega_moe_fp8.py 4 512
-    num_ranks = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+    # Default: V4.1 EPLB on 8 cards, 512 tokens per rank.
+    num_ranks = int(sys.argv[1]) if len(sys.argv) > 1 else 8
     local_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else 512
     print_recv_counts = "--print-recv-counts" in sys.argv[3:]
 
@@ -1897,20 +1694,14 @@ if __name__ == "__main__":
     local_nproc = num_ranks // nnodes
     rank_offset = node_rank * local_nproc
 
-    # Default shape = the deployed V4.1 MoE (48 experts/rank), so a plain
-    # `python3 op_test/test_mega_moe_fp8.py 8 4096` runs the production config
-    # without any environment variable.
-    num_experts = num_ranks * 48
-    num_topk = 6
-    hidden = 5120
-    intermediate_hidden = 2304
+    hidden, intermediate_hidden, num_topk, num_experts = V41_EPLB_SHAPE
     # Shape override: DG_TEST_SHAPE="hidden,intermediate_hidden,num_topk,num_experts"
     _shape_env = os.environ.get("DG_TEST_SHAPE", "").strip()
     if _shape_env:
         hidden, intermediate_hidden, num_topk, num_experts = [
             int(v) for v in _shape_env.split(",")
         ]
-        assert num_experts % num_ranks == 0
+    assert num_experts % num_ranks == 0, "DG_TEST_SHAPE experts must be divisible by num_ranks"
     mp.spawn(
         test,
         args=(

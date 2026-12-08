@@ -197,6 +197,8 @@ def decode_phased_build_enabled(
     yet (for example weight packing happens before model runtime setup), the
     documented default capacity 256 is used.
     """
+    if not _C.get_mega_moe_hip_build_config().get("decode_phased", True):
+        return False
     value = os.environ.get("MEGAMOE_W8A8_DECODE_OPT_ENABLE")
     if value is not None and value.strip() != "":
         return value.strip() == "1"
@@ -787,11 +789,9 @@ def transform_weights_for_mega_moe(
       otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16] with gate/up
         interleaved at granularity 8 (what the unified LL/HT kernels consume).
 
-    INT8 always takes the w6 path (the decode backend is FP8-only).
-
     The capacity hint comes from ``set_megamoe_w8a8_decode_opt_max_tokens`` (or a
-    SymmBuffer that was created first).  If neither has happened, the default
-    capacity is 256, matching MEGAMOE_W8A8_DECODE_OPT_THRESHOLD.
+    SymmBuffer that was created first). Without a hint, FP8 assumes a capacity
+    of 256, and INT8 retains W6 unless decode is explicitly enabled.
 
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
@@ -816,8 +816,10 @@ def transform_weights_for_mega_moe(
         l2_weights, l2_sf = l2_weights
 
     is_int8 = l1_weights.dtype == torch.int8
+    has_capacity = not is_int8 or _DECODE_PHASED_MAX_TOKENS_HINT is not None
+    force_decode = os.environ.get("MEGAMOE_W8A8_DECODE_OPT_ENABLE", "").strip() == "1"
     use_decode_pack = (
-        not is_int8
+        (has_capacity or force_decode)
         and decode_phased_build_enabled()
         and _weight_shape_is_decode_capable(l1_weights, l2_weights)
     )
@@ -826,19 +828,17 @@ def transform_weights_for_mega_moe(
         # The decode tile consumes separated gate/up halves, so the weights and
         # their per-channel scales are packed as-is (NO granularity-8
         # interleave -- that is a w6-only convention).
-        from deepgemm.group_gemm_weight_pack import pack_fp8_weight_pair32
-        l1_packed = pack_fp8_weight_pair32(l1_weights.contiguous().clone())
-        l2_packed = pack_fp8_weight_pair32(l2_weights.contiguous().clone())
+        from deepgemm.group_gemm_weight_pack import pack_fp8_weight_pair32, pack_i8_weight_pair32
+        pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
+        l1_packed = pack(l1_weights.contiguous().clone())
+        l2_packed = pack(l2_weights.contiguous().clone())
         if l1_sf is None and l2_sf is None:
             return l1_packed, l2_packed
         return (l1_packed, l1_sf), (l2_packed, l2_sf)
 
-    if is_int8:
-        from deepgemm import marlin_i8_contiguous_weight as marlin_pack
-    else:
-        # Upstream gfx938 switched marlin_fp8_*_weight to the pair32 pack;
-        # the unified MegaMoE kernels consume the Marlin w6 layout instead.
-        from deepgemm.m_group_gemm import pack_int8_weight_w6_ll as marlin_pack
+    # Both FP8 and INT8 unified kernels consume w6. The generic contiguous
+    # GEMM packers produce pair32 for the phased decode layout.
+    from deepgemm.m_group_gemm import pack_int8_weight_w6_ll as marlin_pack
 
     # L1: interleave gate/up (granularity 8) so each BLOCK_N tile holds
     # equal gate/up columns -> per-tile SwiGLU in the L1 epilogue.
