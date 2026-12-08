@@ -40,7 +40,6 @@ echo "Dependency constraints: $(tr '\n' ' ' < "${PIP_CONSTRAINT}")"
 
 "${PYTHON}" -m pip install "numpy${NUMPY_VERSION:+==${NUMPY_VERSION}}" --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple/
 yum install -y epel-release || true
-yum --enablerepo=powertools install -y gflags-devel
 
 "${PYTHON}" -m pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple
 "${PYTHON}" -m pip install pandas -i https://pypi.tuna.tsinghua.edu.cn/simple
