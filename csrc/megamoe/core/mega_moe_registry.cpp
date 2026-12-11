@@ -217,8 +217,20 @@ size_t KernelRegistry::NumericEntryKeyHash::operator()(const NumericEntryKey& k)
     return seed;
 }
 
+#if DG_MEGA_MEGAMOE_WFP4A8
+void register_wfp4a8_decode_kernels(KernelRegistry& registry);
+#endif
+
 KernelRegistry& KernelRegistry::instance() {
+#if DG_MEGA_MEGAMOE_WFP4A8
+    static KernelRegistry registry = [] {
+        KernelRegistry kernels;
+        register_wfp4a8_decode_kernels(kernels);
+        return kernels;
+    }();
+#else
     static KernelRegistry registry;
+#endif
     return registry;
 }
 

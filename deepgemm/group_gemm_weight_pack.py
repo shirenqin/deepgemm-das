@@ -180,6 +180,87 @@ def pack_fp8_weight_pair32(weight_enk: torch.Tensor) -> torch.Tensor:
 
 
 
+def _encode_fp4_fast5_bytes(weight_u8: torch.Tensor) -> torch.Tensor:
+    """Re-encode [..., K/2] uint8 FP4 E2M1 bytes into FAST5 bit-interleaved layout.
+
+    Each 4 input bytes hold 8 sequential FP4 nibbles [k0..k7]. FAST5 packs
+    (k_j, k_{4+j}) into byte j so online dequantization takes only 5 VALUs:
+      out[0] = (w << 2) & 0x9c9c9c9c
+      out[1] = (w & 0x98989898) | ((w >> 4) & 0x04040404)
+    yielding FP8 E4M3FN values scaled by 1/64 (compensated offline via sf * 64.0f).
+    """
+    orig_shape = weight_u8.shape
+    w4 = weight_u8.reshape(*orig_shape[:-1], orig_shape[-1] // 4, 4)
+    lo = w4 & 0x0F
+    hi = (w4 >> 4) & 0x0F
+    nibbles = torch.stack([lo, hi], dim=-1).reshape(*w4.shape[:-1], 8)
+    n0 = nibbles[..., :4]
+    n1 = nibbles[..., 4:]
+    p0 = ((n0 & 0x08) << 2) | (n0 & 0x07)
+    p1 = ((n1 & 0x08) << 4) | ((n1 & 0x01) << 6) | ((n1 & 0x06) << 2)
+    return (p0 | p1).reshape(orig_shape)
+
+
+def pack_fp4_weight_pair32(
+    weight_enk_packed: torch.Tensor,
+    *,
+    gate_up_pair: bool = False,
+) -> torch.Tensor:
+    """Pack [E, N, K/2] uint8 FP4 E2M1 weights into 7D GUPAIR + FAST5 + lit=1 layout.
+
+    Output shape is [E, K/64, N/32, 4 (k_panel), 16 (b_col), 2 (pair), 8 (bytes)] uint8:
+      - FAST5 byte encoding: 5-VALU register dequant (requires offline scale * 64.0f).
+      - lit=1 column order: b_col = 4 * panel + c directly matches MMAC(lit=1) output.
+      - gate_up_pair=True (L1): N = 2*IH; pair=0 holds 16 Gate cols, pair=1 holds
+        the matching 16 Up cols for single-wave register SwiGLU with zero LDS exchange.
+      - gate_up_pair=False (L2): pair=0 holds cols [8*panel + 0..3], pair=1 holds
+        cols [8*panel + 4..7], yielding 8 contiguous BF16 outputs (Bf16x8) per lane.
+    """
+    if weight_enk_packed.dim() != 3:
+        raise ValueError(
+            f"FP4 weight must be [E, N, K/2], got {tuple(weight_enk_packed.shape)}"
+        )
+    if weight_enk_packed.dtype != torch.uint8:
+        raise TypeError(
+            f"FP4 weight must be torch.uint8, got {weight_enk_packed.dtype}"
+        )
+    weight = weight_enk_packed.contiguous()
+    experts, n, k_bytes = weight.shape
+    if n % 32 != 0:
+        raise ValueError(f"N={n} must satisfy N%32==0")
+    if k_bytes % 32 != 0:
+        raise ValueError(f"K/2={k_bytes} must satisfy (K/2)%32==0 (K%64==0)")
+
+    encoded = _encode_fp4_fast5_bytes(weight)
+    packed = torch.empty(
+        (experts, k_bytes // 32, n // 32, 4, 16, 2, 8),
+        device=weight.device,
+        dtype=torch.uint8,
+    )
+    if gate_up_pair:
+        ih = n // 2
+        if ih % 16 != 0:
+            raise ValueError(f"IH={ih} must satisfy IH%16==0 for gate_up_pair")
+        for expert in range(experts):
+            # [2 (gate/up), IH/16, 16 (b_col), K/64, 2 (k_half), 4 (k_panel), 4 (bytes)]
+            w = encoded[expert].view(2, ih // 16, 16, k_bytes // 32, 2, 4, 4)
+            packed[expert].copy_(
+                w.permute(3, 1, 5, 2, 0, 4, 6)
+                .contiguous()
+                .view(k_bytes // 32, ih // 16, 4, 16, 2, 8)
+            )
+    else:
+        for expert in range(experts):
+            # [N/32, 4 (panel), 2 (pair), 4 (c), K/64, 2 (k_half), 4 (k_panel), 4 (bytes)]
+            w = encoded[expert].view(n // 32, 4, 2, 4, k_bytes // 32, 2, 4, 4)
+            packed[expert].copy_(
+                w.permute(4, 0, 6, 1, 3, 2, 5, 7)
+                .contiguous()
+                .view(k_bytes // 32, n // 32, 4, 16, 2, 8)
+            )
+    return packed
+
+
 def pack_fp8_weight_pair32_v2(weight_enk: torch.Tensor) -> torch.Tensor:
     """Pack [E, N, K] weights for the gfx938 FP8 pair32 v2 kernels."""
     weight = _check_pair32_weight(weight_enk)

@@ -20,6 +20,10 @@ int main() {
     using namespace deep_gemm::mega;
 
     const std::vector<KernelDescriptor> specs = {
+        // WFP4A8 Decode
+        Wfp4a8DecodeTileSpec<16, 64, 64, 2, 6>::kDesc,
+        Wfp4a8DecodeTileSpec<16, 256, 256, 4, 4>::kDesc,
+        Wfp4a8DecodeTileSpec<64, 256, 256, 8, 2>::kDesc,
         // W8A8 FP8 Decode
         W8a8DecodeTileSpec<16, 128, 256, 4, 3, true,  true>::kDesc,
         W8a8DecodeTileSpec<16, 128, 256, 4, 3, false, false>::kDesc,

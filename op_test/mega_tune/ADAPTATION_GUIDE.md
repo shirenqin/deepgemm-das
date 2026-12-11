@@ -30,7 +30,7 @@
 
 ### 1.2 为候选核写一个包装结构并登记
 
-建议新建一个独立的 `.cu` 文件放到 `csrc/megamoe/inst/` 下面（比如 `inst_wfp4a8_decode.cu` 或 `inst_w8a8_v41.cu`），这样编译时可以多核并行，改一个模型不会把整个 `mega_moe.cu` 全重编。
+WFP4A8 decode 的绑定和启动入口在 `csrc/megamoe/mega_moe_wfp4a8.cu`，模板包装、实例化和登记在 `csrc/megamoe/inst/inst_wfp4a8_decode.cu`。两份源码各自由 hipify 生成对应的 `.hip` 编译产物。
 
 每个候选核需要给注册表提供最多 4 个小函数：
 1. **`query_hw_attrs`（必填）**：查一下这个核占多少寄存器、有没有寄存器溢出（spill）、每个 CU 最多能同时驻留几个块，以及默认启动时的 `grid_size` / `num_dispatch_ctas`。

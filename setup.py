@@ -835,7 +835,7 @@ def torch_version_over110():
     version=torch.__version__.split('.')
     return int(version[0])*100+int(version[1])>110
 
-def _get_megamoe_extension():
+def _get_megamoe_extension(target_archs):
     """HCU gfx938 MegaMoE (deepgemm.mega._C) — AOT unified LL/HT kernel.
 
     Build-selection env vars (all optional):
@@ -852,6 +852,7 @@ def _get_megamoe_extension():
       DG_MEGA_W16_REGOPT=<mask>                      W16 register-pressure test
       DG_MEGA_BUILD_W4A8=0                           skip the W4A8 fused kernel
                                                    (V4.1 5120/2304, BM=64)
+      DG_MEGA_BUILD_WFP4A8=0                         skip WFP4A8 decode
       DG_BUILD_ONLY_MEGAMOE=1                        build only deepgemm.mega._C
       DG_MEGA_BUILD_MODE=tune_full|release_pruned    select the AOT tactic whitelist
       DG_W4A8_PRODUCTION_OPT=0                       baseline W4A8 profile
@@ -939,6 +940,14 @@ def _get_megamoe_extension():
     else:
         print('[setup] MegaMoE W4A8 fused kernel skipped')
 
+    if 'gfx938' in target_archs and os.environ.get('DG_MEGA_BUILD_WFP4A8', '1') != '0':
+        mega_sources.extend([
+            os.path.join('csrc', 'megamoe', 'mega_moe_wfp4a8.cu'),
+            os.path.join('csrc', 'megamoe', 'inst', 'inst_wfp4a8_decode.cu'),
+        ])
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGA_MEGAMOE_WFP4A8=1')
+
     root = Path(__file__).resolve().parent
     include_dirs = [str(root / 'csrc/megamoe'), str(root / 'csrc/megamoe/kernels')]
     build_mode = os.environ.get('DG_MEGA_BUILD_MODE', 'tune_full').strip().lower()
@@ -968,7 +977,7 @@ def get_extensions():
         targets = _resolve_rocm_archs()
         if not any(arch in targets for arch in ('gfx936', 'gfx938')):
             raise RuntimeError('DG_BUILD_ONLY_MEGAMOE requires gfx936 or gfx938')
-        return [_get_megamoe_extension()]
+        return [_get_megamoe_extension(targets)]
     extensions = []
     include_dirs = []
     library_dirs = []
@@ -1040,7 +1049,7 @@ def get_extensions():
     # SymmBuffer creation raises a not-supported error).
     # BMZ-w4a8: also build for gfx936 (BW200, 80 CU) — the new dev box.
     if "gfx938" in target_archs or "gfx936" in target_archs:
-        extensions.append(_get_megamoe_extension())
+        extensions.append(_get_megamoe_extension(target_archs))
     else:
         print(
             f'DeepGEMM MegaMoE skipped: unsupported archs {target_archs} '

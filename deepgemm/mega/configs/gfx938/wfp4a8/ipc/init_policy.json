@@ -1,0 +1,30 @@
+{
+  "meta": {
+    "arch": "gfx938",
+    "quant_mode": "wfp4a8",
+    "transport": "ipc"
+  },
+  "shape_policies": {
+    "TK6_H5120_IH2304": {
+      "rules": [
+        {
+          "max_tokens_per_rank": 256,
+          "weight_layout": "fp4_pair32_gupair_fast5",
+          "buffer_layout": "decode_phased",
+          "scale_mode": "channelwise_fp32_x64_l1_gupair",
+          "tested_tokens_per_rank": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            64,
+            128,
+            256
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -43,14 +43,15 @@ enum class DType : uint8_t {
 enum class WeightLayout : uint8_t {
     W6_INTERLEAVE8   = 0,  // [E, K/64, N/16, 4, 16, 16], gate/up 8-col interleave (W8A8 Unified)
     FP8_PAIR32_SEP   = 1,  // [E, K/64, N/32, 2, 4, 16, 16], gate/up separated (FP8 Decode)
-    FP4_PAIR32_SEP   = 2,  // [E, K/64, N/32, 4, 16, 2, 8],  gate/up separated (WFP4A8 Decode)
+    FP4_PAIR32_GUPAIR_FAST5 = 2,  // 7D FAST5 weights, paired Gate16/Up16 for L1
     HIPC_N32_TILE256 = 3,  // [E, N, K/2], per-512 [gate256|up256] (W4A8 default)
     HIPC_N32_PLAIN   = 4,  // [E, N, K/2], gate/up separated (W4A8 Small-BM baseline)
 };
 
 enum class ScaleMode : uint8_t {
-    CHANNELWISE_FP32       = 0,  // W8A8 / WFP4A8
+    CHANNELWISE_FP32       = 0,  // W8A8
     CHANNELWISE_FP32_DIV16 = 1,  // W4A8 (Python passes cached sf / 16)
+    CHANNELWISE_FP32_X64_L1_GUPAIR = 2,  // WFP4A8 FAST5 compensation and paired L1 channels
 };
 
 enum class BufferLayout : uint8_t {
@@ -75,7 +76,7 @@ inline const char* to_string(WeightLayout wl) noexcept {
     switch (wl) {
         case WeightLayout::W6_INTERLEAVE8:   return "w6_interleave8";
         case WeightLayout::FP8_PAIR32_SEP:   return "fp8_pair32_sep";
-        case WeightLayout::FP4_PAIR32_SEP:   return "fp4_pair32_sep";
+        case WeightLayout::FP4_PAIR32_GUPAIR_FAST5:   return "fp4_pair32_gupair_fast5";
         case WeightLayout::HIPC_N32_TILE256: return "hipc_n32_tile256";
         case WeightLayout::HIPC_N32_PLAIN:   return "hipc_n32_plain";
     }
@@ -86,6 +87,7 @@ inline const char* to_string(ScaleMode sm) noexcept {
     switch (sm) {
         case ScaleMode::CHANNELWISE_FP32:       return "channelwise_fp32";
         case ScaleMode::CHANNELWISE_FP32_DIV16: return "channelwise_fp32_div16";
+        case ScaleMode::CHANNELWISE_FP32_X64_L1_GUPAIR: return "channelwise_fp32_x64_l1_gupair";
     }
     return "unknown";
 }
@@ -112,7 +114,7 @@ inline DType parse_dtype(std::string_view s) {
 inline WeightLayout parse_weight_layout(std::string_view s) {
     if (s == "w6_interleave8")   return WeightLayout::W6_INTERLEAVE8;
     if (s == "fp8_pair32_sep")   return WeightLayout::FP8_PAIR32_SEP;
-    if (s == "fp4_pair32_sep")   return WeightLayout::FP4_PAIR32_SEP;
+    if (s == "fp4_pair32_gupair_fast5")   return WeightLayout::FP4_PAIR32_GUPAIR_FAST5;
     if (s == "hipc_n32_tile256") return WeightLayout::HIPC_N32_TILE256;
     if (s == "hipc_n32_plain")   return WeightLayout::HIPC_N32_PLAIN;
     throw std::invalid_argument("Unknown MegaMoE WeightLayout: " + std::string(s));
@@ -121,6 +123,7 @@ inline WeightLayout parse_weight_layout(std::string_view s) {
 inline ScaleMode parse_scale_mode(std::string_view s) {
     if (s == "channelwise_fp32")       return ScaleMode::CHANNELWISE_FP32;
     if (s == "channelwise_fp32_div16") return ScaleMode::CHANNELWISE_FP32_DIV16;
+    if (s == "channelwise_fp32_x64_l1_gupair") return ScaleMode::CHANNELWISE_FP32_X64_L1_GUPAIR;
     throw std::invalid_argument("Unknown MegaMoE ScaleMode: " + std::string(s));
 }
 
@@ -147,6 +150,19 @@ struct QuantContract {
     static constexpr BufferLayout kBLayout = kBLayout_;
 };
 
+// Convenience contract alias for WFP4A8 Decode.
+using Wfp4a8DecodeContract = QuantContract<
+    DType::FP8_E4M3,
+    DType::FP4_E2M1_PACKED,
+    WeightLayout::FP4_PAIR32_GUPAIR_FAST5,
+    ScaleMode::CHANNELWISE_FP32_X64_L1_GUPAIR,
+    BufferLayout::DECODE_PHASED>;
+
+namespace wfp4a8 {
+constexpr uint32_t kWfp4a8DecodeMaxRanks = 8;
+constexpr uint32_t kWfp4a8DecodeMaxExpertsPerRank = 128;
+}  // namespace wfp4a8
+
 // ---------------------------------------------------------------------------
 // Layer 1: Flat ProblemSpec (kEPR=0, kNR=0 => topology-agnostic generic kernel)
 // ---------------------------------------------------------------------------
@@ -171,11 +187,12 @@ struct ProblemSpec {
 //       <schedule>.m<BM>k<BK>_n<L1BN>x<L2BN>_w<WARPS>_s<STAGES>_c<OCC>[_pin<P>][_g<QG>][_<TAIL>][_<TRAITS>]
 // ---------------------------------------------------------------------------
 enum class ExecSchedule : uint8_t {
-    DECODE_PHASED = 0,  // Whole-grid phase barrier + source-driven scatter (FP8/WFP4A8 Decode)
+    DECODE_PHASED = 0,  // Whole-grid phase barrier + source-driven scatter (W8A8 Decode)
     SPLIT_LL      = 1,  // Persistent warp-specialized pull/math, rowwise L2 quant (W8A8 Unified LL)
     SPLIT_HT      = 2,  // Persistent warp-specialized pull/math, groupwise L2 quant (W8A8 Unified HT)
     W4A8_SMEM     = 3,  // W4A8 small-BM smem L2 staging, rowwise quant
     W4A8_LOCAL    = 4,  // W4A8 high-occupancy local-buffer L2 tile + park staging, groupwise quant
+    WFP4A8_DECODE = 5,  // Source-driven dispatch and dynamic L1/quant/L2 pipeline
 };
 
 enum class L1TailMode : uint8_t {
@@ -198,6 +215,7 @@ inline const char* to_string(ExecSchedule sched) noexcept {
         case ExecSchedule::SPLIT_HT:      return "split_ht";
         case ExecSchedule::W4A8_SMEM:     return "w4a8_smem";
         case ExecSchedule::W4A8_LOCAL:    return "w4a8_local";
+        case ExecSchedule::WFP4A8_DECODE: return "wfp4a8_decode";
     }
     return "unknown";
 }
@@ -208,6 +226,7 @@ inline ExecSchedule parse_exec_schedule(std::string_view s) {
     if (s == "split_ht")      return ExecSchedule::SPLIT_HT;
     if (s == "w4a8_smem")     return ExecSchedule::W4A8_SMEM;
     if (s == "w4a8_local")    return ExecSchedule::W4A8_LOCAL;
+    if (s == "wfp4a8_decode") return ExecSchedule::WFP4A8_DECODE;
     throw std::invalid_argument("Unknown MegaMoE ExecSchedule: " + std::string(s));
 }
 
@@ -320,6 +339,25 @@ struct BaseGemmTileSpec : TileSpecTag {
                   "Tile N must align to 16-col MFMA fragment");
     static_assert(kCTAsPerCU >= 1 && kCTAsPerCU <= 8,
                   "Invalid CTAsPerCU");
+};
+
+// WFP4A8 Decode: directly inherits BaseGemmTileSpec & exports canonical kDesc/kSpecHash.
+template <uint32_t kBM_, uint32_t kL1BN_, uint32_t kL2BN_,
+          uint32_t kTW_ = 4, uint32_t kCTAs_ = 3>
+struct Wfp4a8DecodeTileSpec : BaseGemmTileSpec<kBM_, 128, kL1BN_, kL2BN_, kTW_, 2, kCTAs_> {
+    static constexpr KernelDescriptor kDesc{
+        ExecSchedule::WFP4A8_DECODE,
+        static_cast<uint16_t>(kBM_), 128,
+        static_cast<uint16_t>(kL1BN_), static_cast<uint16_t>(kL2BN_),
+        static_cast<uint8_t>(kTW_), static_cast<uint8_t>(kTW_), static_cast<uint8_t>(kTW_),
+        2, 2,
+        static_cast<uint8_t>(kCTAs_),
+        0,
+        0,
+        L1TailMode::STANDARD,
+        kTraitNone,
+    };
+    static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
 };
 
 // W8A8 FP8 Decode subclass.

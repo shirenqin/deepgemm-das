@@ -22,9 +22,10 @@ import warnings
 @dataclass(frozen=True)
 class InitContract:
     quant_mode: str        # "w8a8_fp8" | "w8a8_int8" | "w4a8" | "wfp4a8"
-    weight_layout: str     # "w6_interleave8" | "fp8_pair32_sep" | "fp4_pair32_sep" | "hipc_n32_tile256" | "hipc_n32_plain"
+    weight_layout: str     # "w6_interleave8" | "fp8_pair32_sep" | "fp4_pair32_gupair_fast5" | "hipc_n32_tile256" | "hipc_n32_plain"
     buffer_layout: str     # "unified_full" | "unified_ring" | "decode_phased" | "w4a8_local_tile"
     transport: str         # "ipc" | "fabric"
+    scale_mode: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -402,6 +403,8 @@ class MegaMoeDispatcher:
                 if meta.get("weight_layout") and meta["weight_layout"] != c.weight_layout:
                     continue
                 if meta.get("buffer_layout") and meta["buffer_layout"] != c.buffer_layout:
+                    continue
+                if c.scale_mode and meta.get("scale_mode") and meta["scale_mode"] != c.scale_mode:
                     continue
                 empty_policy = str(meta.get("empty_rank_policy", "capacity_expected"))
                 raw_buckets = data.get("buckets", {})

@@ -23,6 +23,10 @@ import warnings
 
 from .dispatcher import InitContract
 
+WFP4A8_DECODE_WEIGHT_LAYOUT = "fp4_pair32_gupair_fast5"
+WFP4A8_DECODE_SCALE_MODE = "channelwise_fp32_x64_l1_gupair"
+WFP4A8_DECODE_MAX_TOKENS = 256
+
 
 def _default_contract(
     quant_mode: str,
@@ -30,11 +34,17 @@ def _default_contract(
     num_max_tokens_per_rank: int = 0,
 ) -> InitContract:
     if quant_mode == "wfp4a8":
+        if num_max_tokens_per_rank > WFP4A8_DECODE_MAX_TOKENS:
+            raise ValueError(
+                f"No WFP4A8 init policy for capacity={num_max_tokens_per_rank}; "
+                f"decode covers up to {WFP4A8_DECODE_MAX_TOKENS} tokens per rank"
+            )
         return InitContract(
             quant_mode="wfp4a8",
-            weight_layout="fp4_pair32_sep",
+            weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
             buffer_layout="decode_phased",
             transport=transport,
+            scale_mode=WFP4A8_DECODE_SCALE_MODE,
         )
     if quant_mode == "w4a8":
         return InitContract(
@@ -108,7 +118,7 @@ def _lookup_policy_file(
     hidden: int,
     intermediate_hidden: int,
     num_max_tokens_per_rank: int,
-) -> Optional[Tuple[str, str]]:
+) -> Optional[Tuple[str, str, Optional[str]]]:
     if not arch:
         return None
     base = config_root / arch / quant_mode / transport
@@ -142,7 +152,8 @@ def _lookup_policy_file(
                     wl = str(rule.get("weight_layout", "")).strip()
                     bl = str(rule.get("buffer_layout", "")).strip()
                     if wl and bl:
-                        return wl, bl
+                        scale_mode = rule.get("scale_mode")
+                        return wl, bl, str(scale_mode).strip() if scale_mode else None
         except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             warnings.warn(
                 f"[MegaMoE Policy] Ignoring unreadable/corrupted init policy {path}: {exc}",
@@ -179,12 +190,15 @@ def resolve_init_contract(
         num_topk, hidden, intermediate_hidden, num_max_tokens_per_rank,
     )
     if pol is not None:
-        wl, bl = pol
+        wl, bl, scale_mode = pol
+        if scale_mode is None and quant_mode == "wfp4a8" and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
+            scale_mode = WFP4A8_DECODE_SCALE_MODE
         return InitContract(
             quant_mode=quant_mode,
             weight_layout=wl,
             buffer_layout=bl,
             transport=transport,
+            scale_mode=scale_mode,
         )
 
     return _default_contract(quant_mode, transport, num_max_tokens_per_rank)

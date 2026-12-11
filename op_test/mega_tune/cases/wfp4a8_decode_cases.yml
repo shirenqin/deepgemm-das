@@ -1,0 +1,23 @@
+# Offline tuning cases for WFP4A8 Decode Phased (DeepSeek V4.1)
+# Baseline is dynamically measured per token bucket via __cpp_heuristic__ (kernel_handle=-1).
+quant_mode: wfp4a8
+weight_layout: fp4_pair32_gupair_fast5
+buffer_layout: decode_phased
+transport: ipc
+
+cases:
+  - name: v41_ep8_decode
+    num_experts: 384
+    num_ranks: 8
+    num_topk: 6
+    hidden: 5120
+    intermediate_hidden: 2304
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+
+  - name: v41_ep4_decode
+    num_experts: 384
+    num_ranks: 4
+    num_topk: 6
+    hidden: 5120
+    intermediate_hidden: 2304
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]

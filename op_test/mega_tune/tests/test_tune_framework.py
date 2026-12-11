@@ -74,7 +74,7 @@ except ImportError:
 
 CONTRACT_WFP4A8 = InitContract(
     quant_mode="wfp4a8",
-    weight_layout="fp4_pair32_sep",
+    weight_layout="fp4_pair32_gupair_fast5",
     buffer_layout="decode_phased",
     transport="ipc",
 )
@@ -85,20 +85,20 @@ E, EP, TK, H, IH = 384, 8, 6, 5120, 2304
 
 def _mock_metas():
     return {
-        "decode_phased.m16k128_n128x128_w4_s2_c4": {
-            "handle": 0, "schedule": "decode_phased", "bm": 16, "bk": 128,
+        "wfp4a8_decode.m16k128_n128x128_w4_s2_c4": {
+            "handle": 0, "schedule": "wfp4a8_decode", "bm": 16, "bk": 128,
             "l1_bn": 128, "l2_bn": 128, "ctas_per_cu": 4, "supported_ndisp": [],
-            "spec": {"schedule": "decode_phased", "bm": 16, "l1_bn": 128, "l2_bn": 128, "ctas_per_cu": 4},
+            "spec": {"schedule": "wfp4a8_decode", "bm": 16, "l1_bn": 128, "l2_bn": 128, "ctas_per_cu": 4},
         },
-        "decode_phased.m16k128_n128x256_w4_s2_c4": {
-            "handle": 1, "schedule": "decode_phased", "bm": 16, "bk": 128,
+        "wfp4a8_decode.m16k128_n128x256_w4_s2_c4": {
+            "handle": 1, "schedule": "wfp4a8_decode", "bm": 16, "bk": 128,
             "l1_bn": 128, "l2_bn": 256, "ctas_per_cu": 4, "supported_ndisp": [],
-            "spec": {"schedule": "decode_phased", "bm": 16, "l1_bn": 128, "l2_bn": 256, "ctas_per_cu": 4},
+            "spec": {"schedule": "wfp4a8_decode", "bm": 16, "l1_bn": 128, "l2_bn": 256, "ctas_per_cu": 4},
         },
-        "decode_phased.m16k128_n256x256_w4_s2_c4": {
-            "handle": 2, "schedule": "decode_phased", "bm": 16, "bk": 128,
+        "wfp4a8_decode.m16k128_n256x256_w4_s2_c4": {
+            "handle": 2, "schedule": "wfp4a8_decode", "bm": 16, "bk": 128,
             "l1_bn": 256, "l2_bn": 256, "ctas_per_cu": 4, "supported_ndisp": [],
-            "spec": {"schedule": "decode_phased", "bm": 16, "l1_bn": 256, "l2_bn": 256, "ctas_per_cu": 4},
+            "spec": {"schedule": "wfp4a8_decode", "bm": 16, "l1_bn": 256, "l2_bn": 256, "ctas_per_cu": 4},
         },
     }
 
@@ -112,7 +112,7 @@ def _make_row(tokens, kid, score_ms, skew_ms=None, stage=1, status="OK", launch_
         "num_cus": NUM_CUS,
         "quant_mode": "wfp4a8",
         "transport": "ipc",
-        "weight_layout": "fp4_pair32_sep",
+        "weight_layout": "fp4_pair32_gupair_fast5",
         "buffer_layout": "decode_phased",
         "num_experts": E,
         "num_ranks": EP,
@@ -157,6 +157,41 @@ class TestTuneFramework(unittest.TestCase):
             "DG_MEGA_DISABLE_RING", "MEGAMOE_W8A8_DECODE_OPT_ENABLE",
         ):
             os.environ.pop(key, None)
+
+    def test_wfp4a8_init_policy(self):
+        policy_args = dict(
+            quant_mode="wfp4a8", transport="ipc", arch=ARCH, num_cus=NUM_CUS,
+            num_topk=TK, hidden=H, intermediate_hidden=IH,
+        )
+        config_root = REPO_ROOT / "deepgemm" / "mega" / "configs"
+        policy_file = config_root / ARCH / "wfp4a8" / "ipc" / "init_policy.json"
+        data = json.loads(policy_file.read_text(encoding="utf-8"))
+        rules = data["shape_policies"][f"TK{TK}_H{H}_IH{IH}"]["rules"]
+        tested_tokens = rules[0]["tested_tokens_per_rank"]
+        self.assertEqual(tested_tokens, [1, 2, 4, 8, 16, 32, 64, 128, 256])
+        for cap in tested_tokens:
+            contract = resolve_init_contract(**policy_args, num_max_tokens_per_rank=cap)
+            self.assertEqual(contract.weight_layout, "fp4_pair32_gupair_fast5")
+            self.assertEqual(contract.buffer_layout, "decode_phased")
+            self.assertEqual(contract.scale_mode, "channelwise_fp32_x64_l1_gupair")
+        with self.assertRaisesRegex(ValueError, "No WFP4A8 init policy"):
+            resolve_init_contract(**policy_args, num_max_tokens_per_rank=257)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / policy_file.relative_to(config_root)
+            path.parent.mkdir(parents=True)
+            rules.append({
+                "max_tokens_per_rank": None, "weight_layout": "prefill_test_layout",
+                "buffer_layout": "unified_full", "scale_mode": "prefill_test_scale",
+            })
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(
+                resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=256).buffer_layout,
+                "decode_phased",
+            )
+            prefill = resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=512)
+            self.assertEqual(prefill.weight_layout, "prefill_test_layout")
+            self.assertEqual(prefill.scale_mode, "prefill_test_scale")
 
     def test_empty_registry_ignores_tune_overrides(self):
         with patch.dict(os.environ, DG_MEGA_TACTIC="unregistered", DG_MEGA_CONFIG="invalid.json"):
@@ -215,8 +250,8 @@ class TestTuneFramework(unittest.TestCase):
             class DummyTensor:
                 pass
             t = DummyTensor()
-            stamp_weight_layout(t, "fp4_pair32_sep")
-            verify_weight_layout(t, "fp4_pair32_sep")
+            stamp_weight_layout(t, "fp4_pair32_gupair_fast5")
+            verify_weight_layout(t, "fp4_pair32_gupair_fast5")
             with self.assertRaises(RuntimeError):
                 verify_weight_layout(t, "w6_interleave8")
 
@@ -248,7 +283,7 @@ class TestTuneFramework(unittest.TestCase):
             aggregate_csv(csv_path, cfg_root, report_path=rep_path, git_sha="testsha")
 
             exact_path = (
-                cfg_root / ARCH / "wfp4a8" / "ipc" / "fp4_pair32_sep"
+                cfg_root / ARCH / "wfp4a8" / "ipc" / "fp4_pair32_gupair_fast5"
                 / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}_CU{NUM_CUS}.json"
             )
             buckets = json.loads(exact_path.read_text(encoding="utf-8"))["buckets"]
@@ -277,7 +312,7 @@ class TestTuneFramework(unittest.TestCase):
             k_wide = "split_ht.m128k64_n1024x768_w16m16x12_s2_c1_g512"
             k_mid = "split_ht.m128k64_n768x512_w12m12x8_s2_c1_g384"
             k_gen = "split_ht.m64k64_n512x512_w12m8x8_s2_c1_g256"
-            k_dec = "decode_phased.m16k128_n128x256_w4_s2_c3_pf"
+            k_dec = "wfp4a8_decode.m16k128_n128x256_w4_s2_c3_pf"
             rows = [
                 # Contract A (decode_phased) wins at T=32
                 _make_row(32, "__cpp_heuristic__", 0.50, quant_mode="w8a8_fp8", weight_layout="fp8_pair32_sep", buffer_layout="decode_phased"),
@@ -321,14 +356,14 @@ class TestTuneFramework(unittest.TestCase):
         k0, k1, _ = sorted(metas.keys())
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
-            out_dir = td / ARCH / "wfp4a8" / "ipc" / "fp4_pair32_sep"
+            out_dir = td / ARCH / "wfp4a8" / "ipc" / "fp4_pair32_gupair_fast5"
             out_dir.mkdir(parents=True, exist_ok=True)
             exact_path = out_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}_CU{NUM_CUS}.json"
             shape_path = out_dir / f"TK{TK}_H{H}_IH{IH}_CU{NUM_CUS}.json"
 
             exact_path.write_text(json.dumps({
                 "schema_version": 2,
-                "meta": {"weight_layout": "fp4_pair32_sep", "buffer_layout": "decode_phased"},
+                "meta": {"weight_layout": "fp4_pair32_gupair_fast5", "buffer_layout": "decode_phased"},
                 "buckets": {
                     "0.5": {
                         "kernel_id": k0,
@@ -356,7 +391,7 @@ class TestTuneFramework(unittest.TestCase):
             exact_path.write_text("{corrupted", encoding="utf-8")
             shape_path.write_text(json.dumps({
                 "schema_version": 2,
-                "meta": {"weight_layout": "fp4_pair32_sep", "buffer_layout": "decode_phased"},
+                "meta": {"weight_layout": "fp4_pair32_gupair_fast5", "buffer_layout": "decode_phased"},
                 "buckets": {"0.5": {"kernel_id": k1, "launch": {}}},
             }), encoding="utf-8")
             with warnings.catch_warnings(record=True) as wlist:
@@ -373,7 +408,7 @@ class TestTuneFramework(unittest.TestCase):
             # Mismatched arch / quant_mode / bucket_key in Exact table -> ignored with warning
             exact_path.write_text(json.dumps({
                 "schema_version": 2,
-                "meta": {"arch": "gfx936", "quant_mode": "wfp4a8", "weight_layout": "fp4_pair32_sep", "buffer_layout": "decode_phased"},
+                "meta": {"arch": "gfx936", "quant_mode": "wfp4a8", "weight_layout": "fp4_pair32_gupair_fast5", "buffer_layout": "decode_phased"},
                 "buckets": {"0.5": {"kernel_id": k0, "launch": {}}},
             }), encoding="utf-8")
             with warnings.catch_warnings(record=True) as wlist2:
@@ -427,7 +462,7 @@ class TestTuneFramework(unittest.TestCase):
 
             good_ctx = {
                 "arch": ARCH, "num_cus": NUM_CUS, "quant_mode": "wfp4a8", "transport": "ipc",
-                "weight_layout": "fp4_pair32_sep", "buffer_layout": "decode_phased",
+                "weight_layout": "fp4_pair32_gupair_fast5", "buffer_layout": "decode_phased",
                 "num_experts": E, "num_ranks": EP, "num_topk": TK, "hidden": H, "intermediate_hidden": IH,
             }
             done_ok, _, _ = _load_resume_state(csv_path, expected_ctx=good_ctx)
@@ -447,6 +482,16 @@ class TestTuneFramework(unittest.TestCase):
             self.assertEqual(_C.list_mega_moe_kernels(
                 act, weight, layout, buffer, TK, H, IH, E // EP, EP, NUM_CUS,
             ), {})
+        if hasattr(_C, "wfp4a8_mega_moe"):
+            candidates = _C.list_mega_moe_kernels(
+                "fp8_e4m3", "fp4_e2m1_packed", "fp4_pair32_gupair_fast5", "decode_phased",
+                TK, H, IH, E // EP, EP, NUM_CUS,
+            )
+            self.assertIn(_cg_mod.BUILTIN_SAFE_FALLBACK_IDS[0], candidates)
+            for kid, meta in candidates.items():
+                self.assertTrue(kid.startswith("wfp4a8_decode."))
+                self.assertEqual(meta["scale_mode"], "channelwise_fp32_x64_l1_gupair")
+                self.assertEqual(meta["spec_hash"], _cg_mod.hash_kernel_id(kid))
         for kid in _mock_metas():
             desc = _C.parse_mega_moe_kernel_id(kid)
             self.assertEqual(desc["canonical_id"], kid)
@@ -455,10 +500,10 @@ class TestTuneFramework(unittest.TestCase):
     def test_aot_whitelist_codegen(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
-            cfg_dir = td / "configs" / ARCH / "wfp4a8" / "ipc" / "fp4_pair32_sep"
+            cfg_dir = td / "configs" / ARCH / "wfp4a8" / "ipc" / "fp4_pair32_gupair_fast5"
             cfg_dir.mkdir(parents=True, exist_ok=True)
-            k_sel = "decode_phased.m16k128_n128x128_w4_s2_c4"
-            k_fb = "decode_phased.m16k128_n128x256_w4_s2_c4"
+            k_sel = "wfp4a8_decode.m16k128_n128x128_w4_s2_c4"
+            k_fb = "wfp4a8_decode.m16k128_n128x256_w4_s2_c4"
             (cfg_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}_CU{NUM_CUS}.json").write_text(json.dumps({
                 "schema_version": 2,
                 "meta": {"num_cus": NUM_CUS, "shape": {"num_topk": TK, "hidden": H, "intermediate_hidden": IH}},
@@ -468,8 +513,9 @@ class TestTuneFramework(unittest.TestCase):
                 },
             }), encoding="utf-8")
             out_h = td / "generated_mega_aot_whitelist.h"
-            self.assertEqual(_cg_mod.generate_aot_whitelist(td / "empty", out_h), 0)
-            k_safe = "decode_phased.m16k128_n256x256_w4_s2_c4"
+            self.assertEqual(_cg_mod.generate_aot_whitelist(td / "empty", out_h, extra_fallback_ids=()), 0)
+            self.assertEqual(_cg_mod.generate_aot_whitelist(td / "empty", out_h), 1)
+            k_safe = "wfp4a8_decode.m16k128_n256x256_w4_s2_c4"
             n = _cg_mod.generate_aot_whitelist(td / "configs", out_h, extra_fallback_ids=(k_safe,))
             self.assertEqual(n, 5)
             text = out_h.read_text(encoding="utf-8")

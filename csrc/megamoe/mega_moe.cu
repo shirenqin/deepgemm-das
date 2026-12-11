@@ -408,7 +408,7 @@ get_symm_buffer_size_for_mega_moe(
     int num_max_tokens_per_rank, int num_topk,
     int hidden, int intermediate_hidden,
     bool use_fp8_dispatch, const std::string& activation,
-    bool decode = false) {
+    bool decode = false, bool force_full_pool = false) {
     TORCH_CHECK(num_experts % num_ranks == 0, "num_experts must be divisible by num_ranks");
     TORCH_CHECK(use_fp8_dispatch, "Only FP8 dispatch is supported");
     TORCH_CHECK(activation == "swiglu", "Only swiglu activation is supported");
@@ -422,14 +422,12 @@ get_symm_buffer_size_for_mega_moe(
     const auto ipc_bytes = get_total_ipc_buffer_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden);
-    // decode = true only appends the two decode-only fields at the tail of the
-    // local region; every offset the unified LL/HT kernels use is unchanged.
+    const bool use_ring = !force_full_pool && l1_ring_enabled_for_shape(
+        hidden, intermediate_hidden, num_max_tokens_per_rank);
     const auto local_bytes = get_local_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden, num_sms,
-        l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                  num_max_tokens_per_rank),
-        decode);
+        use_ring, decode);
 
     // Slice function (returns tensors that view into ipc_buffer + local_buffer)
     auto slice_fn = pybind11::cpp_function([=](const torch::Tensor& ipc_buffer,
@@ -440,9 +438,7 @@ get_symm_buffer_size_for_mega_moe(
         auto slices = slice_sym_buffers(workspace_base, local_base, num_ranks, num_experts,
                                          num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_sms,
-                                         l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                                                   num_max_tokens_per_rank),
-                                         decode);
+                                         use_ring, decode);
 
         auto device = ipc_buffer.device();
         auto fp8_opts = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
@@ -2205,10 +2201,20 @@ void register_w4a8_bindings(pybind11::module& m);
 }
 #endif
 
+#if DG_MEGA_MEGAMOE_WFP4A8
+namespace deep_gemm::mega::wfp4a8 {
+void register_wfp4a8_bindings(pybind11::module& m);
+}
+#endif
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using namespace deep_gemm::mega::hcu;
 
     deep_gemm::mega::register_core_bindings(m);
+
+#if DG_MEGA_MEGAMOE_WFP4A8
+    deep_gemm::mega::wfp4a8::register_wfp4a8_bindings(m);
+#endif
 
 #if DG_MEGA_MEGAMOE_W4A8
     deep_gemm::mega::w4a8::register_w4a8_bindings(m);
@@ -2220,7 +2226,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_topk"),
           pybind11::arg("hidden"), pybind11::arg("intermediate_hidden"),
           pybind11::arg("use_fp8_dispatch"), pybind11::arg("activation"),
-          pybind11::arg("decode") = false);
+          pybind11::arg("decode") = false, pybind11::arg("force_full_pool") = false);
     m.def("get_mega_moe_hip_build_config", &get_mega_moe_hip_build_config);
 
     m.def("allocate_hip_ipc_buffer", &allocate_hip_ipc_buffer,

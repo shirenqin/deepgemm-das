@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "meta": {
+    "arch": "gfx938",
+    "num_cus": 72,
+    "quant_mode": "wfp4a8",
+    "transport": "ipc",
+    "weight_layout": "fp4_pair32_gupair_fast5",
+    "buffer_layout": "decode_phased",
+    "bucket_key": "expected_tokens_per_expert",
+    "empty_rank_policy": "capacity_expected",
+    "git_sha": "c2719d0",
+    "tuned_at": "2026-12-10T11:10:18Z",
+    "shape": {
+      "num_experts": 384,
+      "num_ranks": 8,
+      "num_topk": 6,
+      "hidden": 5120,
+      "intermediate_hidden": 2304
+    },
+    "scale_mode": "channelwise_fp32_x64_l1_gupair"
+  },
+  "buckets": {
+    "0.125": {
+      "kernel_id": "",
+      "launch": {},
+      "mode": "cpp_fallback"
+    },
+    "0.25": {
+      "kernel_id": "wfp4a8_decode.m16k128_n64x64_w2_s2_c6",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
+          "launch": {}
+        }
+      ]
+    },
+    "0.5": {
+      "kernel_id": "wfp4a8_decode.m32k128_n128x128_w4_s2_c4",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n64x128_w2_s2_c6",
+          "launch": {}
+        }
+      ]
+    },
+    "1.0": {
+      "kernel_id": "wfp4a8_decode.m32k128_n128x128_w4_s2_c4",
+      "launch": {}
+    },
+    "2.0": {
+      "kernel_id": "",
+      "launch": {},
+      "mode": "cpp_fallback"
+    },
+    "4.0": {
+      "kernel_id": "wfp4a8_decode.m32k128_n128x128_w4_s2_c4",
+      "launch": {}
+    },
+    "8.0": {
+      "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
+      "launch": {}
+    },
+    "16.0": {
+      "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
+          "launch": {}
+        }
+      ]
+    },
+    "32.0": {
+      "kernel_id": "wfp4a8_decode.m64k128_n256x256_w8_s2_c2",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
+          "launch": {}
+        }
+      ]
+    }
+  }
+}

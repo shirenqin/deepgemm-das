@@ -23,6 +23,7 @@ EXEC_SCHEDULE_MAP = {
     "split_ht": 2,
     "w4a8_smem": 3,
     "w4a8_local": 4,
+    "wfp4a8_decode": 5,
 }
 
 L1_TAIL_MAP = {
@@ -37,7 +38,7 @@ TRAIT_FUSE_COMPLETION = 1 << 1
 TRAIT_PACK_FUSED = TRAIT_PACK_SCATTER | TRAIT_FUSE_COMPLETION
 
 # Built-in C++ default fallback kernel_ids that must never be pruned away in release_pruned.
-BUILTIN_SAFE_FALLBACK_IDS: Tuple[str, ...] = ()
+BUILTIN_SAFE_FALLBACK_IDS = ("wfp4a8_decode.m16k128_n256x256_w4_s2_c4",)
 
 _KERNEL_ID_RE = re.compile(
     r"^(?P<sched>[a-z0-9_]+)\."

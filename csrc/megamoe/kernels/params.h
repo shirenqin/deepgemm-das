@@ -25,7 +25,11 @@
 // Runtime debug level — a single __managed__ variable visible from both
 // host and device. Set from DG_DBUG_LEVEL env var before kernel launch.
 #include <cstdio>
+#ifdef DG_MEGA_EXTERN_DEVICE_GLOBALS
+extern __managed__ int dg_dbug_level;
+#else
 __managed__ int dg_dbug_level = 2;
+#endif
 
 #define DG_TRACE_PRINTF(...)          do { if (dg_dbug_level >= 1) printf(__VA_ARGS__); } while(0)
 #define DG_DBUG_PRINTF(...)           do { if (dg_dbug_level >= 2) printf(__VA_ARGS__); } while(0)
@@ -67,8 +71,13 @@ __managed__ int dg_dbug_level = 2;
 // dg_hang_launch_seq is bumped once per fused-kernel launch (block0/thread0);
 // records carry it in word [7] so the watchdog can filter out stale marks
 // left over from earlier launches (the array is never re-zeroed on device).
+#ifdef DG_MEGA_EXTERN_DEVICE_GLOBALS
+extern __device__ uint32_t dg_hang_records[128 * 8];
+extern __device__ uint32_t dg_hang_launch_seq;
+#else
 __device__ uint32_t dg_hang_records[128 * 8];
 __device__ uint32_t dg_hang_launch_seq = 0;
+#endif
 
 #if DG_MEGA_HANG_PRINT || DG_MEGAMOE_DBUG
 #include <cstdio>

@@ -12,12 +12,14 @@ import argparse
 from typing import Dict, Tuple
 
 from .dispatcher import InitContract, MegaMoeDispatcher, detect_device_arch_and_cus
+from .policy import WFP4A8_DECODE_WEIGHT_LAYOUT, resolve_init_contract
 
 _DEFAULT_CONTRACTS: Dict[str, Tuple[str, str, str, str]] = {
     # quant_mode -> (act_dtype, weight_dtype, weight_layout, buffer_layout)
     "w8a8_fp8":  ("fp8_e4m3", "fp8_e4m3",        "w6_interleave8",   "unified_full"),
     "w8a8_int8": ("int8",     "int8",            "w6_interleave8",   "unified_full"),
     "w4a8":      ("int8",     "uint4_packed",    "hipc_n32_tile256", "w4a8_local_tile"),
+    "wfp4a8":    ("fp8_e4m3", "fp4_e2m1_packed", WFP4A8_DECODE_WEIGHT_LAYOUT, "decode_phased"),
 }
 
 
@@ -36,16 +38,20 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
         if args.num_cus > 0:
             num_cus = args.num_cus
 
+    tokens_list = [int(x.strip()) for x in args.tokens.split(",") if x.strip()]
+    cap = max(64, max(tokens_list)) if tokens_list else 256
     act_dt, wt_dt, def_wl, def_bl = _DEFAULT_CONTRACTS[args.mode]
+    scale_mode = None
+    if args.mode == "wfp4a8":
+        policy = resolve_init_contract(
+            quant_mode=args.mode, transport=args.transport, arch=arch, num_cus=num_cus,
+            num_topk=topk, hidden=hidden, intermediate_hidden=ih, num_max_tokens_per_rank=cap,
+        )
+        def_wl, def_bl, scale_mode = policy.weight_layout, policy.buffer_layout, policy.scale_mode
     wl = args.weight_layout or def_wl
     bl = args.buffer_layout or def_bl
 
-    contract = InitContract(
-        quant_mode=args.mode,
-        weight_layout=wl,
-        buffer_layout=bl,
-        transport=args.transport,
-    )
+    contract = InitContract(args.mode, wl, bl, args.transport, scale_mode)
     kernel_metas = _C.list_mega_moe_kernels(
         act_dt, wt_dt, wl, bl, topk, hidden, ih, epr, args.ep, num_cus
     )
@@ -81,8 +87,6 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
     else:
         print("  (no compiled kernels registered for this contract/shape)")
 
-    tokens_list = [int(x.strip()) for x in args.tokens.split(",") if x.strip()]
-    cap = max(64, max(tokens_list)) if tokens_list else 256
     dispatcher = MegaMoeDispatcher(
         arch=arch,
         num_cus=num_cus,
