@@ -2,6 +2,7 @@ import torch
 from typing import Dict, List, Optional, Sequence, Union
 import glob
 import os
+from pathlib import Path
 import shutil
 import shlex
 import subprocess
@@ -852,6 +853,7 @@ def _get_megamoe_extension():
       DG_MEGA_BUILD_W4A8=0                           skip the W4A8 fused kernel
                                                    (V4.1 5120/2304, BM=64)
       DG_BUILD_ONLY_MEGAMOE=1                        build only deepgemm.mega._C
+      DG_MEGA_BUILD_MODE=tune_full|release_pruned    select the AOT tactic whitelist
       DG_W4A8_PRODUCTION_OPT=0                       baseline W4A8 profile
       DG_W4A8_WATCHDOG=1                             enable device watchdog
       DG_W4A8_{L1,L2,RUNTIME,SCHED}_OPT               explicit build overrides
@@ -911,7 +913,10 @@ def _get_megamoe_extension():
 
     # W4A8 lives in its own translation unit (kernels/w4a8/) so the W8A8
     # kernel tree is not touched. DG_MEGA_BUILD_W4A8=0 drops it from the build.
-    mega_sources = [os.path.join('csrc', 'megamoe', 'mega_moe.cu')]
+    mega_sources = [
+        os.path.join('csrc', 'megamoe', 'mega_moe.cu'),
+        os.path.join('csrc', 'megamoe', 'core', 'mega_moe_registry.cpp'),
+    ]
     if os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0':
         # Validated BM64 production profile. -1 selects L2 by template shape:
         # V4.1 NG1=20, NG3=35; other L2 shapes keep the baseline.
@@ -934,14 +939,26 @@ def _get_megamoe_extension():
     else:
         print('[setup] MegaMoE W4A8 fused kernel skipped')
 
-    root = os.path.dirname(os.path.abspath(__file__))
+    root = Path(__file__).resolve().parent
+    include_dirs = [str(root / 'csrc/megamoe'), str(root / 'csrc/megamoe/kernels')]
+    build_mode = os.environ.get('DG_MEGA_BUILD_MODE', 'tune_full').strip().lower()
+    if build_mode == 'release_pruned':
+        from runpy import run_path
+
+        codegen = run_path(str(root / 'csrc/megamoe/codegen_aot_whitelist.py'))
+        header = root / 'build/generated_mega_aot_whitelist.h'
+        count = codegen['generate_aot_whitelist'](root / 'deepgemm/mega/configs', header)
+        include_dirs.append(str(header.parent))
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGA_AOT_PRUNED=1')
+        print(f'[setup] MegaMoE release_pruned whitelist entries: {count}')
+    elif build_mode != 'tune_full':
+        raise ValueError(f'DG_MEGA_BUILD_MODE must be tune_full or release_pruned, got {build_mode!r}')
+
     return CUDAExtension(
         name='deepgemm.mega._C',
         sources=mega_sources,
-        include_dirs=[
-            os.path.join(root, 'csrc', 'megamoe'),
-            os.path.join(root, 'csrc', 'megamoe', 'kernels'),
-        ],
+        include_dirs=include_dirs,
         extra_compile_args={'cxx': mega_cxx, 'nvcc': mega_nvcc},
     )
 
@@ -1054,7 +1071,11 @@ setup(
             "configs/*/*.json",
             "configs/*/*/*.json",
             "configs/*/*/*/*.json",
-        ]
+        ],
+        'deepgemm.mega': [
+            'configs/*/*/*/*.json',
+            'configs/*/*/*/*/*.json',
+        ],
     },
     ext_modules=get_extensions(),
     cmdclass={
