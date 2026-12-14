@@ -22,8 +22,8 @@ import warnings
 @dataclass(frozen=True)
 class InitContract:
     quant_mode: str        # "w8a8_fp8" | "w8a8_int8" | "w4a8" | "wfp4a8"
-    weight_layout: str     # "w6_interleave8" | "fp8_pair32_sep" | "fp4_pair32_gupair_fast5" | "hipc_n32_tile256" | "hipc_n32_plain"
-    buffer_layout: str     # "unified_full" | "unified_ring" | "decode_phased" | "w4a8_local_tile"
+    weight_layout: str     # Includes int4_pair32_gupair_fast3 for W4A8 decode.
+    buffer_layout: str     # unified_full/ring, decode_phased, w4a8_local_tile/decode_phased
     transport: str         # "ipc" | "fabric"
     scale_mode: Optional[str] = None
 
@@ -169,6 +169,16 @@ class MegaMoeDispatcher:
                 self.num_experts, self.num_ranks, self.num_topk,
                 self.hidden, self.intermediate_hidden,
             )
+        # A pruned build may retain a tuned FAST3 tile without the C++ default.
+        # Prefer the conservative BM16/N128x128 tile, then a registered peer.
+        self._registered_fallback = None
+        if contract.buffer_layout == "w4a8_decode_phased" and self.valid_metas:
+            kid = min(self.valid_metas, key=lambda k: (
+                abs(int(self.valid_metas[k]["bm"]) - 16),
+                abs(int(self.valid_metas[k].get("l1_bn", 128)) - 128),
+                abs(int(self.valid_metas[k].get("l2_bn", 128)) - 128), k,
+            ))
+            self._registered_fallback = self.make_tactic(kid, source="registered_fallback")
 
         if self._log_tactic and self._rank_idx == 0:
             if self._pinned_tactic is not None:
@@ -180,9 +190,11 @@ class MegaMoeDispatcher:
                 )
             else:
                 table_desc = [f"{src}:{p}" for src, p, _, _, _ in self._tables]
+                fallback = (self._registered_fallback.kernel_id
+                            if self._registered_fallback is not None else "cpp_fallback")
                 print(
                     f"[MegaMoE Tactic] init contract={contract} candidates={len(self.valid_metas)} "
-                    f"tables={table_desc or ['<none -> cpp_fallback>']}",
+                    f"tables={table_desc or [f'<none -> {fallback}>']}",
                     flush=True,
                 )
 
@@ -213,7 +225,7 @@ class MegaMoeDispatcher:
         if cpc > 0 and meta_cpc > 0 and cpc != meta_cpc:
             return False
         if (
-            self.contract.buffer_layout == "decode_phased"
+            self.contract.buffer_layout in ("decode_phased", "w4a8_decode_phased")
             and grid_size > 0
             and self.num_cus > 0
             and meta_cpc > 0
@@ -463,4 +475,6 @@ class MegaMoeDispatcher:
                 )
             return tactic
 
+        if self._registered_fallback is not None:
+            return self._registered_fallback
         return MoeTactic(kernel_id="", source="cpp_fallback")

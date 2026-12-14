@@ -2207,6 +2207,12 @@ void register_wfp4a8_bindings(pybind11::module& m);
 }
 #endif
 
+#if DG_MEGA_MEGAMOE_W4A8_DECODE
+namespace deep_gemm::mega::w4a8_decode {
+void register_w4a8_decode_bindings(pybind11::module& m);
+}
+#endif
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using namespace deep_gemm::mega::hcu;
 
@@ -2218,6 +2224,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if DG_MEGA_MEGAMOE_W4A8
     deep_gemm::mega::w4a8::register_w4a8_bindings(m);
+#endif
+
+#if DG_MEGA_MEGAMOE_W4A8_DECODE
+    deep_gemm::mega::w4a8_decode::register_w4a8_decode_bindings(m);
 #endif
 
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);

@@ -24,6 +24,8 @@ EXEC_SCHEDULE_MAP = {
     "w4a8_smem": 3,
     "w4a8_local": 4,
     "wfp4a8_decode": 5,
+    "w4a8_decode_phased": 6,
+    "w4a8_decode_pdl": 7,
 }
 
 L1_TAIL_MAP = {

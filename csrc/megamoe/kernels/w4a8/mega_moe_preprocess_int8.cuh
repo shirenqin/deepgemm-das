@@ -73,6 +73,23 @@ __device__ static inline int8_t quantize_int8_from_scaled(float x) {
     return static_cast<int8_t>(q);
 }
 
+__device__ static __forceinline__ void load_bf16x4_int8_preprocess(
+    const uint16_t* src, const int col, const int hidden, float* values) {
+    // Native 64-bit uint2 loads avoid gfx936's 128-bit struct scalarization.
+    // Odd row strides and partial vectors use bounded scalar loads.
+    if (col + 3 < hidden && (reinterpret_cast<uintptr_t>(src + col) & 7u) == 0) {
+        const uint2 v = *reinterpret_cast<const uint2*>(src + col);
+        values[0] = bf16_bits_to_float(static_cast<uint16_t>(v.x));
+        values[1] = bf16_bits_to_float(static_cast<uint16_t>(v.x >> 16));
+        values[2] = bf16_bits_to_float(static_cast<uint16_t>(v.y));
+        values[3] = bf16_bits_to_float(static_cast<uint16_t>(v.y >> 16));
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            values[j] = col + j < hidden ? bf16_bits_to_float(src[col + j]) : 0.0f;
+    }
+}
+
 template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16>
 __global__ __launch_bounds__(Threads)
 void mega_moe_preprocess_int8_kernel(
@@ -86,6 +103,7 @@ void mega_moe_preprocess_int8_kernel(
     const int rows,
     const int hidden,
     const int topk) {
+    static_assert(Threads % 64 == 0, "Threads must tile whole waves");
     __shared__ float wave_maxes[Threads / 64];
     __shared__ float row_scale;
 
@@ -97,29 +115,39 @@ void mega_moe_preprocess_int8_kernel(
     const int64_t x_row_offset = static_cast<int64_t>(row) * hidden;
     const int64_t topk_row_offset = static_cast<int64_t>(row) * topk;
 
-    if (tid < topk) {
-        const int64_t route_offset = topk_row_offset + tid;
+    for (int route = tid; route < topk; route += Threads) {
+        const int64_t route_offset = topk_row_offset + route;
         stage_topk_route<TopkIdxI64, TopkWeightsBf16>(
             topk_idx, topk_weights, out_topk_idx, out_topk_weights, route_offset);
     }
 
+    // Up to H=8192 at 256 threads: 32 FP32 values per thread. Compile-time
+    // unrolling keeps cache indexing static and quantization reuses these values.
+    constexpr int kMaxRegIters = 8;
+    const bool use_reg_cache = hidden <= Threads * 4 * kMaxRegIters;
+    float cached[kMaxRegIters][4];
+    const uint16_t* x_row = x_bf16 + x_row_offset;
     float local_max = 0.0f;
-    for (int col = tid * 8; col < hidden; col += Threads * 8) {
-        const uint64_t packed =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col);
-        const uint64_t packed_hi =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col + 4);
-        const float x0 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed)));
-        const float x1 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)));
-        const float x2 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 32)));
-        const float x3 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed >> 48)));
-        const float x4 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi)));
-        const float x5 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)));
-        const float x6 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)));
-        const float x7 = fabsf(bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)));
-        local_max = fmaxf(local_max,
-                          fmaxf(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)),
-                                fmaxf(fmaxf(x4, x5), fmaxf(x6, x7))));
+    if (use_reg_cache) {
+#pragma unroll
+        for (int iter = 0; iter < kMaxRegIters; ++iter) {
+            const int col = tid * 4 + iter * (Threads * 4);
+            if (col < hidden) {
+                load_bf16x4_int8_preprocess(x_row, col, hidden, cached[iter]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    local_max = fmaxf(local_max, fabsf(cached[iter][j]));
+            }
+        }
+    } else {
+        // Bounded-register two-pass fallback for larger rows.
+        for (int col = tid * 4; col < hidden; col += Threads * 4) {
+            float values[4];
+            load_bf16x4_int8_preprocess(x_row, col, hidden, values);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                local_max = fmaxf(local_max, fabsf(values[j]));
+        }
     }
 
     const float wave_max = wave_reduce_max_64(local_max);
@@ -137,28 +165,37 @@ void mega_moe_preprocess_int8_kernel(
     __syncthreads();
 
     const float inv_scale = 1.0f / row_scale;
-    for (int col = tid * 8; col < hidden; col += Threads * 8) {
-        const uint64_t packed =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col);
-        const uint64_t packed_hi =
-            *reinterpret_cast<const uint64_t*>(x_bf16 + x_row_offset + col + 4);
-        int8_t* out_vec = out_int8 + x_row_offset + col;
-        out_vec[0] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed)) * inv_scale);
-        out_vec[1] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)) * inv_scale);
-        out_vec[2] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed >> 32)) * inv_scale);
-        out_vec[3] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed >> 48)) * inv_scale);
-        out_vec[4] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed_hi)) * inv_scale);
-        out_vec[5] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)) * inv_scale);
-        out_vec[6] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)) * inv_scale);
-        out_vec[7] = quantize_int8_from_scaled(
-            bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)) * inv_scale);
+    auto quant_write = [&](const int col, const float* values) {
+        int8_t* dst = out_int8 + x_row_offset + col;
+        if (col + 3 < hidden && (reinterpret_cast<uintptr_t>(dst) & 3u) == 0) {
+            uint32_t packed = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t q = static_cast<uint8_t>(
+                    quantize_int8_from_scaled(values[j] * inv_scale));
+                packed |= static_cast<uint32_t>(q) << (8 * j);
+            }
+            *reinterpret_cast<uint32_t*>(dst) = packed;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (col + j < hidden)
+                    dst[j] = quantize_int8_from_scaled(values[j] * inv_scale);
+        }
+    };
+    if (use_reg_cache) {
+#pragma unroll
+        for (int iter = 0; iter < kMaxRegIters; ++iter) {
+            const int col = tid * 4 + iter * (Threads * 4);
+            if (col < hidden)
+                quant_write(col, cached[iter]);
+        }
+    } else {
+        for (int col = tid * 4; col < hidden; col += Threads * 4) {
+            float values[4];
+            load_bf16x4_int8_preprocess(x_row, col, hidden, values);
+            quant_write(col, values);
+        }
     }
 }
 

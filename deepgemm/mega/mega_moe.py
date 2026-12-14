@@ -26,7 +26,10 @@ from .tune import (
     stamp_weight_layout,
     verify_weight_layout,
 )
-from .tune.policy import WFP4A8_DECODE_SCALE_MODE, WFP4A8_DECODE_WEIGHT_LAYOUT
+from .tune.policy import (
+    WFP4A8_DECODE_SCALE_MODE, WFP4A8_DECODE_WEIGHT_LAYOUT,
+    W4A8_DECODE_SCALE_MODE, W4A8_DECODE_WEIGHT_LAYOUT, W4A8_DECODE_BUFFER_LAYOUT,
+)
 
 try:
     import deepgemm.mega._C as _C
@@ -297,6 +300,47 @@ def _weight_shape_is_decode_capable(l1_weights, l2_weights) -> bool:
     }
 
 
+_W4A8_DECODE_LAYOUT = W4A8_DECODE_WEIGHT_LAYOUT
+_W4A8_DECODE_SCALE = W4A8_DECODE_SCALE_MODE
+
+
+def _w4a8_decode_selected(decode=None, weight_layout=None):
+    if weight_layout not in (None, _W4A8_DECODE_LAYOUT, "hipc_n32_tile256", "hipc_n32_plain"):
+        raise ValueError(f"unsupported W4A8 weight_layout={weight_layout!r}")
+    selected = (os.environ.get("DG_MEGA_W4A8_DECODE", "0") == "1"
+                if decode is None else bool(decode))
+    if weight_layout == _W4A8_DECODE_LAYOUT:
+        if decode is False:
+            raise ValueError("INT4 FAST3 packing requires decode=True")
+        selected = True
+    elif weight_layout is not None and selected:
+        raise ValueError("W4A8 decode requires int4_pair32_gupair_fast3 weights")
+    return selected
+
+
+def _resolve_w4a8_init_contract(
+    decode=None, weight_layout=None, num_max_tokens_per_rank=0,
+    num_topk=0, hidden=0, intermediate_hidden=0, transport="ipc",
+):
+    from .tune import InitContract
+
+    selected = _w4a8_decode_selected(decode, weight_layout)
+    if weight_layout is not None:
+        if selected:
+            return resolve_init_contract(
+                "w4a8", transport=transport, decode=True,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+            )
+        return InitContract("w4a8", weight_layout, "w4a8_local_tile", transport)
+    arch, num_cus = detect_device_arch_and_cus() if num_max_tokens_per_rank > 0 else ("", 0)
+    return resolve_init_contract(
+        "w4a8", transport=transport, arch=arch, num_cus=num_cus,
+        num_topk=num_topk, hidden=hidden, intermediate_hidden=intermediate_hidden,
+        num_max_tokens_per_rank=num_max_tokens_per_rank,
+        decode=True if selected else decode,
+    )
+
+
 class SymmBuffer:
     """Symmetric buffer for MegaMoE (HIP IPC or HIP fabric peer memory).
 
@@ -312,6 +356,11 @@ class SymmBuffer:
     or EP16 (24 experts/rank), and H6144/IH2048/topk8 EP16 (16 or 17 experts/rank).
     It uses two complete workspaces and eager execution on one stream; graph
     capture is unsupported. Unset/0 keeps the existing production entry.
+
+    For W4A8 decode, pass decode=True or
+    weight_layout="int4_pair32_gupair_fast3" (or DG_MEGA_W4A8_DECODE=1).
+    A matching init policy can also select decode at capacity <=256.
+    Otherwise the existing BM64 workspace and packing remain the default.
     """
 
     def __init__(
@@ -328,6 +377,8 @@ class SymmBuffer:
         peer_memory_mode: Optional[str] = None,
         mode: str = "w8a8",
         _w4a8_hang_fix_slot: bool = False,
+        decode: Optional[bool] = None,
+        weight_layout: Optional[str] = None,
     ):
         self._w4a8_hang_fix = None
         _require_mega_support()
@@ -339,7 +390,18 @@ class SymmBuffer:
         use_fabric = peer_memory_mode == _PEER_MEMORY_FABRIC
         if mode not in ("w8a8", "w4a8", "wfp4a8"):
             raise ValueError(f"unsupported MegaMoE mode={mode!r}")
+        self.w4a8_decode = False
         if mode == "w4a8":
+            contract = _resolve_w4a8_init_contract(
+                decode, weight_layout, num_max_tokens_per_rank, num_topk,
+                hidden, intermediate_hidden, peer_memory_mode,
+            )
+            self.weight_layout = contract.weight_layout
+            self.w4a8_decode = contract.buffer_layout == W4A8_DECODE_BUFFER_LAYOUT
+            if self.w4a8_decode:
+                num_max_tokens_per_rank = ((int(num_max_tokens_per_rank) + 3) // 4) * 4
+            else:
+                num_max_tokens_per_rank = ((int(num_max_tokens_per_rank) + 63) // 64) * 64
             if not hasattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe"):
                 raise RuntimeError(
                     "W4A8 MegaMoE is not in this build. Rebuild without "
@@ -352,6 +414,35 @@ class SymmBuffer:
                     "and (hidden=6144, intermediate_hidden=2048), got "
                     f"{hidden}/{intermediate_hidden}"
                 )
+
+            if self.w4a8_decode:
+                if os.environ.get("W4A8_HANG_FIX", "0") != "0":
+                    raise ValueError("W4A8 decode cannot use W4A8_HANG_FIX workspaces")
+                if not hasattr(_C, "w4a8_decode"):
+                    raise RuntimeError("W4A8 decode is unavailable; rebuild with DG_MEGA_BUILD_W4A8=1")
+                arch, num_cus = detect_device_arch_and_cus()
+                if arch not in ("gfx936", "gfx938") or num_cus not in (64, 72, 80):
+                    raise ValueError(f"W4A8 decode requires gfx936/gfx938 CU64/72/80, got {arch}/{num_cus}")
+                nr = group.size()
+                if ((num_topk, hidden, intermediate_hidden) not in (
+                            (6, 5120, 2304), (3, 5120, 2304), (8, 6144, 2048))
+                        or not 1 <= nr <= 8 or num_experts <= 0 or num_experts % nr
+                        or not 1 <= num_experts // nr <= 128
+                        or not 0 < num_max_tokens_per_rank < 1024):
+                    raise ValueError("W4A8 decode requires (TK,H,IH)=(6/3,5120,2304) or (8,6144,2048), "
+                                     "1..8 ranks, 1..128 experts/rank, capacity in [1,1023]")
+                metas = _C.list_mega_moe_kernels(
+                    "int8", "uint4_packed", contract.weight_layout, contract.buffer_layout,
+                    num_topk, hidden, intermediate_hidden, num_experts // nr, nr, num_cus)
+                if not metas:
+                    raise RuntimeError("No W4A8 decode tiles in this build (check the AOT whitelist)")
+                self.weight_layout = contract.weight_layout
+                self.dispatcher = MegaMoeDispatcher(
+                    arch=arch, num_cus=num_cus, contract=contract, num_experts=num_experts,
+                    num_ranks=nr, num_topk=num_topk, hidden=hidden,
+                    intermediate_hidden=intermediate_hidden, num_max_tokens_per_rank=num_max_tokens_per_rank,
+                    pool_tokens=0, ring_pool_tokens=0, kernel_metas=metas,
+                    build_launch_config=_C.build_mega_moe_launch_config, rank_idx=group.rank())
 
         elif mode == "wfp4a8":
             if not hasattr(_C, "wfp4a8_mega_moe"):
@@ -412,7 +503,7 @@ class SymmBuffer:
         # buffer; decode=False allocates exactly what the unified LL/HT flow
         # needs.  DG_MEGA_DECODE_MAX_CAP is only an advisory warning bound; it
         # does not switch backends after the weights have been packed.
-        self.decode = mode == "wfp4a8" or decode_enabled_for_config(
+        self.decode = self.w4a8_decode if mode == "w4a8" else mode == "wfp4a8" or decode_enabled_for_config(
             num_experts=num_experts,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             num_topk=num_topk,
@@ -420,13 +511,16 @@ class SymmBuffer:
             intermediate_hidden=intermediate_hidden,
             num_ranks=group.size(),
         )
-        if self.decode and mode != "wfp4a8":
+        if self.decode and mode == "w8a8":
             _warn_decode_capacity(num_max_tokens_per_rank)
 
         # 1. Compute buffer sizes
         #    ipc_bytes: uncached for P2P regions
         #    local_bytes: regular hipMalloc (with L2 cache) for GEMM staging
-        if mode == "w4a8":
+        if self.w4a8_decode:
+            ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_w4a8_decode(
+                group.size(), num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden)
+        elif mode == "w4a8":
             ipc_bytes, local_bytes, slice_fn = \
                 _C.get_symm_buffer_size_for_w4a8_mega_moe(
                     group.size(),
@@ -529,7 +623,7 @@ class SymmBuffer:
         # W4A8 additionally exposes the L1 topk-weight scratch and the two
         # non-P2P staging areas its layout carries (BF16 L1 output for the
         # BM<64 split path, and the per-token L2 output anchor).
-        if mode == "w4a8":
+        if mode == "w4a8" and not self.w4a8_decode:
             (self.l1_topk_weights,
              self.l1_output,
              self.l2_output) = slices[8:11]
@@ -540,7 +634,7 @@ class SymmBuffer:
 
         # Capture the opt-in once per buffer; never switch workspace lifetime
         # in the middle of a run. Internal slots use the unchanged allocator.
-        if mode == "w4a8" and not _w4a8_hang_fix_slot:
+        if mode == "w4a8" and not self.w4a8_decode and not _w4a8_hang_fix_slot:
             hang_fix = os.environ.get("W4A8_HANG_FIX", "0")
             if hang_fix not in ("0", "1"):
                 raise ValueError("W4A8_HANG_FIX must be 0 or 1")
@@ -621,9 +715,6 @@ def get_symm_buffer_for_mega_moe(
                 f"quant_mode={quant_mode!r} conflicts with mode={kwargs['mode']!r}"
             )
         kwargs["mode"] = mapped
-    mode = kwargs.get("mode", "w8a8")
-    if mode == "w4a8":
-        num_max_tokens_per_rank = ((int(num_max_tokens_per_rank) + 63) // 64) * 64
     return SymmBuffer(
         group,
         num_experts,
@@ -810,6 +901,9 @@ def _transform_w4a8_weights_for_mega_moe(
         l1_weights = tile256_gate_up(l1_weights)
     l1_packed = _pack(l1_weights)
     l2_packed = _pack(l2_weights)
+    layout = "hipc_n32_tile256" if tile256 else "hipc_n32_plain"
+    stamp_weight_layout(l1_packed, layout)
+    stamp_weight_layout(l2_packed, layout)
 
     if l1_sf is None and l2_sf is None:
         return l1_packed, l2_packed
@@ -857,13 +951,47 @@ def _transform_wfp4a8_weights_for_mega_moe(
     return (l1_packed, l1_sf), (l2_packed, l2_sf)
 
 
+def _transform_w4a8_decode_weights(l1_weights, l2_weights, signed_nibble):
+    """Pack original [E,N,K] nibbles and channel scales; returned scales are /16.
+
+    signed_nibble=False matches the legacy W4A8 u4-8 input convention.
+    signed_nibble=True accepts two's-complement s4 nibbles (0..15).
+    """
+    from deepgemm.group_gemm_weight_pack import pack_int4_weight_pair32
+    packed = []
+    for value, gate_up in ((l1_weights, True), (l2_weights, False)):
+        if not isinstance(value, tuple) or len(value) != 2:
+            raise ValueError("W4A8 decode packing requires (nibbles, channel_scale) tuples")
+        weight, scale = value
+        if weight.dtype not in (torch.uint8, torch.int8):
+            raise TypeError("W4A8 decode weights must contain INT4 nibbles as uint8/int8")
+        w, sf = pack_int4_weight_pair32(weight.to(torch.uint8), scale,
+                                        gate_up_pair=gate_up, signed_nibble=signed_nibble)
+        stamp_weight_layout(w, _W4A8_DECODE_LAYOUT)
+        packed.append((w, sf.reshape(sf.size(0), -1)))
+    return tuple(packed)
+
+
 def transform_weights_for_mega_moe(
     l1_weights,
     l2_weights,
     mode: str = "w8a8",
     tile256: bool = True,
+    weight_layout: Optional[str] = None,
+    decode: Optional[bool] = None,
+    signed_nibble: bool = False,
+    num_max_tokens_per_rank: int = 0,
+    num_topk: int = 0,
+    peer_memory_mode: Optional[str] = None,
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
+
+    W4A8 decode=True / weight_layout="int4_pair32_gupair_fast3" packs original
+    [E,N,K] nibble/scale tuples and returns paired FP32 scales already divided
+    by 16. signed_nibble=False accepts u4-8; True accepts signed s4 nibbles.
+    For automatic W4A8 init policy lookup, supply the same capacity, topk
+    and transport used for the buffer. Without a capacity hint, the legacy
+    layout remains the default unless decode or FAST3 is explicitly selected.
 
     Signature and return convention are unchanged.  Which BYTE LAYOUT is
     produced is decided by the same env/capacity+shape predicate as the
@@ -892,6 +1020,15 @@ def transform_weights_for_mega_moe(
       ``(l1_w, l2_w)`` for bare-tensor inputs.
     """
     if mode == "w4a8":
+        w1 = l1_weights[0] if isinstance(l1_weights, tuple) else l1_weights
+        contract = _resolve_w4a8_init_contract(
+            decode, weight_layout, num_max_tokens_per_rank, num_topk,
+            int(w1.size(2)), int(w1.size(1)) // 2, _peer_memory_mode(peer_memory_mode),
+        )
+        if contract.weight_layout == _W4A8_DECODE_LAYOUT:
+            return _transform_w4a8_decode_weights(l1_weights, l2_weights, signed_nibble)
+        if weight_layout is not None or num_max_tokens_per_rank > 0 or os.environ.get("W4A8_L1_LAYOUT"):
+            tile256 = contract.weight_layout == "hipc_n32_tile256"
         return _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
     if mode == "wfp4a8":
         return _transform_wfp4a8_weights_for_mega_moe(l1_weights, l2_weights)
@@ -1044,6 +1181,11 @@ def _w4a8_mega_moe(
     l2_weights_sf: Optional[torch.Tensor],
     num_experts: Optional[int],
     num_topk: Optional[int],
+    tactic: Optional[MoeTactic] = None,
+    kernel_handle: Optional[int] = None,
+    launch_config=None,
+    decode: Optional[bool] = None,
+    tokens_all_ranks: int = -1,
 ):
     """W4A8 arm of fp8_mega_moe with a small-token BM heuristic.
 
@@ -1088,6 +1230,39 @@ def _w4a8_mega_moe(
         raise ValueError(
             "weight scales required: pass (w, sf) tuples or *_sf kwargs"
         )
+    selected = bool(getattr(sym_buffer, "w4a8_decode", False))
+    if decode is not None and bool(decode) != selected:
+        raise ValueError("W4A8 decode selection must match the SymmBuffer allocation")
+    if selected:
+        if (num_experts, num_topk) != (sym_buffer.num_experts, sym_buffer.num_topk):
+            raise ValueError("W4A8 decode topology must match the SymmBuffer")
+        verify_weight_layout(l1_weights, _W4A8_DECODE_LAYOUT, "l1_weights")
+        verify_weight_layout(l2_weights, _W4A8_DECODE_LAYOUT, "l2_weights")
+        dispatcher = sym_buffer.dispatcher
+        if dispatcher.has_env_override:
+            if tactic is not None and kernel_handle is not None:
+                raise ValueError("Pass either tactic or kernel_handle/launch_config")
+            tactic = dispatcher.select(int(y.size(0)), tokens_all_ranks)
+            kernel_handle, launch_config = None, None
+        if kernel_handle is not None:
+            if tactic is not None:
+                raise ValueError("Pass either tactic or kernel_handle/launch_config")
+            launch_args = (int(kernel_handle), launch_config or _C.build_mega_moe_launch_config("w4a8", {}))
+        else:
+            if launch_config is not None:
+                raise ValueError("launch_config requires kernel_handle")
+            if tactic is None:
+                tactic = dispatcher.select(int(y.size(0)), tokens_all_ranks)
+            launch_args = ((tactic.kernel_handle, tactic.launch_config) if tactic.kernel_handle >= 0 else ())
+        _C.w4a8_decode(
+            y, l1_weights, l2_weights, l1_weights_sf, l2_weights_sf,
+            sym_buffer.buffer, sym_buffer.local_buffer,
+            sym_buffer.handle.buffer_ptrs, sym_buffer.handle.signal_ptrs,
+            sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
+            num_experts, num_topk, activation_clamp, fast_math, *launch_args)
+        return
+    if tactic is not None or kernel_handle is not None or launch_config is not None:
+        raise ValueError("W4A8 kernel_handle/tactic selection requires a decode SymmBuffer")
     if l1_weights.dim() != 3 or l2_weights.dim() != 3:
         raise ValueError(
             "W4A8 weights must be the [E, N, K/2] HIPC N32 tensors returned by "
@@ -1183,8 +1358,17 @@ def fp8_mega_moe(
     num_topk: Optional[int] = None,
     tokens_all_ranks: int = -1,
     mode: str = "w8a8",
+    tactic: Optional[MoeTactic] = None,
+    kernel_handle: Optional[int] = None,
+    launch_config=None,
+    decode: Optional[bool] = None,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
+
+    A W4A8 SymmBuffer created with decode=True selects registered FAST3 decode
+    tiles. Pass tactic=buffer.dispatcher.make_tactic(kernel_id), or a resolved
+    kernel_handle plus launch_config, to select a Step 1D tile explicitly.
+    The decode argument, when supplied here, must match the buffer selection.
 
     NV-style single entry for all token counts: the C++ launcher picks
     the GEMM family and block-M from the expected tokens per expert --
@@ -1236,6 +1420,7 @@ def fp8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
             activation_clamp, fast_math,
             is_int8, l1_weights_sf, l2_weights_sf, num_experts, num_topk,
+            tactic, kernel_handle, launch_config, decode, tokens_all_ranks,
         )
         return
     if mode == "wfp4a8":

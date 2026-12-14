@@ -10,16 +10,68 @@
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <initializer_list>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "core/mega_moe_registry.h"
 
+template <typename Enum>
+void check_enum_bijection(std::initializer_list<Enum> values, Enum (*parse)(std::string_view)) {
+    std::unordered_set<std::string> names;
+    for (const auto value : values) {
+        const std::string name = deep_gemm::mega::to_string(value);
+        assert(name != "unknown");
+        assert(parse(name) == value);
+        assert(names.insert(name).second && "Duplicate enum string!");
+    }
+}
+
 int main() {
     using namespace deep_gemm::mega;
 
-    const std::vector<KernelDescriptor> specs = {
+    check_enum_bijection<DType>({
+        DType::BF16, DType::FP8_E4M3, DType::INT8,
+        DType::UINT4_PACKED, DType::FP4_E2M1_PACKED}, parse_dtype);
+    check_enum_bijection<WeightLayout>({
+        WeightLayout::W6_INTERLEAVE8, WeightLayout::FP8_PAIR32_SEP,
+        WeightLayout::FP4_PAIR32_GUPAIR_FAST5, WeightLayout::HIPC_N32_TILE256,
+        WeightLayout::HIPC_N32_PLAIN, WeightLayout::INT4_PAIR32_GUPAIR_FAST3}, parse_weight_layout);
+    check_enum_bijection<ScaleMode>({
+        ScaleMode::CHANNELWISE_FP32, ScaleMode::CHANNELWISE_FP32_DIV16,
+        ScaleMode::CHANNELWISE_FP32_X64_L1_GUPAIR,
+        ScaleMode::CHANNELWISE_FP32_DIV16_L1_GUPAIR_Q256}, parse_scale_mode);
+    check_enum_bijection<BufferLayout>({
+        BufferLayout::UNIFIED_FULL, BufferLayout::UNIFIED_RING,
+        BufferLayout::DECODE_PHASED, BufferLayout::W4A8_LOCAL_TILE,
+        BufferLayout::W4A8_DECODE_PHASED}, parse_buffer_layout);
+    check_enum_bijection<ExecSchedule>({
+        ExecSchedule::DECODE_PHASED, ExecSchedule::SPLIT_LL, ExecSchedule::SPLIT_HT,
+        ExecSchedule::W4A8_SMEM, ExecSchedule::W4A8_LOCAL, ExecSchedule::WFP4A8_DECODE,
+        ExecSchedule::W4A8_DECODE_PHASED, ExecSchedule::W4A8_DECODE_PDL}, parse_exec_schedule);
+
+    assert(std::string(to_string(WeightLayout::INT4_PAIR32_GUPAIR_FAST3)) == "int4_pair32_gupair_fast3");
+    assert(std::string(to_string(ScaleMode::CHANNELWISE_FP32_DIV16_L1_GUPAIR_Q256)) ==
+           "channelwise_fp32_div16_l1_gupair_q256");
+    assert(std::string(to_string(BufferLayout::W4A8_DECODE_PHASED)) == "w4a8_decode_phased");
+    assert(std::string(to_string(ExecSchedule::W4A8_DECODE_PHASED)) == "w4a8_decode_phased");
+    assert(std::string(to_string(ExecSchedule::W4A8_DECODE_PDL)) == "w4a8_decode_pdl");
+
+    static_assert(kCuMask80 == (1u << 3));
+    static_assert(kCuMask64Or72Or80 == (kCuMask64 | kCuMask72 | kCuMask80));
+    for (uint32_t mask = 0; mask < 16; ++mask) {
+        for (const int cus : {0, 32, 64, 72, 80, 96}) {
+            const bool expected = (mask & kCuMaskAny) ||
+                (cus == 64 && (mask & kCuMask64)) ||
+                (cus == 72 && (mask & kCuMask72)) ||
+                (cus == 80 && (mask & kCuMask80));
+            assert(cu_mask_matches(mask, cus) == expected);
+        }
+    }
+    assert(!cu_mask_matches(kCuMask64Or72, 80));
+
+    std::vector<KernelDescriptor> specs = {
         // WFP4A8 Decode
         Wfp4a8DecodeTileSpec<16, 64, 64, 2, 6>::kDesc,
         Wfp4a8DecodeTileSpec<16, 256, 256, 4, 4>::kDesc,
@@ -56,11 +108,28 @@ int main() {
         W4a8TileSpec<ExecSchedule::W4A8_LOCAL, 64, 4, 3, 4>::kDesc,
     };
 
+    // Exercise the new schedules before their Step 1D TileSpec is introduced.
+    for (const auto schedule : {ExecSchedule::W4A8_DECODE_PHASED, ExecSchedule::W4A8_DECODE_PDL}) {
+        for (const uint16_t bm : {16, 32}) {
+            KernelDescriptor d{};
+            d.schedule = schedule;
+            d.bm = bm;
+            d.bk = 128;
+            d.l1_bn = 64;
+            d.l2_bn = 128;
+            d.total_warps = d.l1_math_warps = d.l2_math_warps = 4;
+            d.ctas_per_cu = 4;
+            d.quant_group = 256;
+            specs.push_back(d);
+        }
+    }
+
     std::unordered_set<uint64_t> seen_hashes;
     std::unordered_set<std::string> seen_ids;
     for (const auto& d : specs) {
         const uint64_t h = hash_kernel_descriptor(d);
         const std::string id = format_kernel_id(d);
+        assert(parse_kernel_id(id) == d);
         assert(hash_kernel_descriptor(parse_kernel_id(id)) == h);
         assert(format_kernel_id(parse_kernel_id(id)) == id);
         assert(seen_hashes.insert(h).second && "Duplicate 64-bit kSpecHash!");

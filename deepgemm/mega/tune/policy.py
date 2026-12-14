@@ -6,7 +6,8 @@ SymmBuffer is created on first forward).
 
 Priority order:
   1. Explicit environment variable overrides
-     (MEGAMOE_W8A8_DECODE_OPT_ENABLE, DG_MEGA_ENABLE_RING, DG_MEGA_DISABLE_RING, W4A8_L1_LAYOUT)
+     (MEGAMOE_W8A8_DECODE_OPT_ENABLE, DG_MEGA_ENABLE_RING, DG_MEGA_DISABLE_RING,
+      DG_MEGA_W4A8_DECODE, W4A8_L1_LAYOUT)
   2. Tier-1 policy JSON:
      deepgemm/mega/configs/<arch>/<quant_mode>/<transport>/init_policy_CU<cu>.json
      (falling back to init_policy.json)
@@ -26,6 +27,19 @@ from .dispatcher import InitContract
 WFP4A8_DECODE_WEIGHT_LAYOUT = "fp4_pair32_gupair_fast5"
 WFP4A8_DECODE_SCALE_MODE = "channelwise_fp32_x64_l1_gupair"
 WFP4A8_DECODE_MAX_TOKENS = 256
+W4A8_DECODE_WEIGHT_LAYOUT = "int4_pair32_gupair_fast3"
+W4A8_DECODE_SCALE_MODE = "channelwise_fp32_div16_l1_gupair_q256"
+W4A8_DECODE_BUFFER_LAYOUT = "w4a8_decode_phased"
+W4A8_DECODE_MAX_TOKENS = 256
+
+
+def _w4a8_decode_contract(transport: str, capacity: int) -> InitContract:
+    if capacity < 0 or capacity >= 1024:
+        raise ValueError("W4A8 decode requires capacity in [1, 1023] (0 means unspecified)")
+    return InitContract(
+        "w4a8", W4A8_DECODE_WEIGHT_LAYOUT, W4A8_DECODE_BUFFER_LAYOUT,
+        transport, W4A8_DECODE_SCALE_MODE,
+    )
 
 
 def _default_contract(
@@ -83,13 +97,18 @@ def _env_override_contract(
     quant_mode: str,
     transport: str,
     num_max_tokens_per_rank: int,
+    decode: Optional[bool] = None,
 ) -> Optional[InitContract]:
     if quant_mode == "w4a8":
+        if decode is True or (decode is None and os.environ.get("DG_MEGA_W4A8_DECODE") == "1"):
+            return _w4a8_decode_contract(transport, num_max_tokens_per_rank)
         l1_layout = os.environ.get("W4A8_L1_LAYOUT", "").strip().lower()
         if l1_layout in ("plain", "hipc_n32_plain"):
             return InitContract("w4a8", "hipc_n32_plain", "w4a8_local_tile", transport)
         if l1_layout in ("tile256", "hipc_n32_tile256"):
             return InitContract("w4a8", "hipc_n32_tile256", "w4a8_local_tile", transport)
+        if decode is None and os.environ.get("DG_MEGA_W4A8_DECODE") == "0":
+            return _default_contract(quant_mode, transport, num_max_tokens_per_rank)
         return None
 
     if quant_mode in ("w8a8_fp8", "w8a8_int8"):
@@ -174,11 +193,19 @@ def resolve_init_contract(
     intermediate_hidden: int = 0,
     num_max_tokens_per_rank: int = 0,
     config_root: Optional[Path] = None,
+    decode: Optional[bool] = None,
 ) -> InitContract:
-    """Resolve the canonical InitContract (env > init_policy_CU{cu}.json > defaults)."""
-    env_contract = _env_override_contract(quant_mode, transport, num_max_tokens_per_rank)
+    """Resolve env > CU-specific policy > defaults; W4A8 defaults stay legacy.
+
+    ``decode=True`` explicitly selects W4A8 FAST3, while ``decode=False`` pins
+    its legacy layout. Automatic FAST3 policies require a known capacity <=256.
+    CU filenames are formed dynamically, including CU80 on gfx936.
+    """
+    env_contract = _env_override_contract(quant_mode, transport, num_max_tokens_per_rank, decode)
     if env_contract is not None:
         return env_contract
+    if quant_mode == "w4a8" and decode is False:
+        return _default_contract(quant_mode, transport, num_max_tokens_per_rank)
 
     cfg_root = (
         Path(config_root)
@@ -191,6 +218,16 @@ def resolve_init_contract(
     )
     if pol is not None:
         wl, bl, scale_mode = pol
+        if quant_mode == "w4a8" and (
+            wl == W4A8_DECODE_WEIGHT_LAYOUT or bl == W4A8_DECODE_BUFFER_LAYOUT
+        ):
+            if (wl, bl) != (W4A8_DECODE_WEIGHT_LAYOUT, W4A8_DECODE_BUFFER_LAYOUT):
+                raise ValueError(f"Incompatible W4A8 decode policy layouts: {wl}/{bl}")
+            if not 0 < num_max_tokens_per_rank <= W4A8_DECODE_MAX_TOKENS:
+                return _default_contract(quant_mode, transport, num_max_tokens_per_rank)
+            if scale_mode not in (None, W4A8_DECODE_SCALE_MODE):
+                raise ValueError(f"Unsupported W4A8 decode scale mode: {scale_mode}")
+            return _w4a8_decode_contract(transport, num_max_tokens_per_rank)
         if scale_mode is None and quant_mode == "wfp4a8" and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
             scale_mode = WFP4A8_DECODE_SCALE_MODE
         return InitContract(

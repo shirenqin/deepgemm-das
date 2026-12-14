@@ -532,10 +532,52 @@ void wfp4a8_decode(
             const auto gemm_tile = phase_gemm_tile_group_major<rows, kG2Columns, hidden>(
                 index, experts_per_rank, exp_count, exp_pool_start, exp_group_start, slot0_groups);
 
-            if (threadIdx.x == 0) {
-                while (__hip_atomic_load(
-                           l2_group_ready + gemm_tile.group_id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
-                    __builtin_amdgcn_s_sleep(1);
+            // Wave 0 warms the first K128 weight packet only on a pending
+            // group. DMA targets retired scratch: no weight-result VGPRs.
+            // Keep this predicate out of the register-heavy L1 live range.
+            uint32_t prefetch_wave = wave;
+            asm volatile("" : "+s"(prefetch_wave));
+            if (prefetch_wave == 0) {
+                const auto* ready_ptr = l2_group_ready + gemm_tile.group_id;
+                const uint32_t ready = __builtin_amdgcn_readfirstlane(__hip_atomic_load(
+                    ready_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+                if (ready == 0u) {
+                    const auto weights = make_buffer_resource(
+                        l2_weights + static_cast<uint64_t>(gemm_tile.expert) * kL2ExpertBytes,
+                        kL2ExpertBytes);
+                    // Keep address temporaries inside the pending branch.
+                    uint32_t lane_offset = lane * 16;
+                    asm volatile("" : "+v"(lane_offset));
+                    #pragma unroll
+                    for (uint32_t stripe = 0; stripe < 2; ++stripe) {
+                        #pragma unroll
+                        for (uint32_t n = 0; n < kG2Columns / 32; ++n) {
+                            const uint32_t offset =
+                                __builtin_amdgcn_readfirstlane(
+                                    (stripe * (hidden / 32) + gemm_tile.column / 32 + n) * 1024);
+                            __builtin_amdgcn_raw_buffer_load_lds(
+                                weights, (__attribute__((address_space(3))) int*)scratch,
+                                16, lane_offset, offset, 0, 0);
+                        }
+                    }
+                    // Scalar polling has an independent LGKM counter, so it
+                    // cannot drain the outstanding VMEM prefetches. The final
+                    // acquire retains the producer/consumer ordering contract.
+                    if (threadIdx.x == 0) {
+                        uint32_t observed;
+                        do {
+                            __builtin_amdgcn_s_sleep(1);
+                            asm volatile("s_load_dword %0, %1, 0 glc\n\t"
+                                         "s_waitcnt lgkmcnt(0)"
+                                         : "=s"(observed)
+                                         : "s"(ready_ptr) : "memory");
+                        } while (observed == 0u);
+                        while (__hip_atomic_load(
+                                   ready_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u)
+                            __builtin_amdgcn_s_sleep(1);
+                    }
+                    // Drain only after readiness, before scratch can be reused.
+                    wait_global();
                 }
             }
             uint16_t** cur_peer_ptrs = peer_row_ptrs[iter & 1u];

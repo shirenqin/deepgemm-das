@@ -7,6 +7,7 @@ import shutil
 import shlex
 import subprocess
 import sys
+import tempfile
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension, ROCM_HOME
 from torch.utils.hipify import hipify_python
 from setuptools import find_packages, setup
@@ -781,6 +782,15 @@ class BuildReleaseExtension(BuildExtension):
                                 for flag in _get_rocm_arch_flags_for_archs(source_archs, cuda_post_cflags)
                             ]
                             source_stem = os.path.splitext(os.path.normpath(source))[0]
+                            if source_stem.endswith((
+                                    '/megamoe/inst/inst_w4a8_decode',
+                                    '/megamoe/inst/inst_w4a8_decode_pdl')):
+                                # DTK's gfx938 SIFixBufferInstrs dereferences a
+                                # missing offset operand on buffer_wbinvl1_vol.
+                                # Decode explicitly uses offset:0 for every
+                                # raw buffer load, so this workaround preserves
+                                # its ISA and leaves other kernel families alone.
+                                arch_flags += ['-mllvm', '-disable-buffer-with-offset=none']
                             paged_mqa_mls = source_stem.endswith('/gfx938/paged_mqa_logits/paged_mqa_logits_mls')
                             if paged_mqa_mls or source_stem.endswith('/gfx936/paged_mqa_logits/paged_mqa_logits_fp8'):
                                 arch_flags += [
@@ -834,6 +844,42 @@ class BuildReleaseExtension(BuildExtension):
 def torch_version_over110():
     version=torch.__version__.split('.')
     return int(version[0])*100+int(version[1])>110
+
+def _megamoe_hip_pdl_available(target_archs):
+    # An enum cannot be tested with #ifdef. Probe both the launch attribute and
+    # the device API: DTK 26041 can expose the former without the latter.
+    compiler = Path(ROCM_HOME or '/opt/dtk') / 'bin' / 'hipcc'
+    source = """
+#include <hip/hip_runtime.h>
+__global__ void probe() {
+    hipGridDependencySynchronize();
+    hipTriggerProgrammaticLaunchCompletion();
+}
+void host_probe() {
+    hipLaunchAttribute attribute{};
+    attribute.id = hipLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    hipLaunchConfig_t config{};
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    (void)hipLaunchKernelExC(&config, reinterpret_cast<const void*>(probe), nullptr);
+}
+"""
+    try:
+        with tempfile.TemporaryDirectory(prefix='megamoe-pdl-') as directory:
+            path = Path(directory) / 'probe.hip'
+            path.write_text(source)
+            for arch in target_archs:
+                result = subprocess.run(
+                    [str(compiler), '-std=c++17', '-fsyntax-only',
+                     '--offload-arch=' + arch, str(path)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                if result.returncode != 0:
+                    return False
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
 
 def _get_megamoe_extension(target_archs):
     """HCU gfx938 MegaMoE (deepgemm.mega._C) — AOT unified LL/HT kernel.
@@ -939,6 +985,21 @@ def _get_megamoe_extension(target_archs):
         print('[setup] MegaMoE W4A8 fused kernel (V4.1 BM=64) compiled in')
     else:
         print('[setup] MegaMoE W4A8 fused kernel skipped')
+
+    if (('gfx936' in target_archs or 'gfx938' in target_archs)
+            and os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0'):
+        mega_sources.extend([
+            os.path.join('csrc', 'megamoe', 'mega_moe_w4a8_decode.cu'),
+            os.path.join('csrc', 'megamoe', 'inst', 'inst_w4a8_decode.cu'),
+            os.path.join('csrc', 'megamoe', 'inst', 'inst_w4a8_decode_pdl.cu'),
+        ])
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGA_MEGAMOE_W4A8_DECODE=1')
+        pdl_available = _megamoe_hip_pdl_available(target_archs)
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGA_HAS_HIP_PDL=' + str(int(pdl_available)))
+        print('[setup] W4A8 split kernels: hardware PDL' if pdl_available else
+              '[setup] W4A8 split kernels: sequential HIP stream fallback')
 
     if 'gfx938' in target_archs and os.environ.get('DG_MEGA_BUILD_WFP4A8', '1') != '0':
         mega_sources.extend([

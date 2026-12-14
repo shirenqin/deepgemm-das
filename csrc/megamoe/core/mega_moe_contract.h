@@ -14,7 +14,9 @@ constexpr uint32_t kWarpSize = 64;
 constexpr uint32_t kCuMask64     = 1u << 0;
 constexpr uint32_t kCuMask72     = 1u << 1;
 constexpr uint32_t kCuMaskAny    = 1u << 2;
+constexpr uint32_t kCuMask80     = 1u << 3;
 constexpr uint32_t kCuMask64Or72 = kCuMask64 | kCuMask72;
+constexpr uint32_t kCuMask64Or72Or80 = kCuMask64 | kCuMask72 | kCuMask80;
 
 inline bool cu_mask_matches(uint32_t mask, int num_cus) noexcept {
     if (mask & kCuMaskAny) {
@@ -24,6 +26,9 @@ inline bool cu_mask_matches(uint32_t mask, int num_cus) noexcept {
         return true;
     }
     if (num_cus == 72 && (mask & kCuMask72)) {
+        return true;
+    }
+    if (num_cus == 80 && (mask & kCuMask80)) {
         return true;
     }
     return false;
@@ -46,12 +51,14 @@ enum class WeightLayout : uint8_t {
     FP4_PAIR32_GUPAIR_FAST5 = 2,  // 7D FAST5 weights, paired Gate16/Up16 for L1
     HIPC_N32_TILE256 = 3,  // [E, N, K/2], per-512 [gate256|up256] (W4A8 default)
     HIPC_N32_PLAIN   = 4,  // [E, N, K/2], gate/up separated (W4A8 Small-BM baseline)
+    INT4_PAIR32_GUPAIR_FAST3 = 5,  // 7D byte-interleaved INT4, offline lit=0 column order
 };
 
 enum class ScaleMode : uint8_t {
     CHANNELWISE_FP32       = 0,  // W8A8
     CHANNELWISE_FP32_DIV16 = 1,  // W4A8 (Python passes cached sf / 16)
     CHANNELWISE_FP32_X64_L1_GUPAIR = 2,  // WFP4A8 FAST5 compensation and paired L1 channels
+    CHANNELWISE_FP32_DIV16_L1_GUPAIR_Q256 = 3,  // FAST3 compensation, paired logical L1 scales, Q256 L2 activations
 };
 
 enum class BufferLayout : uint8_t {
@@ -59,6 +66,7 @@ enum class BufferLayout : uint8_t {
     UNIFIED_RING    = 1,  // W8A8 Unified L1 ring-buffer staging pool
     DECODE_PHASED   = 2,  // FP8 Decode & WFP4A8 Decode shared phased buffer
     W4A8_LOCAL_TILE = 3,  // W4A8 local tile/park buffer
+    W4A8_DECODE_PHASED = 4,  // W4A8 Decode phased buffer with Q256 activation scales
 };
 
 inline const char* to_string(DType dt) noexcept {
@@ -79,6 +87,7 @@ inline const char* to_string(WeightLayout wl) noexcept {
         case WeightLayout::FP4_PAIR32_GUPAIR_FAST5:   return "fp4_pair32_gupair_fast5";
         case WeightLayout::HIPC_N32_TILE256: return "hipc_n32_tile256";
         case WeightLayout::HIPC_N32_PLAIN:   return "hipc_n32_plain";
+        case WeightLayout::INT4_PAIR32_GUPAIR_FAST3: return "int4_pair32_gupair_fast3";
     }
     return "unknown";
 }
@@ -88,6 +97,7 @@ inline const char* to_string(ScaleMode sm) noexcept {
         case ScaleMode::CHANNELWISE_FP32:       return "channelwise_fp32";
         case ScaleMode::CHANNELWISE_FP32_DIV16: return "channelwise_fp32_div16";
         case ScaleMode::CHANNELWISE_FP32_X64_L1_GUPAIR: return "channelwise_fp32_x64_l1_gupair";
+        case ScaleMode::CHANNELWISE_FP32_DIV16_L1_GUPAIR_Q256: return "channelwise_fp32_div16_l1_gupair_q256";
     }
     return "unknown";
 }
@@ -98,6 +108,7 @@ inline const char* to_string(BufferLayout bl) noexcept {
         case BufferLayout::UNIFIED_RING:    return "unified_ring";
         case BufferLayout::DECODE_PHASED:   return "decode_phased";
         case BufferLayout::W4A8_LOCAL_TILE: return "w4a8_local_tile";
+        case BufferLayout::W4A8_DECODE_PHASED: return "w4a8_decode_phased";
     }
     return "unknown";
 }
@@ -117,6 +128,7 @@ inline WeightLayout parse_weight_layout(std::string_view s) {
     if (s == "fp4_pair32_gupair_fast5")   return WeightLayout::FP4_PAIR32_GUPAIR_FAST5;
     if (s == "hipc_n32_tile256") return WeightLayout::HIPC_N32_TILE256;
     if (s == "hipc_n32_plain")   return WeightLayout::HIPC_N32_PLAIN;
+    if (s == "int4_pair32_gupair_fast3") return WeightLayout::INT4_PAIR32_GUPAIR_FAST3;
     throw std::invalid_argument("Unknown MegaMoE WeightLayout: " + std::string(s));
 }
 
@@ -124,6 +136,7 @@ inline ScaleMode parse_scale_mode(std::string_view s) {
     if (s == "channelwise_fp32")       return ScaleMode::CHANNELWISE_FP32;
     if (s == "channelwise_fp32_div16") return ScaleMode::CHANNELWISE_FP32_DIV16;
     if (s == "channelwise_fp32_x64_l1_gupair") return ScaleMode::CHANNELWISE_FP32_X64_L1_GUPAIR;
+    if (s == "channelwise_fp32_div16_l1_gupair_q256") return ScaleMode::CHANNELWISE_FP32_DIV16_L1_GUPAIR_Q256;
     throw std::invalid_argument("Unknown MegaMoE ScaleMode: " + std::string(s));
 }
 
@@ -132,6 +145,7 @@ inline BufferLayout parse_buffer_layout(std::string_view s) {
     if (s == "unified_ring")    return BufferLayout::UNIFIED_RING;
     if (s == "decode_phased")   return BufferLayout::DECODE_PHASED;
     if (s == "w4a8_local_tile") return BufferLayout::W4A8_LOCAL_TILE;
+    if (s == "w4a8_decode_phased") return BufferLayout::W4A8_DECODE_PHASED;
     throw std::invalid_argument("Unknown MegaMoE BufferLayout: " + std::string(s));
 }
 
@@ -193,6 +207,8 @@ enum class ExecSchedule : uint8_t {
     W4A8_SMEM     = 3,  // W4A8 small-BM smem L2 staging, rowwise quant
     W4A8_LOCAL    = 4,  // W4A8 high-occupancy local-buffer L2 tile + park staging, groupwise quant
     WFP4A8_DECODE = 5,  // Source-driven dispatch and dynamic L1/quant/L2 pipeline
+    W4A8_DECODE_PHASED = 6,  // INT8/FAST3 Decode with Q256 L1-to-L2 readiness
+    W4A8_DECODE_PDL = 7,  // W4A8 Decode split across dependent launches
 };
 
 enum class L1TailMode : uint8_t {
@@ -216,6 +232,8 @@ inline const char* to_string(ExecSchedule sched) noexcept {
         case ExecSchedule::W4A8_SMEM:     return "w4a8_smem";
         case ExecSchedule::W4A8_LOCAL:    return "w4a8_local";
         case ExecSchedule::WFP4A8_DECODE: return "wfp4a8_decode";
+        case ExecSchedule::W4A8_DECODE_PHASED: return "w4a8_decode_phased";
+        case ExecSchedule::W4A8_DECODE_PDL: return "w4a8_decode_pdl";
     }
     return "unknown";
 }
@@ -227,6 +245,8 @@ inline ExecSchedule parse_exec_schedule(std::string_view s) {
     if (s == "w4a8_smem")     return ExecSchedule::W4A8_SMEM;
     if (s == "w4a8_local")    return ExecSchedule::W4A8_LOCAL;
     if (s == "wfp4a8_decode") return ExecSchedule::WFP4A8_DECODE;
+    if (s == "w4a8_decode_phased") return ExecSchedule::W4A8_DECODE_PHASED;
+    if (s == "w4a8_decode_pdl") return ExecSchedule::W4A8_DECODE_PDL;
     throw std::invalid_argument("Unknown MegaMoE ExecSchedule: " + std::string(s));
 }
 

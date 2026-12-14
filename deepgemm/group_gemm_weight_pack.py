@@ -261,6 +261,61 @@ def pack_fp4_weight_pair32(
     return packed
 
 
+def pack_int4_weight_pair32(
+    w_u4: torch.Tensor,
+    scale: torch.Tensor,
+    gate_up_pair: bool = True,
+    signed_nibble: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack [E, N, K] uint8 nibbles into the INT4 GUPAIR FAST3 lit=0 layout.
+
+    Like pack_fp4_weight_pair32, returns contiguous 7D uint8 weights shaped
+    [E, K/64, N/32, 4 (panel), 16 (physical rho), 2 (pair), 8 (bytes)].
+    Each slot holds two K halves; byte j packs (w[j] << 4) | w[j+4].
+    FAST3 unpacks signed INT8 values equal to 16*s4, compensated by scale/16.
+    Unsigned input represents u4-8 and is converted to signed nibbles offline.
+
+    L1 pairs Gate/Up using pi(rho)=4*(rho%4)+rho//4. Its returned FP32 scales
+    are [E, IH/16, 2, 16] in logical channel order (c=4*p+j at lane=16*p+r).
+    L2 uses n(rho,pair)=32*t+8*(rho%4)+4*pair+rho//4; its scales stay [E, N].
+    """
+    if w_u4.dim() != 3:
+        raise ValueError(f"INT4 weight must be [E, N, K], got {tuple(w_u4.shape)}")
+    if w_u4.dtype != torch.uint8:
+        raise TypeError(f"INT4 weight must be torch.uint8, got {w_u4.dtype}")
+    experts, n, k = w_u4.shape
+    if n % 32 != 0:
+        raise ValueError(f"N={n} must satisfy N%32==0")
+    if k % 64 != 0:
+        raise ValueError(f"K={k} must satisfy K%64==0")
+    if tuple(scale.shape) != (experts, n):
+        raise ValueError(f"scale must be [E, N]={(experts, n)}, got {tuple(scale.shape)}")
+    if scale.device != w_u4.device:
+        raise ValueError("INT4 weight and scale must be on the same device")
+
+    # Encode all experts at once. XOR 0x88 converts both u4-8 nibbles per byte
+    # (equivalent to XOR 0x88888888 per dword), leaving no online conversion.
+    w8 = w_u4.reshape(experts, n, k // 8, 8)
+    encoded = ((w8[..., :4] & 0x0F) << 4) | (w8[..., 4:] & 0x0F)
+    if not signed_nibble:
+        encoded = encoded ^ 0x88
+
+    if gate_up_pair:
+        # [E, pair, t, c//4, c%4, k64, half, panel, byte].
+        # rho//4 = c%4 and rho%4 = c//4 implement the offline transpose.
+        w = encoded.view(experts, 2, n // 32, 4, 4, k // 64, 2, 4, 4)
+        packed = w.permute(0, 5, 2, 7, 4, 3, 1, 6, 8)
+        sf = scale.float().reshape(experts, 2, n // 32, 16)
+        sf = (sf.permute(0, 2, 1, 3) / 16.0).contiguous()
+    else:
+        # [E, t, p, pair, j, k64, half, panel, byte]; rho = p+4*j.
+        w = encoded.view(experts, n // 32, 4, 2, 4, k // 64, 2, 4, 4)
+        packed = w.permute(0, 5, 1, 7, 4, 2, 3, 6, 8)
+        sf = (scale.float() / 16.0).contiguous()
+    packed = packed.contiguous().view(experts, k // 64, n // 32, 4, 16, 2, 8)
+    return packed, sf
+
+
 def pack_fp8_weight_pair32_v2(weight_enk: torch.Tensor) -> torch.Tensor:
     """Pack [E, N, K] weights for the gfx938 FP8 pair32 v2 kernels."""
     weight = _check_pair32_weight(weight_enk)

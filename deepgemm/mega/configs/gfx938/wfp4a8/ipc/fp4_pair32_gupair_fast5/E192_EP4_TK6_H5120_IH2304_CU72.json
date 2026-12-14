@@ -1,0 +1,114 @@
+{
+  "schema_version": 2,
+  "meta": {
+    "arch": "gfx938",
+    "num_cus": 72,
+    "quant_mode": "wfp4a8",
+    "transport": "ipc",
+    "weight_layout": "fp4_pair32_gupair_fast5",
+    "buffer_layout": "decode_phased",
+    "bucket_key": "expected_tokens_per_expert",
+    "empty_rank_policy": "capacity_expected",
+    "git_sha": "163ccdc",
+    "tuned_at": "2026-12-13T13:39:41Z",
+    "shape": {
+      "num_experts": 192,
+      "num_ranks": 4,
+      "num_topk": 6,
+      "hidden": 5120,
+      "intermediate_hidden": 2304
+    }
+  },
+  "buckets": {
+    "0.125": {
+      "kernel_id": "wfp4a8_decode.m32k128_n128x128_w4_s2_c4",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
+          "launch": {}
+        }
+      ]
+    },
+    "0.25": {
+      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c4",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
+          "launch": {}
+        }
+      ]
+    },
+    "0.5": {
+      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c4",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
+          "launch": {}
+        }
+      ]
+    },
+    "1.0": {
+      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n128x256_w4_s2_c4",
+          "launch": {}
+        }
+      ]
+    },
+    "2.0": {
+      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
+          "launch": {}
+        }
+      ]
+    },
+    "4.0": {
+      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n128x256_w4_s2_c4",
+          "launch": {}
+        }
+      ]
+    },
+    "8.0": {
+      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
+          "launch": {}
+        }
+      ]
+    },
+    "16.0": {
+      "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n128x128_w4_s2_c4",
+          "launch": {}
+        }
+      ]
+    },
+    "32.0": {
+      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n128x128_w4_s2_c4",
+          "launch": {}
+        }
+      ]
+    }
+  }
+}

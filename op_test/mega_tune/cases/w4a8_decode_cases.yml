@@ -1,0 +1,39 @@
+# Cold-L2 HIP-Graph tile sweep; pass --no-prune to benchmark all resident tiles.
+# __cpp_heuristic__ measures the registered BM16/N128x128 decode default.
+quant_mode: w4a8
+weight_layout: int4_pair32_gupair_fast3
+buffer_layout: w4a8_decode_phased
+transport: ipc
+
+cases:
+  - name: v41_ep4_decode
+    num_experts: 192
+    num_ranks: 4
+    num_topk: 6
+    hidden: 5120
+    intermediate_hidden: 2304
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+
+  - name: v41_ep8_decode
+    num_experts: 384
+    num_ranks: 8
+    num_topk: 6
+    hidden: 5120
+    intermediate_hidden: 2304
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+
+  - name: v42_ep4_decode
+    num_experts: 256
+    num_ranks: 4
+    num_topk: 8
+    hidden: 6144
+    intermediate_hidden: 2048
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+
+  - name: v42_ep8_decode
+    num_experts: 256
+    num_ranks: 8
+    num_topk: 8
+    hidden: 6144
+    intermediate_hidden: 2048
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]
