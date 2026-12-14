@@ -254,6 +254,23 @@ void register_w4a8_decode_bindings(pybind11::module& m) {
           pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
           pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_topk"),
           pybind11::arg("hidden"), pybind11::arg("intermediate_hidden"));
+    m.def("get_w4a8_decode_pdl_preproc_flag", [](
+              const torch::Tensor& local, int ranks, int experts, int capacity, int topk, int hidden, int ih) {
+        const int cus = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        const DecodeSlices b(nullptr, static_cast<uint8_t*>(local.data_ptr()),
+                             ranks, experts, capacity, topk, hidden, ih, cus);
+        auto opts = torch::TensorOptions().dtype(torch::kInt32).device(local.device());
+        return torch::from_blob(b.pdl_preproc_done, {1}, opts);
+    });
+    m.def("w4a8_hygon_pdl_preproc_active", [](int num_tokens) {
+        if (num_tokens <= 0)
+            return false;
+        const auto* props = at::cuda::getCurrentDeviceProperties();
+        const char* arch = props && props->gcnArchName ? props->gcnArchName : "";
+        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        return w4a8_use_split(arch, stream) && hygon_hw_pdl_enabled(stream) &&
+               hygon_pdl_preproc_enabled() && num_tokens <= hygon_pdl_max_tokens();
+    });
     m.def("w4a8_decode", &w4a8_decode_mega_moe_launch,
           pybind11::arg("y"),
           pybind11::arg("l1_weights"), pybind11::arg("l2_weights"),

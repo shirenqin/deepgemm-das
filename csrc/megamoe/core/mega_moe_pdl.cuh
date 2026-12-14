@@ -15,6 +15,10 @@
 #define DG_MEGA_HAS_HIP_PDL 0
 #endif
 
+#ifndef DG_MEGA_HAS_HYGON_ATTR_PDL
+#define DG_MEGA_HAS_HYGON_ATTR_PDL 0
+#endif
+
 namespace deep_gemm::mega {
 
 enum class W4a8PdlMode { Auto, Disabled, Enabled };
@@ -44,17 +48,80 @@ __device__ __forceinline__ void pdl_wait() {
     asm volatile("" ::: "memory");
 }
 
-#if DG_MEGA_HAS_HIP_PDL
+#if DG_MEGA_HAS_HIP_PDL || DG_MEGA_HAS_HYGON_ATTR_PDL
 inline auto pdl_launch_api() {
     static const auto api =
         reinterpret_cast<decltype(&hipLaunchKernelExC)>(dlsym(RTLD_DEFAULT, "hipLaunchKernelExC"));
     return api;
 }
+#endif
+
+#if DG_MEGA_HAS_HIP_PDL
 static __global__ void pdl_capability_probe() {
     pdl_wait();
     pdl_trigger_secondary();
 }
 #endif
+
+inline bool hygon_env_pdl_enabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("HIP_ENABLE_PDL");
+        if (!v)
+            return false;
+        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0;
+    }();
+    return enabled;
+}
+
+inline bool hygon_hw_pdl_enabled(hipStream_t stream) {
+#if DG_MEGA_HAS_HYGON_ATTR_PDL
+    static const bool opt_in = [] {
+        const char *v = std::getenv("DG_MEGA_W4A8_HW_PDL");
+        if (v && std::strcmp(v, "0") == 0)
+            return false;
+        return true;
+    }();
+    if (!opt_in || !hygon_env_pdl_enabled() || pdl_launch_api() == nullptr)
+        return false;
+    // DTK 2610 HIP Graph capture/replay does not safely support hipLaunchKernelExC
+    // PDL stream serialization attributes; fall back to sequential Split during capture.
+    hipStreamCaptureStatus capture{};
+    if (hipStreamIsCapturing(stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone)
+        return false;
+    return true;
+#else
+    (void)stream;
+    return false;
+#endif
+}
+
+// Regime gate: for T <= max_tokens, Stage A+B weights fit well in L2 and tail
+// wave-quantization overlap + Astra P3 prefetch beat sequential Split; for larger T,
+// sequential Split avoids L2 weight thrashing and CU-wide buffer_wbinvl1_vol contention.
+inline int hygon_pdl_max_tokens() {
+    static const int max_t = [] {
+        const char *v = std::getenv("DG_MEGA_W4A8_PDL_MAX_T");
+        if (v && *v)
+            return std::atoi(v);
+        return 16;
+    }();
+    return max_t;
+}
+
+inline bool hygon_pdl_preproc_enabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("DG_MEGA_W4A8_PDL_PREPROC");
+        if (v && std::strcmp(v, "0") == 0)
+            return false;
+        return true;
+    }();
+    return enabled;
+}
+
+inline bool &hygon_pdl_preproc_pending() {
+    static thread_local bool pending = false;
+    return pending;
+}
 
 // Cache once per device. Never allocate, synchronize or probe on a captured
 // stream. A first invocation during capture conservatively uses stream order;
@@ -108,7 +175,12 @@ inline bool w4a8_use_split(const char *arch, hipStream_t stream) {
         return false;
     if (mode == W4a8PdlMode::Enabled)
         return true;
-    return arch && std::strncmp(arch, "gfx936", 6) == 0 && hardware_pdl_supported(stream);
+    // On gfx936, sequential Split consistently beats Monolithic by +15%~34%
+    // due to register decoupling and asymmetric CTA occupancy; when Hygon HW
+    // PDL (HIP_ENABLE_PDL=true) is active, it upgrades to overlapped pipeline.
+    if (arch && std::strncmp(arch, "gfx936", 6) == 0)
+        return true;
+    return hardware_pdl_supported(stream);
 }
 
 // Validate *both* persistent grids before launching either stage. In hardware

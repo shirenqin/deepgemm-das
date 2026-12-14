@@ -160,7 +160,7 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
                  const float *l1_scales, const float *l2_scales, uint8_t *sym_buffer, uint8_t *local_buffer,
                  int **signal_buffers, int rank_idx, int num_experts_per_rank, int num_ranks, int num_tokens,
                  int num_max_tokens_per_rank, float activation_clamp, bool fast_math,
-                 uint32_t physical_cus = 0) {
+                 uint32_t physical_cus = 0, uint32_t preproc_wait_tokens = 0) {
 #if defined(__gfx936__) || defined(__gfx938__)
     // Decode always follows the FP32 expf/division numerical contract.
     (void)fast_math;
@@ -240,7 +240,30 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
         __syncthreads();
     }
 
-    if constexpr (Stage != 2) {
+    if constexpr (Stage == 4) {
+        // Hygon PDL Stage B: wait only for Stage A Phase 2 (metadata + zeroed ready ring),
+        // NOT for all of Stage A's L1 GEMM to finish.
+        if (threadIdx.x == 0) {
+            const uint32_t *p2_ptr = slices.pdl_phase2_ready;
+            uint32_t obs = 0u;
+            do {
+                asm volatile("s_load_dword %0, %1, 0 glc\n\t"
+                             "s_waitcnt lgkmcnt(0)"
+                             : "=s"(obs)
+                             : "s"(p2_ptr)
+                             : "memory");
+                if (obs != 0u)
+                    break;
+                __builtin_amdgcn_s_sleep(1);
+            } while (true);
+            while (__hip_atomic_load(p2_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u)
+                __builtin_amdgcn_s_sleep(1);
+            invalidate_l1();
+        }
+        __syncthreads();
+    }
+
+    if constexpr (Stage != 2 && Stage != 4) {
         // Phase 0: Publish runtime token count + cross-rank handshake + reset atomic tickets.
         if (block == 0) {
             for (uint32_t e = threadIdx.x; e < experts_per_rank; e += blockDim.x)
@@ -251,6 +274,17 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
                 *slices.l2_ready_tail = 0u;
                 *slices.l2_avail_tiles = 0u;
                 *slices.l2_claim_cursor = 0u;
+                if constexpr (Stage == 3) {
+                    if (preproc_wait_tokens > 0u) {
+                        const uint32_t *pp_ptr = slices.pdl_preproc_done;
+                        while (__hip_atomic_load(pp_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) <
+                               preproc_wait_tokens) {
+                            __builtin_amdgcn_s_sleep(1);
+                        }
+                        *slices.pdl_preproc_done = 0u;
+                        invalidate_l1();
+                    }
+                }
             }
             __syncthreads();
             hcu::rank_barrier(signal_buffers, rank_idx, static_cast<int>(ranks), 1);
@@ -277,7 +311,7 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
     const uint32_t source_start = source_inclusive - source_count;
     const uint32_t total_source_tokens = __shfl(source_inclusive, hcu::kWarpSize - 1, hcu::kWarpSize);
 
-    if constexpr (Stage != 2) {
+    if constexpr (Stage != 2 && Stage != 4) {
         // Phase 1: Build route table with relaxed per-expert ordinals.
         for (uint32_t index = block + wave * num_blocks; index < total_source_tokens;
              index += num_blocks * Waves) {
@@ -339,12 +373,12 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
     auto *q256_arrival = slices.q256_arrival;
     auto *l2_group_ready = slices.l2_group_ready_mask;
     auto *l2_ready_ring = slices.l2_ready_ring;
-    if constexpr (Stage != 2) {
+    if constexpr (Stage != 2 && Stage != 4) {
         // The Phase 2 grid barrier publishes these sentinels and the Phase 0
         // counter resets before any scheduler/producer runs, including graph replay.
-        if constexpr (Stage == 0 || kG1Columns < 512) {
+        if constexpr (Stage == 0 || Stage == 3 || kG1Columns < 512) {
             for (uint32_t g = block * blockDim.x + threadIdx.x; g < total_groups; g += num_blocks * blockDim.x) {
-                if constexpr (Stage == 0) {
+                if constexpr (Stage == 0 || Stage == 3) {
                     l2_group_ready[g] = 0u;
                     l2_ready_ring[g] = UINT32_MAX;
                 }
@@ -416,6 +450,12 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
             }
         }
         phase_grid_barrier(workspace.template get_grid_sync_count_ptr<0>(), num_blocks);
+        if constexpr (Stage == 3) {
+            if (block == 0 && threadIdx.x == 0) {
+                __hip_atomic_store(slices.pdl_phase2_ready, 1u, __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
 
     } // Last Stage A grid barrier. No grid barrier is reachable after trigger.
 
@@ -427,6 +467,7 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
         __shared__ uint32_t s_l2_ticket;
         __shared__ uint32_t s_job;
         __shared__ uint32_t s_quant_last;
+        __shared__ uint32_t s_ready_group;
         __shared__ uint16_t *peer_row_ptrs[2][rows];
         constexpr uint32_t kL1ColTiles = (2 * intermediate) / kG1Columns;
         constexpr uint32_t kL2ColTiles = hidden / kG2Columns;
@@ -435,15 +476,16 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
         const uint32_t total_l1 = total_groups * kL1ColTiles;
         const uint32_t total_l2 = total_groups * kL2ColTiles;
         uint32_t iter = 0;
+        uint32_t last_l2_group = UINT32_MAX;
         while (true) {
             if (threadIdx.x == 0) {
-                if constexpr (Stage == 1) {
+                if constexpr (Stage == 1 || Stage == 3) {
                     s_l1_ticket = __hip_atomic_fetch_add(slices.l1_ticket, 1u, __ATOMIC_RELAXED,
                                                          __HIP_MEMORY_SCOPE_AGENT);
                     s_job = s_l1_ticket < total_l1 ? 1 : 0;
-                } else if constexpr (Stage == 2) {
-                    // All Q256 producers have retired. Flat tickets need no
-                    // ready ring, readiness mask, CAS retry or sleep.
+                } else if constexpr (Stage == 2 || Stage == 4) {
+                    // Stage 2: flat tickets after full Stage A completion.
+                    // Stage 4: flat claim index into O(1) l2_ready_ring[slot].
                     s_l2_ticket = __hip_atomic_fetch_add(slices.l2_claim_cursor, 1u, __ATOMIC_RELAXED,
                                                          __HIP_MEMORY_SCOPE_AGENT);
                     s_job = s_l2_ticket < total_l2 ? 2 : 0;
@@ -497,7 +539,7 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
                     continue;
                 }
             }
-            if constexpr (Stage != 2) {
+            if constexpr (Stage != 2 && Stage != 4) {
                 if (job == 1) {
                     const auto tile = phase_gemm_tile_group_major<rows, kG1Columns, 2 * intermediate>(
                         s_l1_ticket, experts_per_rank, exp_count, exp_pool_start, exp_group_start,
@@ -537,12 +579,12 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
                                               slices.l2_sf_buffer.get_data_buffer<float>(pr) + q);
                             }
                         }
-                    } else if constexpr (Stage == 0) {
+                    } else if constexpr (Stage == 0 || Stage == 3) {
                         static_assert(kG1Columns == 512);
                         if (threadIdx.x == 0)
                             s_quant_last = 1;
                     }
-                    if constexpr (Stage == 0) {
+                    if constexpr (Stage == 0 || Stage == 3) {
                         __syncthreads();
                         if (s_quant_last) {
                             wait_global();
@@ -559,18 +601,85 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
                                         slices.l2_ready_tail, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                                     __hip_atomic_store(l2_ready_ring + slot, tile.group_id, __ATOMIC_RELEASE,
                                                        __HIP_MEMORY_SCOPE_AGENT);
-                                    __hip_atomic_fetch_add(slices.l2_avail_tiles, kL2ColTiles,
-                                                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                                    if constexpr (Stage == 0) {
+                                        __hip_atomic_fetch_add(slices.l2_avail_tiles, kL2ColTiles,
+                                                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                                    }
                                 }
                             }
                         }
-                    } // Only monolithic execution publishes ready-queue entries.
+                    } // Monolithic & Hygon-PDL Stage A publish ready-queue entries.
                 }
             }
-            if constexpr (Stage != 1) {
+            if constexpr (Stage != 1 && Stage != 3) {
                 if (job == 2) {
+                    uint32_t effective_l2_ticket = s_l2_ticket;
+                    if constexpr (Stage == 4) {
+                        const uint32_t slot = s_l2_ticket / kL2ColTiles;
+                        const uint32_t col_idx = s_l2_ticket - slot * kL2ColTiles;
+                        if (threadIdx.x == 0) {
+                            s_ready_group = __hip_atomic_load(l2_ready_ring + slot, __ATOMIC_ACQUIRE,
+                                                              __HIP_MEMORY_SCOPE_AGENT);
+                        }
+                        __syncthreads();
+                        uint32_t ready_g = s_ready_group;
+                        if (ready_g == UINT32_MAX) {
+                            // Pending-only Astra P3: Wave 0 warms first K128 L2 weights into
+                            // retired LDS scratch while Thread 0 polls via LGKM s_load_dword glc.
+                            uint32_t prefetch_wave = wave;
+                            asm volatile("" : "+s"(prefetch_wave));
+                            if (prefetch_wave == 0) {
+                                const uint32_t hint_g = slot < total_groups ? slot : (total_groups - 1u);
+                                const auto hint_tile = phase_gemm_tile_group_major<rows, kG2Columns, hidden>(
+                                    hint_g * kL2ColTiles + col_idx, experts_per_rank, exp_count,
+                                    exp_pool_start, exp_group_start, slot0_groups);
+                                const auto w_rsrc = make_buffer_resource(
+                                    l2_weights + static_cast<uint64_t>(hint_tile.expert) * kL2ExpertBytes,
+                                    kL2ExpertBytes);
+                                uint32_t lane_off = lane * 16;
+                                asm volatile("" : "+v"(lane_off));
+#pragma unroll
+                                for (uint32_t stripe = 0; stripe < 2; ++stripe) {
+#pragma unroll
+                                    for (uint32_t n = 0; n < kG2Columns / 32; ++n) {
+                                        const uint32_t soff = __builtin_amdgcn_readfirstlane(
+                                            (stripe * (hidden / 32) + hint_tile.column / 32 + n) * 1024);
+                                        __builtin_amdgcn_raw_buffer_load_lds(
+                                            w_rsrc, (__attribute__((address_space(3))) int *)scratch,
+                                            16, lane_off, soff, 0, 0);
+                                    }
+                                }
+                                if (threadIdx.x == 0) {
+                                    const uint32_t *slot_ptr = l2_ready_ring + slot;
+                                    uint32_t obs;
+                                    do {
+                                        __builtin_amdgcn_s_sleep(1);
+                                        asm volatile("s_load_dword %0, %1, 0 glc\n\t"
+                                                     "s_waitcnt lgkmcnt(0)"
+                                                     : "=s"(obs)
+                                                     : "s"(slot_ptr)
+                                                     : "memory");
+                                    } while (obs == UINT32_MAX);
+                                    while ((obs = __hip_atomic_load(slot_ptr, __ATOMIC_ACQUIRE,
+                                                                    __HIP_MEMORY_SCOPE_AGENT)) == UINT32_MAX)
+                                        __builtin_amdgcn_s_sleep(1);
+                                    s_ready_group = obs;
+                                }
+                                wait_global();
+                            }
+                            __syncthreads();
+                            ready_g = s_ready_group;
+                        }
+                        if (ready_g != last_l2_group) {
+                            if (threadIdx.x == 0)
+                                invalidate_l1();
+                            __syncthreads();
+                            last_l2_group = ready_g;
+                        }
+                        effective_l2_ticket = ready_g * kL2ColTiles + col_idx;
+                    }
                     const auto tile = phase_gemm_tile_group_major<rows, kG2Columns, hidden>(
-                        s_l2_ticket, experts_per_rank, exp_count, exp_pool_start, exp_group_start,
+                        effective_l2_ticket, experts_per_rank, exp_count, exp_pool_start, exp_group_start,
                         slot0_groups);
                     auto **cur_peer_ptrs = peer_row_ptrs[iter & 1u];
                     if (threadIdx.x < tile.valid_rows) {
@@ -596,16 +705,36 @@ w4a8_decode_body(hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_w
         }
     }
 
-    if constexpr (Stage == 1) {
+    if constexpr (Stage == 1 || Stage == 3) {
         // Every lane releases its own stores. The cursor was cleared at entry,
         // before the final grid barrier; no Stage A CTA can reset it after B starts.
         pdl_trigger_secondary();
         wait_global();
         __threadfence();
+        if constexpr (Stage == 3) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                __hip_atomic_fetch_add(slices.pdl_stage_a_done, 1u, __ATOMIC_RELEASE,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
         return; // Only final writeback drain/release follows the trigger; zero grid_sync.
     }
 
-    if constexpr (Stage != 1) {
+    if constexpr (Stage == 4) {
+        // Pure L2 Stage B exits immediately with zero grid_sync; Stage C handles
+        // rank handshake, local cleanup, and TopK combine.
+        wait_global();
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __hip_atomic_fetch_add(slices.pdl_stage_b_done, 1u, __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+        }
+        return;
+    }
+
+    if constexpr (Stage == 0 || Stage == 2) {
         if constexpr (Stage == 2) {
             // Stage A has terminated at pdl_wait. Stage B now owns the device.
             phase_grid_barrier(workspace.template get_grid_sync_count_ptr<0>(), num_blocks);
@@ -700,6 +829,123 @@ __global__ __launch_bounds__(Tile::kNumThreads, StageBCtasPerCu) void w4a8_decod
     w4a8_decode_body<Problem, Tile, 2>(
         y, l1_weights, l2_weights, l1_scales, l2_scales, sym_buffer, local_buffer, signal_buffers, rank_idx,
         num_experts_per_rank, num_ranks, num_tokens, num_max_tokens_per_rank, activation_clamp, fast_math, num_cus);
+}
+
+template <typename Problem, typename Tile, uint32_t StageACtasPerCu = Tile::kCTAsPerCU>
+__global__ __launch_bounds__(Tile::kNumThreads, StageACtasPerCu) void w4a8_decode_hygon_pdl_stage_a(
+    hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_weights, const float *l1_scales,
+    const float *l2_scales, uint8_t *sym_buffer, uint8_t *local_buffer, int **signal_buffers, int rank_idx,
+    int num_experts_per_rank, int num_ranks, int num_tokens, int num_max_tokens_per_rank,
+    float activation_clamp, bool fast_math, uint32_t num_cus, uint32_t preproc_wait_tokens) {
+    w4a8_decode_body<Problem, Tile, 3>(
+        y, l1_weights, l2_weights, l1_scales, l2_scales, sym_buffer, local_buffer, signal_buffers, rank_idx,
+        num_experts_per_rank, num_ranks, num_tokens, num_max_tokens_per_rank, activation_clamp, fast_math,
+        num_cus, preproc_wait_tokens);
+}
+
+template <typename Problem, typename Tile, uint32_t StageBCtasPerCu = Tile::kCTAsPerCU>
+__global__ __launch_bounds__(Tile::kNumThreads, StageBCtasPerCu) void w4a8_decode_hygon_pdl_stage_b(
+    hip_bfloat16 *y, const uint8_t *l1_weights, const uint8_t *l2_weights, const float *l1_scales,
+    const float *l2_scales, uint8_t *sym_buffer, uint8_t *local_buffer, int **signal_buffers, int rank_idx,
+    int num_experts_per_rank, int num_ranks, int num_tokens, int num_max_tokens_per_rank,
+    float activation_clamp, bool fast_math, uint32_t num_cus) {
+    w4a8_decode_body<Problem, Tile, 4>(
+        y, l1_weights, l2_weights, l1_scales, l2_scales, sym_buffer, local_buffer, signal_buffers, rank_idx,
+        num_experts_per_rank, num_ranks, num_tokens, num_max_tokens_per_rank, activation_clamp, fast_math,
+        num_cus, 0u);
+}
+
+// Lightweight Stage C: local state cleanup + cross-rank handshake + vectorized TopK combine.
+// Launched via ordinary <<<>>> so it acts as a hard stream-tail barrier for external callers & HIP Graphs.
+template <typename Problem>
+__global__ __launch_bounds__(256) void w4a8_decode_hygon_pdl_stage_c(
+    hip_bfloat16 *y, uint8_t *sym_buffer, uint8_t *local_buffer, int **signal_buffers, int rank_idx,
+    int num_experts_per_rank, int num_ranks, int num_tokens, int num_max_tokens_per_rank,
+    uint32_t physical_cus, uint32_t grid_a, uint32_t grid_b) {
+#if defined(__gfx936__) || defined(__gfx938__)
+    constexpr uint32_t hidden = Problem::kHidden;
+    constexpr uint32_t intermediate = Problem::kIH;
+    constexpr uint32_t topk = Problem::kTopK;
+    constexpr uint32_t kWaves = 4;
+    constexpr uint32_t kCombineChunks = hidden / (hcu::kWarpSize * 4);
+
+    const uint32_t lane = threadIdx.x % hcu::kWarpSize;
+    const uint32_t wave = threadIdx.x / hcu::kWarpSize;
+    const uint32_t block = blockIdx.x;
+    const uint32_t num_blocks = gridDim.x;
+    const uint32_t experts_per_rank = static_cast<uint32_t>(num_experts_per_rank);
+    const uint32_t ranks = static_cast<uint32_t>(num_ranks);
+
+    using Workspace = hcu::HCUMegaMoeWorkspace<Problem::kEPR, Problem::kNR>;
+    auto *ipc_workspace = hcu::get_workspace_base(sym_buffer, ranks);
+    __shared__ __align__(16) uint8_t workspace_storage[sizeof(Workspace)];
+    __shared__ __align__(16) uint8_t slices_storage[sizeof(DecodeSlices)];
+    auto &workspace = *reinterpret_cast<Workspace *>(workspace_storage);
+    auto &slices = *reinterpret_cast<DecodeSlices *>(slices_storage);
+
+    if (threadIdx.x == 0) {
+        new (&workspace) Workspace(ipc_workspace, local_buffer, ranks, ranks * experts_per_rank,
+                                   num_max_tokens_per_rank, topk, physical_cus, false);
+        new (&slices) DecodeSlices(ipc_workspace, local_buffer, ranks, ranks * experts_per_rank,
+                                   num_max_tokens_per_rank, topk, hidden, intermediate, physical_cus);
+    }
+    __syncthreads();
+
+    // Only Block 0 waits for Stage A & Stage B retirement, resets local counters/expert counts,
+    // and performs cross-rank handshake; all other blocks join at phase_grid_barrier below.
+    // This eliminates any reset race between Block 0 clearing pdl_stage_a/b_done and other blocks polling it.
+    if (block == 0) {
+        if (threadIdx.x == 0) {
+            while (__hip_atomic_load(slices.pdl_stage_a_done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < grid_a)
+                __builtin_amdgcn_s_sleep(1);
+            while (__hip_atomic_load(slices.pdl_stage_b_done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < grid_b)
+                __builtin_amdgcn_s_sleep(1);
+        }
+        __syncthreads();
+        for (uint32_t e = threadIdx.x; e < experts_per_rank; e += blockDim.x)
+            *workspace.get_expert_recv_count_sum_ptr(e) = 0;
+        if (threadIdx.x == 0) {
+            *slices.l1_ticket = 0u;
+            *slices.l2_ready_tail = 0u;
+            *slices.l2_avail_tiles = 0u;
+            *slices.l2_claim_cursor = 0u;
+            *slices.pdl_phase2_ready = 0u;
+            *slices.pdl_stage_a_done = 0u;
+            *slices.pdl_stage_b_done = 0u;
+        }
+        __syncthreads();
+        hcu::rank_barrier(signal_buffers, rank_idx, static_cast<int>(ranks), 3);
+    }
+    if (num_blocks > 1u) {
+        phase_grid_barrier(workspace.template get_grid_sync_count_ptr<0>(), num_blocks);
+    } else {
+        __syncthreads();
+        invalidate_l1();
+    }
+
+    for (uint32_t job = block * kWaves + wave; job < static_cast<uint32_t>(num_tokens) * kCombineChunks;
+         job += num_blocks * kWaves) {
+        const uint32_t token = job / kCombineChunks;
+        const uint32_t chunk = job % kCombineChunks;
+        const auto *expert_ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(token);
+        float values[4]{};
+#pragma unroll
+        for (uint32_t k = 0; k < topk; ++k) {
+            if (expert_ids[k] < 0 || expert_ids[k] >= ranks * experts_per_rank)
+                continue;
+            const float weight = slices.input_topk_weights_buffer.get_data_buffer<float>(token)[k];
+            const auto *input =
+                reinterpret_cast<const uint2 *>(slices.combine_token_buffer.get_data_buffer(token, k));
+            const uint2 packed = input[chunk * 64 + lane];
+            values[0] += weight * from_bf16(static_cast<uint16_t>(packed.x));
+            values[1] += weight * from_bf16(static_cast<uint16_t>(packed.x >> 16));
+            values[2] += weight * from_bf16(static_cast<uint16_t>(packed.y));
+            values[3] += weight * from_bf16(static_cast<uint16_t>(packed.y >> 16));
+        }
+        const uint2 result = make_uint2(pack_bf16(values[0], values[1]), pack_bf16(values[2], values[3]));
+        reinterpret_cast<uint2 *>(y + token * hidden)[chunk * 64 + lane] = result;
+    }
+#endif
 }
 
 } // namespace deep_gemm::mega::w4a8_decode

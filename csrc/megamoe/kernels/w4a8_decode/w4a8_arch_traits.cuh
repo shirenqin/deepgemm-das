@@ -42,6 +42,10 @@ struct DecodeSlices : hcu::BufferSlices {
     uint32_t* l2_avail_tiles;
     uint32_t* l2_claim_cursor;
     uint32_t* l1_ticket;
+    uint32_t* pdl_preproc_done;
+    uint32_t* pdl_phase2_ready;
+    uint32_t* pdl_stage_a_done;
+    uint32_t* pdl_stage_b_done;
     uint64_t local_bytes;
 
     __host__ __device__ DecodeSlices(
@@ -70,7 +74,11 @@ struct DecodeSlices : hcu::BufferSlices {
         l2_ready_tail = reinterpret_cast<uint32_t*>(local + offset + 128);
         l2_avail_tiles = reinterpret_cast<uint32_t*>(local + offset + 256);
         l2_claim_cursor = reinterpret_cast<uint32_t*>(local + offset + 384);
-        local_bytes = offset + 512;
+        pdl_preproc_done = reinterpret_cast<uint32_t*>(local + offset + 512);
+        pdl_phase2_ready = reinterpret_cast<uint32_t*>(local + offset + 640);
+        pdl_stage_a_done = reinterpret_cast<uint32_t*>(local + offset + 768);
+        pdl_stage_b_done = reinterpret_cast<uint32_t*>(local + offset + 896);
+        local_bytes = offset + 1024;
         // Base allocation reserves Q128 scales. Decode packs Q256 with its
         // own row stride; no state aliases the unused half.
         l2_sf_buffer = hcu::Buffer(hcu::DataLayout(groups * sizeof(float), false),

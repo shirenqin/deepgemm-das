@@ -272,7 +272,8 @@ static void mega_moe_preprocess_int8_launch(
     torch::Tensor out_scale,
     torch::Tensor out_topk_idx,
     torch::Tensor out_topk_weights,
-    int64_t rows) {
+    int64_t rows,
+    c10::optional<torch::Tensor> pdl_done_flag = c10::nullopt) {
     TORCH_CHECK(x_bf16.dim() == 2, "x_bf16 must be 2D");
     const int hidden = static_cast<int>(x_bf16.size(1));
     const int topk = static_cast<int>(topk_idx.size(1));
@@ -280,6 +281,10 @@ static void mega_moe_preprocess_int8_launch(
 
     const bool topk_idx_i64 = (topk_idx.scalar_type() == torch::kInt64);
     const bool topk_weights_bf16 = (topk_weights.scalar_type() == torch::kBFloat16);
+    uint32_t* pdl_flag_ptr = nullptr;
+    if (pdl_done_flag.has_value() && pdl_done_flag->defined()) {
+        pdl_flag_ptr = reinterpret_cast<uint32_t*>(pdl_done_flag->data_ptr());
+    }
 
     launch_mega_moe_preprocess_int8(
         x_bf16.data_ptr(),
@@ -290,7 +295,8 @@ static void mega_moe_preprocess_int8_launch(
         out_topk_idx.data_ptr<int64_t>(),
         out_topk_weights.data_ptr<float>(),
         n_rows, hidden, topk,
-        topk_idx_i64, topk_weights_bf16);
+        topk_idx_i64, topk_weights_bf16,
+        pdl_flag_ptr);
     // A failed launch leaves the stream empty and the buffers untouched, which
     // downstream reads as "all zeros". Surface it here instead.
     {
@@ -859,7 +865,8 @@ void register_w4a8_bindings(pybind11::module& m) {
           pybind11::arg("topk_idx"), pybind11::arg("topk_weights"),
           pybind11::arg("out_int8"), pybind11::arg("out_scale"),
           pybind11::arg("out_topk_idx"), pybind11::arg("out_topk_weights"),
-          pybind11::arg("rows"));
+          pybind11::arg("rows"),
+          pybind11::arg("pdl_done_flag") = c10::nullopt);
 
     m.def("w4a8_mega_moe", &w4a8_mega_moe_launch,
           pybind11::arg("y"),

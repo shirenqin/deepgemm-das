@@ -845,6 +845,39 @@ def torch_version_over110():
     version=torch.__version__.split('.')
     return int(version[0])*100+int(version[1])>110
 
+def _megamoe_hygon_attr_pdl_available(target_archs):
+    # Hygon DTK (e.g. dtk2610) exposes host-side programmatic stream
+    # serialization via hipLaunchKernelExC without CUDA's device builtins.
+    compiler = Path(ROCM_HOME or '/opt/dtk') / 'bin' / 'hipcc'
+    source = """
+#include <hip/hip_runtime.h>
+__global__ void probe() {}
+void host_probe() {
+    hipLaunchAttribute attribute{};
+    attribute.id = hipLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    hipLaunchConfig_t config{};
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    (void)hipLaunchKernelExC(&config, reinterpret_cast<const void*>(probe), nullptr);
+}
+"""
+    try:
+        with tempfile.TemporaryDirectory(prefix='megamoe-hygon-pdl-') as directory:
+            path = Path(directory) / 'probe.hip'
+            path.write_text(source)
+            for arch in target_archs:
+                result = subprocess.run(
+                    [str(compiler), '-std=c++17', '-fsyntax-only',
+                     '--offload-arch=' + arch, str(path)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                if result.returncode != 0:
+                    return False
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _megamoe_hip_pdl_available(target_archs):
     # An enum cannot be tested with #ifdef. Probe both the launch attribute and
     # the device API: DTK 26041 can expose the former without the latter.
@@ -996,10 +1029,16 @@ def _get_megamoe_extension(target_archs):
         for flags in (mega_cxx, mega_nvcc):
             flags.append('-DDG_MEGA_MEGAMOE_W4A8_DECODE=1')
         pdl_available = _megamoe_hip_pdl_available(target_archs)
+        hygon_pdl_available = _megamoe_hygon_attr_pdl_available(target_archs)
         for flags in (mega_cxx, mega_nvcc):
             flags.append('-DDG_MEGA_HAS_HIP_PDL=' + str(int(pdl_available)))
-        print('[setup] W4A8 split kernels: hardware PDL' if pdl_available else
-              '[setup] W4A8 split kernels: sequential HIP stream fallback')
+            flags.append('-DDG_MEGA_HAS_HYGON_ATTR_PDL=' + str(int(hygon_pdl_available)))
+        if pdl_available:
+            print('[setup] W4A8 split kernels: hardware PDL (device builtins)')
+        elif hygon_pdl_available:
+            print('[setup] W4A8 split kernels: Hygon host-attr PDL + VRAM handoff')
+        else:
+            print('[setup] W4A8 split kernels: sequential HIP stream fallback')
 
     if 'gfx938' in target_archs and os.environ.get('DG_MEGA_BUILD_WFP4A8', '1') != '0':
         mega_sources.extend([

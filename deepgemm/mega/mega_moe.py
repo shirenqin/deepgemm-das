@@ -603,6 +603,14 @@ class SymmBuffer:
 
         self.buffer.zero_()
         self.local_buffer.zero_()
+        self._pdl_preproc_flag = (
+            _C.get_w4a8_decode_pdl_preproc_flag(
+                self.local_buffer, group.size(), num_experts,
+                num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+            )
+            if self.w4a8_decode and hasattr(_C, "get_w4a8_decode_pdl_preproc_flag")
+            else None
+        )
         _C.set_mega_moe_peer_ptrs(self.buffer, buffer_ptrs, signal_ptrs)
         torch.cuda.synchronize()
         # self.group.barrier()
@@ -1545,6 +1553,13 @@ def mega_moe_preprocess(
             # Prepare waits for peer retirement before preprocessing overwrites
             # this slot's inputs. Launch consumes the same selected slot.
             sym_buffer = hang_fix.begin()
+        pdl_flag = None
+        if (
+            getattr(sym_buffer, "_pdl_preproc_flag", None) is not None
+            and hasattr(_C, "w4a8_hygon_pdl_preproc_active")
+            and _C.w4a8_hygon_pdl_preproc_active(int(num_tokens))
+        ):
+            pdl_flag = sym_buffer._pdl_preproc_flag
         _C.mega_moe_preprocess_int8(
             x_bf16,
             topk_idx,
@@ -1554,6 +1569,7 @@ def mega_moe_preprocess(
             sym_buffer.topk_idx,
             sym_buffer.topk_weights,
             int(num_tokens),
+            pdl_flag,
         )
         return
     if mode not in ("w8a8", "wfp4a8"):

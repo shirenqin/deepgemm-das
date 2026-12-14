@@ -9,6 +9,58 @@
 namespace deep_gemm::mega {
 namespace {
 
+#if DG_MEGA_HAS_HYGON_ATTR_PDL
+template <typename KernelA, typename KernelB, typename KernelC, typename... ArgsAB>
+void launch_hygon_pdl_pipeline(KernelA stage_a, KernelB stage_b, KernelC stage_c,
+                               int grid_a, int grid_b, int grid_c, int threads, size_t smem,
+                               hipStream_t stream, uint32_t preproc_wait_tokens,
+                               const MegaMoeTensorArgs &args, uint32_t num_cus, ArgsAB... ab_args) {
+    const auto launch_ex = pdl_launch_api();
+    TORCH_CHECK(launch_ex != nullptr, "hipLaunchKernelExC unavailable for Hygon PDL");
+
+    hipLaunchAttribute producer_attr{};
+    producer_attr.id = hipLaunchAttributeProgrammaticStreamSerialization;
+    producer_attr.val.programmaticStreamSerializationAllowed = 1;
+
+    // K1 Stage A: Producer PDL=1 (allows K2 Stage B to overlap as soon as CU slots vacate).
+    {
+        hipLaunchConfig_t config_a{};
+        config_a.gridDim = dim3(grid_a);
+        config_a.blockDim = dim3(threads);
+        config_a.dynamicSmemBytes = smem;
+        config_a.stream = stream;
+        config_a.attrs = &producer_attr;
+        config_a.numAttrs = 1;
+        void *params_a[] = {static_cast<void *>(&ab_args)..., static_cast<void *>(&preproc_wait_tokens)};
+        auto err = launch_ex(&config_a, reinterpret_cast<const void *>(stage_a), params_a);
+        TORCH_CHECK(err == hipSuccess, "Hygon PDL Stage A launch failed: ", hipGetErrorString(err));
+    }
+
+    // K2 Stage B: Pure L2 GEMM, Producer PDL=1 (allows K3 Stage C to overlap with Stage B tail).
+    {
+        hipLaunchConfig_t config_b{};
+        config_b.gridDim = dim3(grid_b);
+        config_b.blockDim = dim3(threads);
+        config_b.dynamicSmemBytes = smem;
+        config_b.stream = stream;
+        config_b.attrs = &producer_attr;
+        config_b.numAttrs = 1;
+        void *params_b[] = {static_cast<void *>(&ab_args)...};
+        auto err = launch_ex(&config_b, reinterpret_cast<const void *>(stage_b), params_b);
+        TORCH_CHECK(err == hipSuccess, "Hygon PDL Stage B launch failed: ", hipGetErrorString(err));
+    }
+
+    // K3 Stage C: Ordinary <<<>>> launch (hard stream-tail barrier for caller & HIP Graphs).
+    stage_c<<<dim3(grid_c), dim3(256), 0, stream>>>(
+        args.y, args.sym_buffer, args.local_buffer, args.signal_buffers,
+        args.rank_idx, args.num_experts_per_rank, args.num_ranks, args.num_tokens,
+        args.num_max_tokens_per_rank, num_cus, static_cast<uint32_t>(grid_a),
+        static_cast<uint32_t>(grid_b));
+    auto err = hipGetLastError();
+    TORCH_CHECK(err == hipSuccess, "Hygon PDL Stage C launch failed: ", hipGetErrorString(err));
+}
+#endif
+
 // Both stages share the allocation's physical CU count, not their launch grids.
 // Keep this helper local: other kernel families retain their existing PDL policy.
 template <typename Kernel, typename... Args>
@@ -55,7 +107,7 @@ void launch_pair(const MegaMoeTensorArgs &args, const LaunchConfig &rt, int num_
     const auto stage_a = &w4a8_decode::w4a8_decode_pdl_stage_a<Problem, Tile, StageACtasPerCu>;
     const auto stage_b = &w4a8_decode::w4a8_decode_pdl_stage_b<Problem, Tile, StageBCtasPerCu>;
     constexpr size_t smem = 2 * Tile::kBM * Tile::kBK;
-    auto occupancy = [&](auto kernel) {
+    auto occupancy = [&](auto kernel, const char *tag) {
         hipFuncAttributes attr{};
         auto err = hipFuncGetAttributes(&attr, reinterpret_cast<const void *>(kernel));
         TORCH_CHECK(err == hipSuccess, "PDL function query failed: ", hipGetErrorString(err));
@@ -66,12 +118,50 @@ void launch_pair(const MegaMoeTensorArgs &args, const LaunchConfig &rt, int num_
             &occ, reinterpret_cast<const void *>(kernel), Tile::kNumThreads, smem);
         TORCH_CHECK(err == hipSuccess, "PDL occupancy query failed: ", hipGetErrorString(err));
         TORCH_CHECK(occ >= 1, "PDL requires at least one resident CTA/CU");
+        static const bool dbg = std::getenv("DG_MEGA_PDL_DEBUG") != nullptr;
+        if (dbg) {
+            std::fprintf(stderr, "[PDL_DBG] %s BM=%u L1BN=%u L2BN=%u | regs=%d lds=%zu+%zu spill=%zu occ=%d\n",
+                         tag, Tile::kBM, Tile::kL1BN, Tile::kL2BN, attr.numRegs,
+                         attr.sharedSizeBytes, smem, attr.localSizeBytes, occ);
+        }
         return occ;
     };
+#if DG_MEGA_HAS_HYGON_ATTR_PDL
+    const bool preproc_pending = hygon_pdl_preproc_pending();
+    if (hygon_hw_pdl_enabled(stream) && args.num_tokens <= hygon_pdl_max_tokens()) {
+        hygon_pdl_preproc_pending() = false;
+        const auto h_stage_a = &w4a8_decode::w4a8_decode_hygon_pdl_stage_a<Problem, Tile, StageACtasPerCu>;
+        const auto h_stage_b = &w4a8_decode::w4a8_decode_hygon_pdl_stage_b<Problem, Tile, StageBCtasPerCu>;
+        const auto h_stage_c = &w4a8_decode::w4a8_decode_hygon_pdl_stage_c<Problem>;
+        const int occ_a = occupancy(h_stage_a, "hygon_A");
+        const int occ_b = occupancy(h_stage_b, "hygon_B");
+        int grid_a = num_cus * std::min(static_cast<int>(StageACtasPerCu), occ_a);
+        const int grid_b = num_cus * std::min(static_cast<int>(StageBCtasPerCu), occ_b);
+        constexpr int kCombineChunks = Problem::kHidden / (hcu::kWarpSize * 4);
+        const int combine_blocks = std::max(1, (args.num_tokens * kCombineChunks + 3) / 4);
+        const int grid_c = std::min(num_cus, combine_blocks);
+        const uint32_t preproc_wait = (preproc_pending && args.num_tokens > 0)
+            ? static_cast<uint32_t>(args.num_tokens)
+            : 0u;
+        launch_hygon_pdl_pipeline(
+            h_stage_a, h_stage_b, h_stage_c, grid_a, grid_b, grid_c, Tile::kNumThreads, smem, stream,
+            preproc_wait, args, static_cast<uint32_t>(num_cus),
+            args.y, static_cast<const uint8_t *>(args.l1_weights),
+            static_cast<const uint8_t *>(args.l2_weights), args.l1_weights_scale,
+            args.l2_weights_scale, args.sym_buffer, args.local_buffer, args.signal_buffers,
+            args.rank_idx, args.num_experts_per_rank, args.num_ranks, args.num_tokens,
+            args.num_max_tokens_per_rank, args.activation_clamp, args.fast_math,
+            static_cast<uint32_t>(num_cus));
+        return;
+    }
+    if (preproc_pending) {
+        hygon_pdl_preproc_pending() = false;
+    }
+#endif
     // Validate both stages before launching either. Never overfill a persistent
     // grid: tighter resource limits can reduce each stage independently.
-    const int occ_a = occupancy(stage_a);
-    const int occ_b = occupancy(stage_b);
+    const int occ_a = occupancy(stage_a, "seq_A");
+    const int occ_b = occupancy(stage_b, "seq_B");
     const int grid_a = num_cus * std::min(static_cast<int>(StageACtasPerCu), occ_a);
     const int grid_b = num_cus * std::min(static_cast<int>(StageBCtasPerCu), occ_b);
     launch_stages(stage_a, stage_b, grid_a, grid_b, Tile::kNumThreads, smem, stream,

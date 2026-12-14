@@ -16,6 +16,7 @@
 #include <ATen/cuda/CUDAContext.h>
 
 #include "params_w4a8.h"
+#include "core/mega_moe_pdl.cuh"
 
 namespace deep_gemm::mega::w4a8 {
 
@@ -102,7 +103,8 @@ void mega_moe_preprocess_int8_kernel(
     float* __restrict__ out_topk_weights,
     const int rows,
     const int hidden,
-    const int topk) {
+    const int topk,
+    uint32_t* __restrict__ pdl_preproc_done = nullptr) {
     static_assert(Threads % 64 == 0, "Threads must tile whole waves");
     __shared__ float wave_maxes[Threads / 64];
     __shared__ float row_scale;
@@ -197,6 +199,15 @@ void mega_moe_preprocess_int8_kernel(
             quant_write(col, values);
         }
     }
+    if (pdl_preproc_done != nullptr) {
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            __hip_atomic_fetch_add(pdl_preproc_done, 1u, __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
 }
 
 static inline void launch_mega_moe_preprocess_int8(
@@ -211,7 +222,8 @@ static inline void launch_mega_moe_preprocess_int8(
     const int hidden,
     const int topk,
     const bool topk_idx_i64,
-    const bool topk_weights_bf16) {
+    const bool topk_weights_bf16,
+    uint32_t* pdl_preproc_done = nullptr) {
     constexpr int kThreads = 256;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const dim3 grid(std::max(1, rows));
@@ -219,6 +231,39 @@ static inline void launch_mega_moe_preprocess_int8(
 
 #define LAUNCH_PREPROCESS_INT8(TOPK_I64, TOPK_W_BF16) \
     do { \
+        if (pdl_preproc_done != nullptr && rows > 0) { \
+            const auto launch_ex = deep_gemm::mega::pdl_launch_api(); \
+            if (launch_ex != nullptr) { \
+                hipLaunchAttribute attr{}; \
+                attr.id = hipLaunchAttributeProgrammaticStreamSerialization; \
+                attr.val.programmaticStreamSerializationAllowed = 1; \
+                hipLaunchConfig_t cfg{}; \
+                cfg.gridDim = grid; \
+                cfg.blockDim = block; \
+                cfg.dynamicSmemBytes = 0; \
+                cfg.stream = stream; \
+                cfg.attrs = &attr; \
+                cfg.numAttrs = 1; \
+                const uint16_t* a0 = static_cast<const uint16_t*>(x_bf16); \
+                const void* a1 = topk_idx; \
+                const void* a2 = topk_weights; \
+                int8_t* a3 = static_cast<int8_t*>(out_int8); \
+                float* a4 = out_scale; \
+                int64_t* a5 = out_topk_idx; \
+                float* a6 = out_topk_weights; \
+                int a7 = rows, a8 = hidden, a9 = topk; \
+                uint32_t* a10 = pdl_preproc_done; \
+                void* params[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10}; \
+                auto err = launch_ex( \
+                    &cfg, \
+                    reinterpret_cast<const void*>(&mega_moe_preprocess_int8_kernel<kThreads, TOPK_I64, TOPK_W_BF16>), \
+                    params); \
+                TORCH_CHECK(err == hipSuccess, "W4A8 PDL preprocess launch failed: ", hipGetErrorString(err)); \
+                deep_gemm::mega::hygon_pdl_preproc_pending() = true; \
+                break; \
+            } \
+        } \
+        uint32_t* null_flag = nullptr; \
         hipLaunchKernelGGL( \
             (mega_moe_preprocess_int8_kernel<kThreads, TOPK_I64, TOPK_W_BF16>), \
             grid, block, 0, stream, \
@@ -226,7 +271,7 @@ static inline void launch_mega_moe_preprocess_int8(
             topk_idx, topk_weights, \
             static_cast<int8_t*>(out_int8), \
             out_scale, out_topk_idx, out_topk_weights, \
-            rows, hidden, topk); \
+            rows, hidden, topk, null_flag); \
     } while (0)
 
     if (topk_idx_i64) {
