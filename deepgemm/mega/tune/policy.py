@@ -26,7 +26,7 @@ from .dispatcher import InitContract
 
 WFP4A8_DECODE_WEIGHT_LAYOUT = "hipc_n32_tile256_bf8"
 WFP4A8_DECODE_SCALE_MODE = "channelwise_fp32"
-WFP4A8_DECODE_MAX_TOKENS = 256
+WFP4A8_DECODE_MAX_TOKENS = 512
 
 
 def _default_contract(

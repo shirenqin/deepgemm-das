@@ -1,4 +1,4 @@
-"""PyTorch reference for channelwise WFP4A8 decode."""
+"""PyTorch reference for WFP4A8 Push decode with groupwise-256 intermediate activations."""
 
 import torch
 import torch.distributed as dist
@@ -34,11 +34,11 @@ def quant_fp8_per_token(x_bf16: torch.Tensor, min_amax: float = 1e-10) -> tuple[
 def swiglu_clamped_bf16(gate_bf16: torch.Tensor, up_bf16: torch.Tensor, clamp: float) -> torch.Tensor:
     g = gate_bf16.float()
     u = up_bf16.float()
-    silu = F.silu(g)
+
     if clamp < float("inf"):
-        silu = silu.clamp(max=clamp)
+        g = g.clamp(max=clamp)
         u = u.clamp(-clamp, clamp)
-    return (silu * u).to(torch.bfloat16)
+    return F.silu(g) * u
 
 
 @torch.no_grad()
@@ -71,41 +71,28 @@ def reference_wfp4a8_moe_ep(
     dist.all_gather(all_x, x_deq_local)
     dist.all_gather(all_idx, topk_idx)
 
-    # Local rank computes outputs for its owned experts [rank*epr, (rank+1)*epr).
-    local_combines = [
-        torch.zeros((T, topk, H), device=x_bf16.device, dtype=torch.bfloat16)
-        for _ in range(world_size)
-    ]
-
-    e_lo = rank * epr
+    # Vectorize routing to avoid a device synchronization per token/top-k pair.
+    inputs = torch.cat(all_x)
+    routes = torch.cat(all_idx)
+    combines = torch.zeros((world_size * T, topk, H), device=inputs.device, dtype=torch.bfloat16)
     for local_e in range(epr):
-        global_e = e_lo + local_e
-        # Gather all (src_rank, tok, k) routed to global_e
-        rows_x = []
-        meta = []
-        for r in range(world_size):
-            matches = (all_idx[r] == global_e).nonzero(as_tuple=False)
-            for m in range(matches.shape[0]):
-                tok = int(matches[m, 0].item())
-                k = int(matches[m, 1].item())
-                rows_x.append(all_x[r][tok])
-                meta.append((r, tok, k))
-        if not rows_x:
+        tok, k = torch.where(routes == rank * epr + local_e)
+        if not tok.numel():
             continue
-
-        a1 = torch.stack(rows_x, dim=0)  # [M_e, H] float32
+        a1 = inputs[tok]
         w1 = dequant_fp4_e2m1(w1_fp4_local[local_e], expected_k=H) * w1_sf_local[local_e].unsqueeze(-1)
         y1 = (a1 @ w1.t()).to(torch.bfloat16)  # [M_e, 2*IH] BF16
         act = swiglu_clamped_bf16(y1[:, :IH], y1[:, IH:], clamp)  # [M_e, IH] BF16
 
-        a2_q, a2_sf = quant_fp8_per_token(act)
-        a2 = a2_q.float() * a2_sf.unsqueeze(-1)
+        # The fused epilogue keeps SwiGLU in FP32 and emits one scale per 256 columns.
+        a2_q, a2_sf = quant_fp8_per_token(act.reshape(-1, IH // 256, 256))
+        a2 = (a2_q.float() * a2_sf.unsqueeze(-1)).reshape(-1, IH)
         w2 = dequant_fp4_e2m1(w2_fp4_local[local_e], expected_k=IH) * w2_sf_local[local_e].unsqueeze(-1)
         y2 = (a2 @ w2.t()).to(torch.bfloat16)  # [M_e, H] BF16
 
-        for i, (r, tok, k) in enumerate(meta):
-            local_combines[r][tok, k] = y2[i]
+        combines[tok, k] = y2
 
+    local_combines = list(combines.chunk(world_size))
     # Reduce-scatter (sum across ranks, since each (tok, k) is owned by exactly one rank).
     recv_combine = torch.empty((T, topk, H), device=x_bf16.device, dtype=torch.bfloat16)
     dist.reduce_scatter(recv_combine, local_combines, op=dist.ReduceOp.SUM)

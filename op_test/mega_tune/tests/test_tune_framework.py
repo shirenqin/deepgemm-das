@@ -168,14 +168,14 @@ class TestTuneFramework(unittest.TestCase):
         data = json.loads(policy_file.read_text(encoding="utf-8"))
         rules = data["shape_policies"][f"TK{TK}_H{H}_IH{IH}"]["rules"]
         tested_tokens = rules[0]["tested_tokens_per_rank"]
-        self.assertEqual(tested_tokens, [1, 2, 4, 8, 16, 32, 64, 128, 256])
+        self.assertEqual(tested_tokens, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512])
         for cap in tested_tokens:
             contract = resolve_init_contract(**policy_args, num_max_tokens_per_rank=cap)
             self.assertEqual(contract.weight_layout, "hipc_n32_tile256_bf8")
             self.assertEqual(contract.buffer_layout, "decode_phased")
             self.assertEqual(contract.scale_mode, "channelwise_fp32")
         with self.assertRaisesRegex(ValueError, "No WFP4A8 init policy"):
-            resolve_init_contract(**policy_args, num_max_tokens_per_rank=257)
+            resolve_init_contract(**policy_args, num_max_tokens_per_rank=513)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / policy_file.relative_to(config_root)
@@ -189,7 +189,7 @@ class TestTuneFramework(unittest.TestCase):
                 resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=256).buffer_layout,
                 "decode_phased",
             )
-            prefill = resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=512)
+            prefill = resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=513)
             self.assertEqual(prefill.weight_layout, "prefill_test_layout")
             self.assertEqual(prefill.scale_mode, "prefill_test_scale")
 
@@ -504,7 +504,8 @@ class TestTuneFramework(unittest.TestCase):
                 "fp8_e4m3", "fp4_e2m1_packed", "hipc_n32_tile256_bf8", "decode_phased",
                 TK, H, IH, E // EP, EP, NUM_CUS,
             )
-            self.assertIn(_cg_mod.BUILTIN_SAFE_FALLBACK_IDS[0], candidates)
+            for kid in _cg_mod.BUILTIN_SAFE_FALLBACK_IDS:
+                self.assertIn(kid, candidates)
             for kid, meta in candidates.items():
                 self.assertTrue(kid.startswith("wfp4a8_decode."))
                 self.assertEqual(meta["scale_mode"], "channelwise_fp32")
@@ -542,7 +543,7 @@ class TestTuneFramework(unittest.TestCase):
             self.assertIn("constexpr bool aot_kernel_enabled(", text)
 
     def test_all_failed_bucket_provenance_and_comm_launch_validation(self):
-        # 1) Dispatcher rejects invalid pull_blocks >= grid_size or negative overlap_threshold
+        # 1) Push only accepts the compiled grid and CTA count.
         disp = MegaMoeDispatcher(
             contract=InitContract(
                 quant_mode="wfp4a8",
@@ -566,7 +567,8 @@ class TestTuneFramework(unittest.TestCase):
             config_root=Path("/nonexistent_cfg_root"),
         )
         kid = "wfp4a8_decode.m16k128_n128x128_w4_s2_c4"  # grid = 72 * 4 = 288
-        self.assertTrue(disp._launch_is_supported(kid, {"overlap_threshold": 256, "pull_blocks": 48}))
+        self.assertTrue(disp._launch_is_supported(kid, {"grid_size": 288, "ctas_per_cu": 4}))
+        self.assertFalse(disp._launch_is_supported(kid, {"overlap_threshold": 256, "pull_blocks": 48}))
         self.assertFalse(disp._launch_is_supported(kid, {"pull_blocks": 288}))
         self.assertFalse(disp._launch_is_supported(kid, {"pull_blocks": -1}))
         self.assertFalse(disp._launch_is_supported(kid, {"overlap_threshold": -10}))

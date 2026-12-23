@@ -9,8 +9,8 @@
     "buffer_layout": "decode_phased",
     "bucket_key": "expected_tokens_per_expert",
     "empty_rank_policy": "capacity_expected",
-    "git_sha": "4d3a511",
-    "tuned_at": "2026-12-23T01:44:17Z",
+    "git_sha": "dbf1dd7",
+    "tuned_at": "2026-12-23T10:30:15Z",
     "shape": {
       "num_experts": 384,
       "num_ranks": 4,
@@ -18,134 +18,141 @@
       "hidden": 5120,
       "intermediate_hidden": 2304
     },
-    "extension_sha256": "8dd96086022f1001ff2299f846ca7b90626c2d19f00d5dfa874660d9785458a2"
+    "extension_sha256": "5353d86f1f0137c335dcd7d761ea0ab44399bff53a74ad1b7fb7baa648bdcab5"
   },
   "buckets": {
     "0.0625": {
-      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
-      "launch": {
-        "overlap_threshold": 384,
-        "pull_blocks": 64
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c6",
-          "launch": {
-            "overlap_threshold": 768,
-            "pull_blocks": 24
-          }
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w4_s2_c4",
+          "launch": {}
         }
       ]
     },
     "0.125": {
-      "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 384,
-        "pull_blocks": 64
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c4",
-          "launch": {
-            "overlap_threshold": 384,
-            "pull_blocks": 32
-          }
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w4_s2_c4",
+          "launch": {}
         }
       ]
     },
     "0.25": {
-      "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 384
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w4_s2_c4",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-          "launch": {
-            "pull_blocks": 64
-          }
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
         }
       ]
     },
     "0.5": {
-      "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-      "launch": {
-        "pull_blocks": 64
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w4_s2_c4",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c6",
-          "launch": {
-            "overlap_threshold": 256
-          }
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
         }
       ]
     },
     "1.0": {
-      "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
-      "launch": {
-        "overlap_threshold": 256,
-        "pull_blocks": 16
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w4_s2_c4",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c6",
-          "launch": {
-            "pull_blocks": 32
-          }
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
         }
       ]
     },
     "2.0": {
-      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c6",
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w4_s2_c4",
       "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
-          "launch": {
-            "overlap_threshold": 256
-          }
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
         }
       ]
     },
     "4.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
-      "launch": {
-        "overlap_threshold": 384,
-        "pull_blocks": 64
-      },
+      "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c4",
-          "launch": {
-            "pull_blocks": 64
-          }
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {}
         }
       ]
     },
     "8.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
-      "launch": {
-        "overlap_threshold": 256,
-        "pull_blocks": 64
-      },
+      "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c4",
-          "launch": {
-            "overlap_threshold": 256
-          }
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {}
         }
       ]
     },
     "16.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
-      "launch": {
-        "overlap_threshold": 256
-      },
+      "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c4",
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {}
+        }
+      ]
+    },
+    "32.0": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
           "launch": {}
         }
       ]
