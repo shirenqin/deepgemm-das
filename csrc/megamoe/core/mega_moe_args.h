@@ -38,6 +38,14 @@ struct MegaMoeTensorArgs {
 
     uint64_t*     prof_ptr                = nullptr;  // Unified / Decode phase profiling ptr
     void*         aux_diag_ptr            = nullptr;  // W4A8 BlockTimer / extra diagnostics
+
+    // Optional fused Preprocess + Push inputs (WFP4A8 decode: when x_bf16 != nullptr,
+    // quantize BF16 -> FP8 in registers and push directly without separate preprocess).
+    const uint16_t* x_bf16                = nullptr;
+    const void*     topk_idx              = nullptr;
+    const void*     topk_weights          = nullptr;
+    bool            topk_idx_i64          = true;
+    bool            topk_weights_bf16     = false;
 };
 
 // Route-specific runtime knobs (inline std::variant, zero heap allocation).
@@ -52,6 +60,7 @@ struct W4a8ExtraLaunch {
 struct Wfp4a8DecodeExtraLaunch {
     int32_t overlap_threshold  = 0;   // 0 = default (512 total_source_tokens)
     int32_t pull_blocks        = 0;   // 0 = default (48 pull CTAs)
+    int32_t split_k_threshold  = 0;   // 0 = auto post-Push L1 Split-K=2 gate, <0 = disabled, >0 = explicit total_l1 max
 };
 
 using ExtraLaunchConfig = std::variant<NoExtraLaunch, W4a8ExtraLaunch, Wfp4a8DecodeExtraLaunch>;

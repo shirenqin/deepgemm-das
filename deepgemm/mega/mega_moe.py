@@ -1667,6 +1667,9 @@ def _wfp4a8_mega_moe(
     num_topk: Optional[int],
     tokens_all_ranks: int = -1,
     tactic: Optional[Any] = None,
+    x_bf16: Optional[torch.Tensor] = None,
+    topk_idx: Optional[torch.Tensor] = None,
+    topk_weights: Optional[torch.Tensor] = None,
 ):
     """WFP4A8 (FP4 E2M1 weights, FP8 E4M3 activations) arm of fp8_mega_moe.
 
@@ -1751,6 +1754,9 @@ def _wfp4a8_mega_moe(
             fast_math,
             kernel_handle,
             launch_config,
+            x_bf16,
+            topk_idx,
+            topk_weights,
         )
         return
 
@@ -1811,6 +1817,9 @@ def fp8_mega_moe(
     tokens_all_ranks: int = -1,
     mode: str = "w8a8",
     tactic: Optional[Any] = None,
+    x_bf16: Optional[torch.Tensor] = None,
+    topk_idx: Optional[torch.Tensor] = None,
+    topk_weights: Optional[torch.Tensor] = None,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
 
@@ -1876,6 +1885,7 @@ def fp8_mega_moe(
             activation_clamp, fast_math,
             is_int8, l1_weights_sf, l2_weights_sf, num_experts, num_topk,
             tokens_all_ranks=tokens_all_ranks, tactic=tactic,
+            x_bf16=x_bf16, topk_idx=topk_idx, topk_weights=topk_weights,
         )
         return
     if mode != "w8a8":

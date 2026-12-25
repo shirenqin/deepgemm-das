@@ -51,7 +51,10 @@ static void wfp4a8_decode_mega_moe_launch(
     float activation_clamp,
     bool fast_math,
     KernelHandle kernel_handle,
-    const LaunchConfig& launch_config) {
+    const LaunchConfig& launch_config,
+    const c10::optional<torch::Tensor>& x_bf16 = c10::nullopt,
+    const c10::optional<torch::Tensor>& topk_idx = c10::nullopt,
+    const c10::optional<torch::Tensor>& topk_weights = c10::nullopt) {
     wfp4a8_decode_check_arch();
 
     TORCH_CHECK(y.is_cuda() && l1_weights.is_cuda() && l2_weights.is_cuda() &&
@@ -185,6 +188,36 @@ static void wfp4a8_decode_mega_moe_launch(
     args.activation_clamp        = activation_clamp;
     args.fast_math               = fast_math;
 
+    const bool has_any_fused = x_bf16.has_value() || topk_idx.has_value() || topk_weights.has_value();
+    if (has_any_fused) {
+        TORCH_CHECK(x_bf16.has_value() && topk_idx.has_value() && topk_weights.has_value(),
+                    "WFP4A8 MegaMoE decode fused preprocess requires all of (x_bf16, topk_idx, topk_weights)");
+        const auto& xb = *x_bf16;
+        const auto& ti = *topk_idx;
+        const auto& tw = *topk_weights;
+        TORCH_CHECK(xb.is_cuda() && ti.is_cuda() && tw.is_cuda() &&
+                        xb.device() == dev && ti.device() == dev && tw.device() == dev,
+                    "WFP4A8 MegaMoE decode fused inputs must reside on the same device as y");
+        TORCH_CHECK(xb.scalar_type() == torch::kBFloat16 && xb.is_contiguous() &&
+                        xb.dim() == 2 && xb.size(0) == num_tokens && xb.size(1) == hidden,
+                    "WFP4A8 MegaMoE decode fused x_bf16 must be contiguous BF16 [num_tokens, hidden]");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(xb.data_ptr()) % 16 == 0,
+                    "WFP4A8 MegaMoE decode fused x_bf16 must be 16-byte aligned");
+        TORCH_CHECK((ti.scalar_type() == torch::kInt64 || ti.scalar_type() == torch::kInt32) &&
+                        ti.is_contiguous() && ti.dim() == 2 &&
+                        ti.size(0) == num_tokens && ti.size(1) == num_topk,
+                    "WFP4A8 MegaMoE decode fused topk_idx must be contiguous int64/int32 [num_tokens, num_topk]");
+        TORCH_CHECK((tw.scalar_type() == torch::kFloat32 || tw.scalar_type() == torch::kBFloat16) &&
+                        tw.is_contiguous() && tw.dim() == 2 &&
+                        tw.size(0) == num_tokens && tw.size(1) == num_topk,
+                    "WFP4A8 MegaMoE decode fused topk_weights must be contiguous float32/bf16 [num_tokens, num_topk]");
+        args.x_bf16            = reinterpret_cast<const uint16_t*>(xb.data_ptr());
+        args.topk_idx          = ti.data_ptr();
+        args.topk_weights      = tw.data_ptr();
+        args.topk_idx_i64      = (ti.scalar_type() == torch::kInt64);
+        args.topk_weights_bf16 = (tw.scalar_type() == torch::kBFloat16);
+    }
+
     registry.launch(handle, args, launch_config, num_sms, stream);
 }
 
@@ -251,6 +284,9 @@ void register_wfp4a8_decode_bindings(pybind11::module& m) {
           pybind11::arg("activation_clamp"), pybind11::arg("fast_math"),
           pybind11::arg("kernel_handle") = kInvalidKernelHandle,
           pybind11::arg("launch_config") = LaunchConfig{},
+          pybind11::arg("x_bf16") = c10::nullopt,
+          pybind11::arg("topk_idx") = c10::nullopt,
+          pybind11::arg("topk_weights") = c10::nullopt,
           pybind11::call_guard<pybind11::gil_scoped_release>());
 }
 

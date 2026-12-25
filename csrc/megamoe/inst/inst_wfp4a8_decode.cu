@@ -21,7 +21,9 @@ namespace {
 
 template <typename Problem, typename Tile>
 struct Wfp4a8DecodeWrapper {
-    static constexpr size_t kSmemBytes    = 2 * Tile::kBM * Tile::kBK;
+    // At least 6144 B so BM=16 can stage a 5120 B FP8 token + wave reduction in scratch during fused Push.
+    static constexpr size_t kSmemBytes =
+        (2 * Tile::kBM * Tile::kBK) >= 6144 ? (2 * Tile::kBM * Tile::kBK) : 6144;
     static constexpr int    kBlockThreads = static_cast<int>(Tile::kNumThreads);
 
     static constexpr auto kernel_ptr() noexcept {
@@ -56,6 +58,32 @@ struct Wfp4a8DecodeWrapper {
         }
     }
 
+    // P0.4: explicit residency guard. Do not rely solely on
+    // hipOccupancyMaxActiveBlocksPerMultiprocessor (it can over-report when SGPRs >= 84 or
+    // dynamic LDS is used). 2 CTA/CU x 8 waves needs <= 192 VGPR (with -support-768-vgprs)
+    // and <= 32 KiB LDS per CTA; any scratch spill indicates the VGPR cliff was crossed.
+    static void verify_explicit_residency() {
+        static const bool verified = [] {
+            const void* sym = reinterpret_cast<const void*>(kernel_ptr());
+            hipFuncAttributes attr{};
+            hipError_t err = hipFuncGetAttributes(&attr, sym);
+            TORCH_CHECK(err == hipSuccess,
+                        "hipFuncGetAttributes failed: ", hipGetErrorString(err));
+            TORCH_CHECK(attr.localSizeBytes == 0,
+                        "wfp4a8_decode tile spills ", attr.localSizeBytes,
+                        " B to scratch (VGPR cliff exceeded)");
+            if constexpr (Tile::kCTAsPerCU == 2 && Tile::kTotalWarps == 8) {
+                static_assert(kSmemBytes <= 32768,
+                              "2 CTA/CU x 8 waves requires <= 32 KiB LDS per CTA");
+                TORCH_CHECK(attr.numRegs <= 192,
+                            "wfp4a8_decode 2 CTA/CU x 8 waves requires <= 192 VGPR, got ",
+                            attr.numRegs);
+            }
+            return true;
+        }();
+        (void)verified;
+    }
+
     static bool supports_runtime(const MegaMoeTensorArgs& args,
                                  const LaunchConfig& rt,
                                  int num_cus) {
@@ -87,6 +115,7 @@ struct Wfp4a8DecodeWrapper {
         }
         if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
             if (wfp->overlap_threshold != 0 || wfp->pull_blocks != 0) return false;
+            if (wfp->split_k_threshold < -1) return false;
         }
         return rt.num_dispatch_ctas == 0;
     }
@@ -95,9 +124,14 @@ struct Wfp4a8DecodeWrapper {
                        const LaunchConfig& rt,
                        int num_cus,
                        hipStream_t stream) {
+        verify_explicit_residency();
         const int grid_blocks = (rt.grid_size > 0)
             ? rt.grid_size
             : num_cus * static_cast<int>(Tile::kCTAsPerCU);
+        int split_k_thresh = 0;
+        if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
+            split_k_thresh = wfp->split_k_threshold;
+        }
         launch_with_residency_check(
             kernel_ptr(),
             grid_blocks,
@@ -119,7 +153,13 @@ struct Wfp4a8DecodeWrapper {
             args.num_tokens,
             args.num_max_tokens_per_rank,
             args.activation_clamp,
-            args.fast_math);
+            args.fast_math,
+            args.x_bf16,
+            args.topk_idx,
+            args.topk_weights,
+            args.topk_idx_i64,
+            args.topk_weights_bf16,
+            split_k_thresh);
     }
 };
 

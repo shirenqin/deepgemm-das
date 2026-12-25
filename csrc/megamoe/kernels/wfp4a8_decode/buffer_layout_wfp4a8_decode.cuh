@@ -26,6 +26,11 @@ namespace deep_gemm::mega::wfp4a8_decode {
 
 static constexpr int kDecodeMaxTokens = 512;
 static constexpr uint32_t kPushMaxExpertsPerRank = 128u;
+static constexpr uint32_t kMaxSplitL1Tiles = 256u;
+// Max FP32 partial bytes per BM=16 L1 tile (16 rows * 512 cols * 4 B = 32 KiB).
+static constexpr uint64_t kSplitL1TileFloats = 16u * 512u;
+static constexpr uint64_t kSplitL1BufBytes =
+    static_cast<uint64_t>(kMaxSplitL1Tiles) * kSplitL1TileFloats * sizeof(float);
 static constexpr uint64_t kPushGridSyncBytes =
     hcu::HCUMegaMoeWorkspace<>::kNumGridSyncBytes;
 
@@ -73,7 +78,8 @@ uint64_t get_compact_sync_bytes(
     const uint64_t max_groups =
         get_compact_max_groups(num_ranks, num_experts, num_max_tokens_per_rank, num_topk);
     // l1_done_cnt[max_groups] + l2_group_ready[max_groups] + epoch_scratch[16]
-    const uint64_t words = 2u * max_groups + 16u;
+    // + l1_split_cnt[kMaxSplitL1Tiles] + l1_split_ready[kMaxSplitL1Tiles]
+    const uint64_t words = 2u * max_groups + 16u + 2u * kMaxSplitL1Tiles;
     return hcu::align_u64(words * sizeof(uint32_t), 128u);
 }
 
@@ -135,6 +141,8 @@ uint64_t get_wfp4a8_decode_local_buffer_total_bytes(
     offset = hcu::align_u64(offset + sync_bytes, 128u);
     const uint64_t l2_groups = (intermediate_hidden + 127u) / 128u;
     offset = hcu::align_u64(offset + static_cast<uint64_t>(pool_tokens) * l2_groups * sizeof(float), 128u);
+    // L2-cached scratch for Post-Push Dynamic L1 Split-K=2 FP32 partial accumulators (8 MiB).
+    offset = hcu::align_u64(offset + kSplitL1BufBytes, 128u);
     return offset;
 }
 
@@ -232,6 +240,12 @@ hcu::BufferSlices slice_wfp4a8_decode_buffers(
     slices.decode_l2_sf_buffer = hcu::Buffer(
         hcu::DataLayout(l2_groups * static_cast<uint32_t>(sizeof(float)), false),
         1, pool_tokens, local_base + local_offset);
+    local_offset = hcu::align_u64(local_offset + slices.decode_l2_sf_buffer.get_num_bytes(), 128u);
+
+    // Reuse l2_output_buffer handle to carry L2-cached Split-K=2 FP32 partial scratch base.
+    slices.l2_output_buffer = hcu::Buffer(
+        hcu::DataLayout(static_cast<uint32_t>(kSplitL1TileFloats * sizeof(float)), false),
+        1, kMaxSplitL1Tiles, local_base + local_offset);
 
     return slices;
 }
