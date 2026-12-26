@@ -153,6 +153,8 @@ struct alignas(256) LocalWorkHeader {
     uint32_t ticket_l2;
     uint32_t req_head;
     uint32_t q_all_done;
+    uint32_t prep_quant_done;  // D-A2: fused decode inline-preprocess row completion counter
+    uint32_t prep_arrive;      // D-A2: fused decode entry role-election ticket (reset at last exit)
     // Dynamic pool pointers (populated once at init from local_base)
     uint32_t* blk_arrived;    // [max_blks]
     uint32_t* l1_done;        // [max_blks]

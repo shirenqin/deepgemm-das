@@ -27,6 +27,7 @@
 
 #include "mls_gemm_core.cuh"
 #include "buffer_layout_w4a8_mls.cuh"
+#include "mega_moe_preprocess_w4a8_mls.cuh"
 #include "mega_moe_kernel_w4a8_mls.cuh"
 
 namespace deep_gemm::mega::w4a8_mls {
@@ -99,7 +100,7 @@ __device__ __forceinline__ void wave_spin_ge_u32(const uint32_t* ptr, uint32_t t
 __device__ __forceinline__ void wave_store_glc_u32(uint32_t* ptr, uint32_t val) {
     const uint64_t saddr = to_scalar_addr(ptr);
     uint64_t saved_exec;
-    const uint32_t v_off = 0u;
+    uint32_t v_off = 0u;
     const uint32_t v_val = val;
     asm volatile(
         "s_and_saveexec_b64 %0, 1\n\t"
@@ -387,7 +388,8 @@ __device__ __forceinline__ void decode_setup_phase01(
     const uint8_t* my_c,
     HangFixMailbox* my_mb,
     int tid,
-    int lane_id)
+    int lane_id,
+    char* smem_a = nullptr)
 {
     const int rank = P.rank;
     const int num_ranks = P.num_ranks;
@@ -399,6 +401,12 @@ __device__ __forceinline__ void decode_setup_phase01(
     const int active_etot = num_ranks * epr;
     uint8_t* my_u = peers_u[rank];
     const int64_t* in_topk_idx = reinterpret_cast<const int64_t*>(my_u + P.u_off.off_in_topk_idx);
+    // D-A2: when fused, topk_idx is read directly from the host tensor (no leader staging);
+    // the active slot's copy is still written by the quantizer CTAs for downstream phases.
+    const bool     ti_from_prep = (P.prep_inline != 0);
+    const bool     ti_i64       = (P.prep_flags & 1) != 0;
+    const int64_t* prep_ti64    = reinterpret_cast<const int64_t*>(P.prep_topk_idx);
+    const int32_t* prep_ti32    = reinterpret_cast<const int32_t*>(P.prep_topk_idx);
     uint32_t* my_send_packed   = reinterpret_cast<uint32_t*>(my_u + P.u_off.off_send_packed);
 
     if (tid == 0) {
@@ -429,7 +437,8 @@ __device__ __forceinline__ void decode_setup_phase01(
     // Phase 0: Histogram topk_idx directly into L2-cached loc->send_cnt (already zeroed by prepare)
     const uint32_t tot_pairs = uint32_t(T) * uint32_t(topk);
     for (uint32_t p = uint32_t(tid); p < tot_pairs; p += uint32_t(Threads)) {
-        const int64_t e64 = in_topk_idx[p];
+        const int64_t e64 = ti_from_prep ? (ti_i64 ? prep_ti64[p] : int64_t(prep_ti32[p]))
+                                         : in_topk_idx[p];
         if (e64 >= 0 && e64 < active_etot) {
             atomicAdd(&loc->send_cnt[int(e64)], 1u);
         }
@@ -438,6 +447,7 @@ __device__ __forceinline__ void decode_setup_phase01(
     if constexpr (Threads > 64) __syncthreads();
     asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
 
+    if (tid == 0) mls_prof_ts(P.prof_buf, 12);   // prof: end of Phase 0 histogram
     // Phase 1A: Wave 0 computes exclusive prefix sum over L2-cached send_cnt;
     // then ALL Threads (4 waves in Decode4W, 1 wave in Decode1W) push peer_rcnt/peer_roff in parallel!
     if (tid < 64) {
@@ -479,12 +489,14 @@ __device__ __forceinline__ void decode_setup_phase01(
     __threadfence();
     if constexpr (Threads > 64) __syncthreads();
 
+    if (tid == 0) mls_prof_ts(P.prof_buf, 13);   // prof: end of Phase 1A (prefix + peer publish)
     // Phase 1B: Scatter my_send_packed using loc->send_cur
     const FastDivU32 div_topk = FastDivU32::unpack_u64(P.div_topk_pk);
     for (uint32_t p = uint32_t(tid); p < tot_pairs; p += uint32_t(Threads)) {
         const uint32_t tok = div_topk.div(p);
         const uint32_t k   = p - tok * uint32_t(topk);
-        const int64_t e64  = in_topk_idx[p];
+        const int64_t e64  = ti_from_prep ? (ti_i64 ? prep_ti64[p] : int64_t(prep_ti32[p]))
+                                          : in_topk_idx[p];
         if (e64 >= 0 && e64 < active_etot) {
             const uint32_t pos = atomicAdd(&loc->send_cur[int(e64)], 1u);
             my_send_packed[pos] = (uint32_t(rank) << kMetaRankShift) | (tok << kMetaTokShift) | k;
@@ -493,10 +505,74 @@ __device__ __forceinline__ void decode_setup_phase01(
     asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
     if constexpr (Threads > 64) __syncthreads();
 
+    if (tid == 0) mls_prof_ts(P.prof_buf, 14);   // prof: end of Phase 1B scatter
+    if (P.prep_inline) {
+        // Partial-CU-safe dynamic row-stealing D-A2: non-0 CTAs grab rows from prep_arrive
+        // at t=0 in parallel with setup; sm_idx==0 steals any remaining rows itself before
+        // Barrier(0) so prep_quant_done is guaranteed to reach T even under 1-CTA overlap.
+        if constexpr (Threads == 256) {
+            if (smem_a != nullptr && T > 0) {
+                const uint32_t qslot = uint32_t((ep - 1ull) & 1ull);
+                uint8_t* slot_base = reinterpret_cast<uint8_t*>(ld_u64_smem(&loc->slot_my_u[qslot]));
+                int8_t*   out_i8   = reinterpret_cast<int8_t*>(slot_base + P.u_off.off_in_i8);
+                uint64_t* out_sfr  = reinterpret_cast<uint64_t*>(slot_base + P.u_off.off_in_sfrsum);
+                float*    out_sc   = reinterpret_cast<float*>(slot_base + P.u_off.off_in_sf);
+                int64_t*  out_ti   = reinterpret_cast<int64_t*>(slot_base + P.u_off.off_in_topk_idx);
+                float*    out_tw   = reinterpret_cast<float*>(slot_base + P.u_off.off_in_topk_w);
+                float (&sm_wmax)[4] = *reinterpret_cast<float (*)[4]>(smem_a);
+                int32_t (&sm_wsum)[4] = *reinterpret_cast<int32_t (*)[4]>(smem_a + 16);
+                float&    sm_rscale = *reinterpret_cast<float*>(smem_a + 32);
+                uint32_t* sm_row = reinterpret_cast<uint32_t*>(smem_a + 48);
+                const bool i64 = (P.prep_flags & 1) != 0;
+                const bool wbf = (P.prep_flags & 2) != 0;
+                uint32_t rows_done = 0u;
+                while (true) {
+                    if (tid == 0) sm_row[0] = atomicAdd(&loc->prep_arrive, 1u);
+                    __syncthreads();
+                    const uint32_t row = __builtin_hcu_readfirstlane(sm_row[0]);
+                    __syncthreads();
+                    if (row >= uint32_t(T)) break;
+                    if (i64) {
+                        if (wbf) mls_preprocess_one_row<256, true, true>(
+                            P.prep_x, P.prep_topk_idx, P.prep_topk_w, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), H, topk);
+                        else mls_preprocess_one_row<256, true, false>(
+                            P.prep_x, P.prep_topk_idx, P.prep_topk_w, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), H, topk);
+                    } else {
+                        if (wbf) mls_preprocess_one_row<256, false, true>(
+                            P.prep_x, P.prep_topk_idx, P.prep_topk_w, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), H, topk);
+                        else mls_preprocess_one_row<256, false, false>(
+                            P.prep_x, P.prep_topk_idx, P.prep_topk_w, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), H, topk);
+                    }
+                    __syncthreads();
+                    ++rows_done;
+                }
+                if (rows_done > 0u) {
+                    hf_fence_system();
+                    __syncthreads();
+                    if (tid == 0) {
+                        __hip_atomic_fetch_add(&loc->prep_quant_done, rows_done,
+                                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+            }
+        }
+        if (tid == 0) {
+            while (__hip_atomic_load(&loc->prep_quant_done, __ATOMIC_ACQUIRE,
+                                     __HIP_MEMORY_SCOPE_AGENT) < uint32_t(P.T)) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        if constexpr (Threads > 64) __syncthreads();
+    }
     // Cross-rank Barrier(0) — includes system fences before & after
     rank_barrier_wave0(peers_u, rank, num_ranks, 0);
     if constexpr (Threads > 64) __syncthreads();
 
+    if (tid == 0) mls_prof_ts(P.prof_buf, 15);   // prof: end of Barrier(0)
     // Build transposed Pull lookup tables in loc->send_off[0..active_etot] & loc->send_cur[0..active_etot-1]
     // (send_cnt/send_off/send_cur are free after Barrier(0)!), plus exp_cnt/exp_row128/exp_blk_pref.
     const uint32_t* my_rcnt = reinterpret_cast<const uint32_t*>(my_u + P.u_off.off_recv_cnt);
@@ -627,7 +703,8 @@ __device__ __forceinline__ void decode_setup_phase01(
     __threadfence();
     if constexpr (Threads > 64) __syncthreads();
     if (tid == 0) {
-        __hip_atomic_store(&loc->hf_words[HF_PULL_READY], 1u,
+        // Epoch-stamped pull-ready gate (works identically for prep_inline=0 and 1, >= 1 for decode_1w).
+        __hip_atomic_store(&loc->hf_words[HF_PULL_READY], uint32_t(ep),
                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
 }
@@ -1322,6 +1399,10 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
     const uint8_t*  my_c    = reinterpret_cast<const uint8_t*>(ld_u64_smem(&loc->slot_my_c[slot]));
     HangFixMailbox* my_mb   = reinterpret_cast<HangFixMailbox*>(ld_u64_smem(&loc->my_mb));
 
+    // Phase profile slots (DG_W4A8_MLS_PROF): 0 entry, 1 setup/pull-ready, 2 after pull,
+    //   3 after L1, 4 after L2 loop, 5 after COMB_READY gate, 6 after phase5, 7 exit;
+    //   8 sm_idx, 9 tot_blks | use_sk2<<32, 10 l1 tasks, 11 l2 tasks, 12 quant jobs.
+    mls_prof_ts(P.prof_buf, 0);
     const uint32_t sm_idx = wave_atomic_add_u32(&loc->hf_words[HF_ENTRY_ID], 1u);
 
     // Phase 0-1B: Single-wave fast setup + rank_barrier(0) + transposed Pull table
@@ -1331,6 +1412,7 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
         wave_spin_ge_u32(&loc->hf_words[HF_PULL_READY], 1u);
     }
     asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)\n" ::: "memory");
+    mls_prof_ts(P.prof_buf, 1);
 
     const uint32_t tot_blks     = ld_u32_smem(&loc->hf_words[HF_TOT_BLKS]);
     const uint32_t recv_total_u = ld_u32_smem(&loc->hf_words[HF_RECV_TOT]);
@@ -1342,10 +1424,14 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
     const int topk              = P.topk;
     const int active_etot       = num_ranks * epr;
     const FastDivU32 div_nr     = FastDivU32::unpack_u64(P.div_nr_pk);
+    mls_prof_val(P.prof_buf, 8, uint64_t(sm_idx));
+    mls_prof_val(P.prof_buf, 9, uint64_t(tot_blks) | (uint64_t(use_sk2) << 32));
 
     // Phase 2B: All-wave parallel dynamic Pull
     decode_pull_1wave_loop(loc, peers_u, P.u_off, num_ranks, active_etot, H, recv_total_u, div_nr, lane_id);
     asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
+    mls_prof_ts(P.prof_buf, 2);
+    uint32_t prof_l1_cnt = 0u, prof_l2_cnt = 0u, prof_q_cnt = 0u;
 
     // Phase 2C-2D: 1-wave BM=16 L1 GEMM (with Dynamic Split-K=2 when tot_blks<=16 & max_ec<=16) + Inline 1-wave Quant
     {
@@ -1372,6 +1458,7 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
             const uint32_t tk = wave_atomic_add_u32(&loc->ticket_l1, 1u);
             if (tk >= tot_tasks) break;
 
+            ++prof_l1_cnt;
             const bool     is_sk1 = use_sk2 && (tk >= base_tasks);
             const uint32_t sub_tk = is_sk1 ? (tk - base_tasks) : tk;
             const uint32_t pb     = __builtin_hcu_readfirstlane(div_l1w.div(sub_tk));
@@ -1507,9 +1594,12 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
                 __threadfence();
                 (void)wave_atomic_add_u32(q_done + pb, 4u);
                 (void)wave_atomic_add_u32(&loc->q_all_done, 1u);
+                ++prof_q_cnt;
             }
         }
     }
+    mls_prof_ts(P.prof_buf, 3);
+    mls_prof_val(P.prof_buf, 10, uint64_t(prof_l1_cnt));
 
     // Phase 3: 1-wave BM=16 L2 GEMM (with Dynamic Split-K=2) + Direct BF16 P2P Combine (NO Phase 4!)
     {
@@ -1539,6 +1629,7 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
 
             const bool     is_sk1 = use_sk2 && (tk >= base_tasks);
             const uint32_t sub_tk = is_sk1 ? (tk - base_tasks) : tk;
+            ++prof_l2_cnt;
             const uint32_t pb     = __builtin_hcu_readfirstlane(div_l2w.div(sub_tk));
             const uint32_t rem    = __builtin_hcu_readfirstlane(sub_tk - pb * uint32_t(n_l2_waves));
             const uint32_t tile_n = rem >> 2;
@@ -1624,6 +1715,8 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
             }
         }
 
+        mls_prof_ts(P.prof_buf, 4);
+        mls_prof_val(P.prof_buf, 11, uint64_t(prof_l2_cnt));
         if (l2_done_here > 0u) {
             hf_fence_system();
             (void)wave_atomic_add_u32(&loc->hf_words[HF_L2_DONE], l2_done_here);
@@ -1637,6 +1730,7 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
         }
         asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
     }
+    mls_prof_ts(P.prof_buf, 5);
 
     // Phase 5: Direct BF16 TopK-Sum + Non-Blocking Slot Retirement
     {
@@ -1645,6 +1739,7 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
         decode_phase5_bf16_topksum_wave(loc, my_c, topk_w, P.out_y, P.T, H, topk, div_l2, lane_id);
 
         hf_fence_system();
+        mls_prof_ts(P.prof_buf, 6);
         const uint32_t prev = wave_atomic_add_u32(&loc->hf_words[HF_EXITED], 1u);
         if (prev == uint32_t(nblks - 1)) {
             if (lane_id == 0) {
@@ -1652,7 +1747,9 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
                                    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
         }
+        mls_prof_ts(P.prof_buf, 7);
     }
+    (void)prof_q_cnt;
 }
 
 // ============================================================================
@@ -1666,25 +1763,143 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
 {
     __shared__ __align__(256) char smem_a[8192];
     __shared__ uint32_t sm_ctl[4];
+    __shared__ float    sm_wmax[4];
+    __shared__ int32_t  sm_wsum[4];
+    __shared__ float    sm_rscale;
     const int tid = int(threadIdx.x);
     const int nblks = int(gridDim.x);
     const int warp_id = __builtin_hcu_readfirstlane(tid >> 6);
     const int lane_id = tid & 63;
     LocalWorkHeader* const loc_g = P.loc;
 
-    if (tid == 0) {
-        sm_ctl[0] = __hip_atomic_fetch_add(&loc_g->hf_words[HF_ENTRY_ID], 1u,
-                                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    // Phase profile slots (DG_W4A8_MLS_PROF): 0 entry, 1 setup/pull-ready, 2 after pull,
+    //   3 after L1, 4 after L2 loop, 5 after COMB_READY gate, 6 after phase5, 7 exit;
+    //   8 sm_idx, 9 tot_blks, 10 l1 tasks, 11 l2 tasks.
+    if (tid == 0) mls_prof_ts(P.prof_buf, 0);
+    uint32_t sm_idx = 0u;
+    uint64_t ep_cur = 0ull;
+    if (P.prep_inline) {
+        // Zero-spin D-A2: HIP stream serialization guarantees all CTAs of launch N-1 have
+        // exited (and updated device_epoch & reset prep_quant_done=0) before launch N starts.
+        // Thus device_epoch is immutable during launch N, so every CTA computes ep_cur = ep_old+1
+        // immediately at t=0 without any prep_arrive 288-CTA spin barrier.
+        LocalWorkHeader* loc = loc_g;
+        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)\n" ::: "memory");
+        sm_idx = uint32_t(blockIdx.x);
+        ep_cur = ld_u64_smem(&loc->device_epoch) + 1ull;
+        const int num_ranks = P.num_ranks;
+        if (sm_idx == 0u) {
+            if (ep_cur > 2ull && tid < num_ranks) {
+                const uint64_t need = ep_cur - 2ull;
+                while (__hip_atomic_load(&loc->peers_mb[tid]->retired_epoch,
+                                         __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < need) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+            __syncthreads();
+            const uint32_t max_blks = loc->max_blks;
+            uint32_t* blk_arr = loc->blk_arrived;
+            uint32_t* l1_dn   = loc->l1_done;
+            uint32_t* q_dn    = loc->q_done;
+            for (uint32_t i = uint32_t(tid); i < max_blks; i += 256u) {
+                blk_arr[i] = 0u;
+                l1_dn[i]   = 0u;
+                q_dn[i]    = 0u;
+            }
+            const int num_experts = num_ranks * P.epr;
+            for (int i = tid; i < num_experts; i += 256) {
+                loc->send_cnt[i] = 0u;
+            }
+            // Clear all hf_words EXCEPT HF_PULL_READY (which is epoch-stamped to ep_cur).
+            if (tid < 16 && tid != HF_PULL_READY) loc->hf_words[tid] = 0u;
+            if (tid == 0) {
+                loc->ticket_l1  = 0u;
+                loc->ticket_l2  = 0u;
+                loc->req_head   = 0u;
+                loc->q_all_done = 0u;
+            }
+            __threadfence();
+            __syncthreads();
+        } else {
+            const int Tq = P.T;
+            if (Tq > 0) {
+                const uint32_t qslot = uint32_t((ep_cur - 1ull) & 1ull);
+                uint8_t* slot_base = reinterpret_cast<uint8_t*>(ld_u64_smem(&loc->slot_my_u[qslot]));
+                const uint16_t* prep_x  = P.prep_x;
+                const void* prep_ti     = P.prep_topk_idx;
+                const void* prep_tw     = P.prep_topk_w;
+                int8_t*   out_i8   = reinterpret_cast<int8_t*>(slot_base + P.u_off.off_in_i8);
+                uint64_t* out_sfr  = reinterpret_cast<uint64_t*>(slot_base + P.u_off.off_in_sfrsum);
+                float*    out_sc   = reinterpret_cast<float*>(slot_base + P.u_off.off_in_sf);
+                int64_t*  out_ti   = reinterpret_cast<int64_t*>(slot_base + P.u_off.off_in_topk_idx);
+                float*    out_tw   = reinterpret_cast<float*>(slot_base + P.u_off.off_in_topk_w);
+                const bool i64 = (P.prep_flags & 1) != 0;
+                const bool wbf = (P.prep_flags & 2) != 0;
+                uint32_t rows_done = 0u;
+                while (true) {
+                    if (tid == 0) {
+                        sm_ctl[0] = (__hip_atomic_load(&loc->prep_arrive, __ATOMIC_RELAXED,
+                                                       __HIP_MEMORY_SCOPE_AGENT) < uint32_t(Tq))
+                                  ? atomicAdd(&loc->prep_arrive, 1u) : uint32_t(Tq);
+                    }
+                    __syncthreads();
+                    const uint32_t row = __builtin_hcu_readfirstlane(sm_ctl[0]);
+                    __syncthreads();
+                    if (row >= uint32_t(Tq)) break;
+                    if (rows_done == 0u) {
+                        if (ep_cur > 2ull && tid < num_ranks) {
+                            const uint64_t need = ep_cur - 2ull;
+                            while (__hip_atomic_load(&loc->peers_mb[tid]->retired_epoch,
+                                                     __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < need) {
+                                __builtin_amdgcn_s_sleep(1);
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    if (i64) {
+                        if (wbf) mls_preprocess_one_row<256, true, true>(
+                            prep_x, prep_ti, prep_tw, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), P.H, P.topk);
+                        else mls_preprocess_one_row<256, true, false>(
+                            prep_x, prep_ti, prep_tw, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), P.H, P.topk);
+                    } else {
+                        if (wbf) mls_preprocess_one_row<256, false, true>(
+                            prep_x, prep_ti, prep_tw, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), P.H, P.topk);
+                        else mls_preprocess_one_row<256, false, false>(
+                            prep_x, prep_ti, prep_tw, out_i8, out_sfr, out_sc, out_ti, out_tw,
+                            sm_wmax, sm_wsum, sm_rscale, int(row), P.H, P.topk);
+                    }
+                    __syncthreads();
+                    ++rows_done;
+                }
+                if (rows_done > 0u) {
+                    hf_fence_system();
+                    __syncthreads();
+                    if (tid == 0) {
+                        __hip_atomic_fetch_add(&loc->prep_quant_done, rows_done,
+                                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+            }
+        }
+    } else {
+        if (tid == 0) {
+            sm_ctl[0] = __hip_atomic_fetch_add(&loc_g->hf_words[HF_ENTRY_ID], 1u,
+                                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        sm_idx = __builtin_hcu_readfirstlane(sm_ctl[0]);
+        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)\n" ::: "memory");
+        ep_cur = ld_u64_smem(&loc_g->device_epoch);
     }
-    __syncthreads();
-    const uint32_t sm_idx = __builtin_hcu_readfirstlane(sm_ctl[0]);
 
     // Phase 0-1B + Phase 2B (scoped so MlsFusedParams P does not stay live into GEMM phases!)
     uint32_t tot_blks = 0u;
     {
         LocalWorkHeader* loc = loc_g;
-        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)\n" ::: "memory");
-        const uint64_t ep = ld_u64_smem(&loc->device_epoch);
+        const uint64_t ep = ep_cur;
         const uint32_t slot = uint32_t((ep - 1ull) & 1ull);
         uint8_t* const* peers_u = reinterpret_cast<uint8_t* const*>(ld_u64_smem(&loc->slot_peers_u[slot]));
         uint8_t* const* peers_c = reinterpret_cast<uint8_t* const*>(ld_u64_smem(&loc->slot_peers_c[slot]));
@@ -1692,19 +1907,24 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
         HangFixMailbox* my_mb   = reinterpret_cast<HangFixMailbox*>(ld_u64_smem(&loc->my_mb));
 
         if (sm_idx == 0u) {
-            decode_setup_phase01<256>(P, loc, ep, peers_u, peers_c, my_c, my_mb, tid, lane_id);
+            decode_setup_phase01<256>(P, loc, ep, peers_u, peers_c, my_c, my_mb, tid, lane_id, smem_a);
         } else {
             if (tid == 0) {
                 while (__hip_atomic_load(&loc->hf_words[HF_PULL_READY],
-                                         __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
-                    __builtin_amdgcn_s_sleep(1);
+                                         __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < uint32_t(ep)) {
+                    __builtin_amdgcn_s_sleep(4);
                 }
             }
             __syncthreads();
         }
+        if (tid == 0) mls_prof_ts(P.prof_buf, 1);
         asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)\n" ::: "memory");
 
         tot_blks = ld_u32_smem(&loc->hf_words[HF_TOT_BLKS]);
+        if (tid == 0) {
+            mls_prof_val(P.prof_buf, 8, uint64_t(sm_idx));
+            mls_prof_val(P.prof_buf, 9, uint64_t(tot_blks));
+        }
         const uint32_t recv_total_u = ld_u32_smem(&loc->hf_words[HF_RECV_TOT]);
         const int num_ranks         = P.num_ranks;
         const int active_etot       = num_ranks * P.epr;
@@ -1715,8 +1935,10 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
         __syncthreads();
         asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
     }
+    if (tid == 0) mls_prof_ts(P.prof_buf, 2);
 
     // Phase 2C-2D: 4-wave adaptive BM=16/32/64 L1 GEMM + Inline 4-wave Quant
+    uint32_t prof_l1_cnt = 0u, prof_l2_cnt = 0u;
     {
         LocalWorkHeader* loc = loc_g;
         const int8_t*   w13_ob      = reinterpret_cast<const int8_t*>(ld_u64_smem(&loc->phase_args[0]));
@@ -1745,6 +1967,7 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             __syncthreads();
             const uint32_t tk = __builtin_hcu_readfirstlane(sm_ctl[0]);
             if (tk >= tot_tasks) break;
+            ++prof_l1_cnt;
 
             const uint32_t pb    = __builtin_hcu_readfirstlane(div_l1.div(tk));
             const uint32_t n_blk = __builtin_hcu_readfirstlane(tk - pb * uint32_t(n_blk_l1));
@@ -1857,6 +2080,10 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             }
         }
     }
+    if (tid == 0) {
+        mls_prof_ts(P.prof_buf, 3);
+        mls_prof_val(P.prof_buf, 10, uint64_t(prof_l1_cnt));
+    }
 
     // Phase 3: 4-wave adaptive BM=16/32/64 L2 GEMM
     {
@@ -1894,6 +2121,7 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             s_bar_lgkm();
             const uint32_t tk = __builtin_hcu_readfirstlane(sm_ctl[0]);
             if (tk >= tot_tasks) break;
+            ++prof_l2_cnt;
 
             const uint32_t pb     = __builtin_hcu_readfirstlane(div_l2.div(tk));
             const uint32_t tile_n = __builtin_hcu_readfirstlane(tk - pb * uint32_t(n_blk_l2));
@@ -1975,6 +2203,10 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             }
             ++l2_done_here;
         }
+        if (tid == 0) {
+            mls_prof_ts(P.prof_buf, 4);
+            mls_prof_val(P.prof_buf, 11, uint64_t(prof_l2_cnt));
+        }
 
         if (l2_done_here > 0u) {
             hf_fence_system();
@@ -2017,6 +2249,9 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             }
             __syncthreads();
             asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
+        }
+        if constexpr (kBf16Combine) {
+            if (tid == 0) mls_prof_ts(P.prof_buf, 5);
         }
     }
 
@@ -2109,6 +2344,9 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
         }
         __syncthreads();
         asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
+        if constexpr (!kBf16Combine) {
+            if (tid == 0) mls_prof_ts(P.prof_buf, 5);
+        }
     }
 
     // Phase 5: TopK-Sum + Non-Blocking Slot Retirement
@@ -2227,6 +2465,7 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             }
         }
 
+        if (tid == 0) mls_prof_ts(P.prof_buf, 6);
         hf_fence_system();
         __syncthreads();
         if (tid == 0) {
@@ -2235,11 +2474,18 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             if (prev == uint32_t(nblks - 1)) {
                 auto* my_mb = reinterpret_cast<HangFixMailbox*>(loc->phase_args[11]);
                 const uint64_t ep = loc->phase_args[12];
+                loc->device_epoch    = ep;
+                loc->prep_arrive     = 0u;
+                loc->prep_quant_done = 0u;
+                __threadfence();
                 __hip_atomic_store(&my_mb->retired_epoch, ep,
                                    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
+            mls_prof_ts(P.prof_buf, 7);
         }
     }
+    (void)prof_l1_cnt;
+    (void)prof_l2_cnt;
 }
 
 }  // namespace deep_gemm::mega::w4a8_mls

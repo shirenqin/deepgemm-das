@@ -275,6 +275,64 @@ w4a8_mls_repack_weights(
             w2_ob.unsqueeze(-1).unsqueeze(-1),  w2s_ob};
 }
 
+// D-A2: deferred host-side preprocess state. When the next launch will use the 4-wave
+// decode kernel, w4a8_mls_prepare_and_preprocess() only stashes the input pointers and
+// w4a8_mls_launch() runs prepare + row-quantize inline inside the decode kernel.
+struct MlsDeferredPrep {
+    bool active = false;
+    void* local_ptr = nullptr;
+    const void* x = nullptr;
+    const void* ti = nullptr;
+    const void* tw = nullptr;
+    int num_tokens = 0, num_ranks = 0, num_experts = 0, t_max = 0, hidden = 0, num_topk = 0;
+    bool idx_i64 = false, w_bf16 = false;
+};
+static std::vector<MlsDeferredPrep> g_deferred_preps;
+
+static MlsDeferredPrep* find_deferred_prep(void* local_ptr) {
+    for (auto& e : g_deferred_preps) {
+        if (e.active && e.local_ptr == local_ptr) return &e;
+    }
+    return nullptr;
+}
+static void clear_deferred_prep(void* local_ptr) {
+    for (auto& e : g_deferred_preps) {
+        if (e.local_ptr == local_ptr) e.active = false;
+    }
+}
+static bool mls_decode_selection(int decode_mode, int bf16_ovr, int t_max, int T,
+                                 int num_topk, int epr, bool& use_bf16, bool& use_decode)
+{
+    use_bf16   = (decode_mode == 0)
+               ? false
+               : ((t_max <= 256) && ((bf16_ovr >= 0) ? (bf16_ovr != 0) : true));
+    use_decode = (decode_mode > 0) ||
+                 ((decode_mode < 0) &&
+                  (T <= 128 && int64_t(T) * num_topk < 16ll * epr));
+    return use_decode;
+}
+
+static void mls_launch_prepare_preprocess_now(
+    LocalWorkHeader* loc, const UncachedIpcOffsets& u_off,
+    const void* x_bf16, const void* topk_idx, const void* topk_weights,
+    int num_ranks, int num_experts, int num_tokens, int hidden, int num_topk,
+    bool idx_i64, bool w_bf16, hipStream_t stream)
+{
+    if (num_tokens <= 2) {
+        launch_w4a8_mls_prepare_and_preprocess_small(
+            loc, u_off, x_bf16, topk_idx, topk_weights,
+            num_ranks, num_experts, num_tokens, hidden, num_topk, idx_i64, w_bf16, stream);
+        mls_hip_check(hipGetLastError());
+    } else {
+        w4a8_mls_prepare_kernel<<<1, 256, 0, stream>>>(loc, num_ranks, num_experts);
+        mls_hip_check(hipGetLastError());
+        launch_w4a8_mls_preprocess_int8(
+            x_bf16, topk_idx, topk_weights,
+            loc, u_off, num_tokens, hidden, num_topk, idx_i64, w_bf16, stream);
+        mls_hip_check(hipGetLastError());
+    }
+}
+
 static void w4a8_mls_prepare_and_preprocess(
     torch::Tensor x_bf16,
     torch::Tensor topk_idx,
@@ -315,21 +373,55 @@ static void w4a8_mls_prepare_and_preprocess(
     const bool idx_i64 = (topk_idx.scalar_type() == torch::kInt64);
     const bool w_bf16  = (topk_weights.scalar_type() == torch::kBFloat16);
 
-    if (num_tokens <= 2) {
-        // 1-CTA fused Prepare + Tiny-T Preprocess (T <= 2): saves 1 launch under CUDA Graph!
-        // For T >= 3, multi-CTA preprocess runs all rows in parallel across CUs (~50-95us faster at T=8..16).
-        launch_w4a8_mls_prepare_and_preprocess_small(
-            loc, u_off, x_bf16.data_ptr(), topk_idx.data_ptr(), topk_weights.data_ptr(),
-            num_ranks, num_experts, num_tokens, hidden, num_topk, idx_i64, w_bf16, stream);
-        mls_hip_check(hipGetLastError());
-    } else {
-        w4a8_mls_prepare_kernel<<<1, 256, 0, stream>>>(loc, num_ranks, num_experts);
-        mls_hip_check(hipGetLastError());
-        launch_w4a8_mls_preprocess_int8(
-            x_bf16.data_ptr(), topk_idx.data_ptr(), topk_weights.data_ptr(),
-            loc, u_off, num_tokens, hidden, num_topk, idx_i64, w_bf16, stream);
-        mls_hip_check(hipGetLastError());
+    // D-A2: defer when the upcoming launch will use the 4-wave decode kernel
+    {
+        const int decode_mode = mls_env_int("DG_W4A8_MLS_DECODE", -1);
+        const int bf16_ovr    = mls_env_int("DG_W4A8_MLS_DECODE_BF16", -1);
+        const bool fuse_prep  = (mls_env_int("DG_W4A8_MLS_FUSE_PREP", 1) != 0);
+        const int fuse_prep_tmax = mls_env_int("DG_W4A8_MLS_FUSE_PREP_TMAX", 32);
+        bool use_bf16 = false, use_decode = false;
+        mls_decode_selection(decode_mode, bf16_ovr, t_max, num_tokens, num_topk,
+                             static_cast<int>(epr), use_bf16, use_decode);
+        const bool want_1w = use_bf16 && (decode_mode == 1);
+        const bool want_v42_fused_prep = (!use_decode && use_bf16 && num_tokens <= 128 &&
+                                          hidden == 6144 && num_topk == 8);
+        if (fuse_prep && ((use_decode && !want_1w && num_tokens <= fuse_prep_tmax) || want_v42_fused_prep)) {
+            MlsDeferredPrep* e = find_deferred_prep(local_buf.data_ptr());
+            if (!e) {
+                g_deferred_preps.emplace_back();
+                e = &g_deferred_preps.back();
+            }
+            e->active = true;
+            e->local_ptr = local_buf.data_ptr();
+            e->x = x_bf16.data_ptr();
+            e->ti = topk_idx.data_ptr();
+            e->tw = topk_weights.data_ptr();
+            e->num_tokens = num_tokens;
+            e->num_ranks = num_ranks;
+            e->num_experts = num_experts;
+            e->t_max = t_max;
+            e->hidden = hidden;
+            e->num_topk = num_topk;
+            e->idx_i64 = idx_i64;
+            e->w_bf16 = w_bf16;
+            return;
+        }
+        clear_deferred_prep(local_buf.data_ptr());
     }
+
+    mls_launch_prepare_preprocess_now(
+        loc, u_off, x_bf16.data_ptr(), topk_idx.data_ptr(), topk_weights.data_ptr(),
+        num_ranks, num_experts, num_tokens, hidden, num_topk, idx_i64, w_bf16, stream);
+}
+
+// Optional per-CTA phase timestamp buffer (DG_W4A8_MLS_PROF=1): [CTAs * 16] uint64 slots
+// written by the kernels from __builtin_amdgcn_s_memrealtime().
+static torch::Tensor g_w4a8_mls_prof_buf;
+
+static torch::Tensor w4a8_mls_prof_fetch() {
+    TORCH_CHECK(g_w4a8_mls_prof_buf.defined(),
+                "W4A8 MLS prof buffer is not allocated (set DG_W4A8_MLS_PROF=1)");
+    return g_w4a8_mls_prof_buf.cpu().clone();
 }
 
 static void w4a8_mls_launch(
@@ -388,7 +480,7 @@ static void w4a8_mls_launch(
     const bool is_v41 = (hidden == 5120 && ih == 2304 && (num_topk == 6 || num_topk == 3));
     const bool is_v42 = (hidden == 6144 && ih == 2048 && num_topk == 8);
     const int def_p     = is_v41 ? 24
-                        : is_v42 ? ((T <= 512) ? 16 : 24)
+                        : is_v42 ? ((T <= 64) ? 8 : (T <= 128) ? 12 : (T <= 512) ? 16 : 24)
                         : (ih <= 1536 ? ((T <= 512) ? 16 : 32) : ((T <= 512) ? 16 : 24));
     const int def_p_hot = is_v41 ? 48
                         : is_v42 ? ((T <= 512) ? 24 : 48)
@@ -404,14 +496,12 @@ static void w4a8_mls_launch(
     // Decode mode selection:
     //   DG_W4A8_MLS_DECODE: -1=auto, 0=force prefill, 1=force Decode1W, 4=force Decode4W
     //   DG_W4A8_MLS_DECODE_BF16: -1=auto (true iff t_max <= 256), 0=INT8-Blk256, 1=BF16
+    // BF16 combine is only sized by CombineIpcOffsets for t_max <= 256; clamp it so
+    // forcing BF16 at larger t_max falls back to INT8-Blk256 instead of overflowing.
     const int decode_mode = mls_env_int("DG_W4A8_MLS_DECODE", -1);
     const int bf16_ovr    = mls_env_int("DG_W4A8_MLS_DECODE_BF16", -1);
-    const bool use_bf16   = (decode_mode == 0)
-                          ? false
-                          : ((bf16_ovr >= 0) ? (bf16_ovr != 0) : (t_max <= 256));
-    const bool use_decode = (decode_mode > 0) ||
-                            ((decode_mode < 0) &&
-                             (use_bf16 || (T <= 128 && int64_t(T) * num_topk < 16ll * epr)));
+    bool use_bf16 = false, use_decode = false;
+    mls_decode_selection(decode_mode, bf16_ovr, t_max, T, num_topk, epr, use_bf16, use_decode);
 
     const auto u_off = UncachedIpcOffsets::compute(num_ranks, epr, t_max, num_topk, hidden);
     const auto c_off = CombineIpcOffsets::compute(t_max, num_topk, hidden);
@@ -442,10 +532,53 @@ static void w4a8_mls_launch(
     P.P_hot       = p_hot;
     P.clamp_val   = activation_clamp;
 
+    // Optional per-CTA phase timestamps (DG_W4A8_MLS_PROF=1): 16 uint64 slots per CTA from
+    // __builtin_amdgcn_s_memrealtime() (25 MHz, 40 ns resolution, GPU-global synchronized).
+    P.prof_buf = nullptr;
+    if (mls_env_int("DG_W4A8_MLS_PROF", 0) != 0) {
+        const int64_t n = int64_t(num_cu) * 16 * 16;
+        if (!g_w4a8_mls_prof_buf.defined() || g_w4a8_mls_prof_buf.numel() < n) {
+            g_w4a8_mls_prof_buf = torch::zeros(
+                {n}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA));
+        } else {
+            g_w4a8_mls_prof_buf.zero_();
+        }
+        P.prof_buf = reinterpret_cast<uint64_t*>(g_w4a8_mls_prof_buf.data_ptr<int64_t>());
+    }
+
     if (use_decode) {
-        const bool want_1w = use_bf16 && (
-            (decode_mode == 1) ||
-            ((decode_mode < 0) && (T <= 128) && (int64_t(T) * num_topk <= 2ll * epr)));
+        // 4-wave is the default decode kernel for all T; 1-wave only on explicit request
+        // (validated faster at T=1..64 by 1.5-19 us, and avoids 1w's per-block task overhead).
+        const bool want_1w = use_bf16 && (decode_mode == 1);
+        if (!want_1w) {
+            // D-A2: consume deferred prepare/preprocess state (fused inline into 4w kernel)
+            MlsDeferredPrep* dp = find_deferred_prep(local_buf.data_ptr());
+            if (dp != nullptr) {
+                if (dp->num_tokens == T) {
+                    P.prep_inline   = 1;
+                    P.prep_x        = reinterpret_cast<const uint16_t*>(dp->x);
+                    P.prep_topk_idx = dp->ti;
+                    P.prep_topk_w   = dp->tw;
+                    P.prep_flags    = (dp->idx_i64 ? 1 : 0) | (dp->w_bf16 ? 2 : 0);
+                } else {
+                    // Shape mismatch: fall back to the two-kernel path for the stashed inputs
+                    mls_launch_prepare_preprocess_now(
+                        P.loc, P.u_off, dp->x, dp->ti, dp->tw,
+                        dp->num_ranks, dp->num_experts, dp->num_tokens, dp->hidden, dp->num_topk,
+                        dp->idx_i64, dp->w_bf16, stream);
+                }
+                clear_deferred_prep(local_buf.data_ptr());
+            }
+        } else {
+            MlsDeferredPrep* dp = find_deferred_prep(local_buf.data_ptr());
+            if (dp != nullptr) {
+                mls_launch_prepare_preprocess_now(
+                    P.loc, P.u_off, dp->x, dp->ti, dp->tw,
+                    dp->num_ranks, dp->num_experts, dp->num_tokens, dp->hidden, dp->num_topk,
+                    dp->idx_i64, dp->w_bf16, stream);
+                clear_deferred_prep(local_buf.data_ptr());
+            }
+        }
         if (want_1w) {
             auto launch_dec1w = [&](auto kernel_fn) {
                 int occ = 0;
@@ -483,6 +616,26 @@ static void w4a8_mls_launch(
         return;
     }
 
+    {
+        MlsDeferredPrep* dp = find_deferred_prep(local_buf.data_ptr());
+        if (dp != nullptr) {
+            const bool can_inline_fused = (!force_generic && is_v42 && use_bf16 && fast_math && dp->num_tokens == T);
+            if (can_inline_fused) {
+                P.prep_inline   = 1;
+                P.prep_x        = reinterpret_cast<const uint16_t*>(dp->x);
+                P.prep_topk_idx = dp->ti;
+                P.prep_topk_w   = dp->tw;
+                P.prep_flags    = (dp->idx_i64 ? 1 : 0) | (dp->w_bf16 ? 2 : 0);
+            } else {
+                mls_launch_prepare_preprocess_now(
+                    P.loc, P.u_off, dp->x, dp->ti, dp->tw,
+                    dp->num_ranks, dp->num_experts, dp->num_tokens, dp->hidden, dp->num_topk,
+                    dp->idx_i64, dp->w_bf16, stream);
+            }
+            clear_deferred_prep(local_buf.data_ptr());
+        }
+    }
+
     auto launch_inst = [&](auto kernel_fn) {
         int occ = 0;
         mls_hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel_fn, 256, 0));
@@ -516,13 +669,16 @@ static void w4a8_mls_launch(
             launch_inst(w4a8_mls_fused_kernel<5120, 2304, 3, 0, false, true>);
         }
     } else if (!force_generic && is_v42) {
-        // V4.2 fast path: H=6144, IH=2048, topk=8 (Stage D BM96 dual-instantiation)
+        // V4.2 fast path: H=6144, IH=2048, topk=8 (BF16 direct combine when t_max<=256, else INT8)
         if (!fast_math) {
-            launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, false>);
+            launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, false, false>);
+        } else if (use_bf16) {
+            if (use_bm96) launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, true, true, true>);
+            else          launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, true, true>);
         } else if (use_bm96) {
-            launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, true, true>);
+            launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, true, true, false>);
         } else {
-            launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, true>);
+            launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, true, false>);
         }
     } else {
         // Generic runtime-dimension path: ANY H, IH % 256 == 0, topk in [1, 32]
@@ -581,6 +737,7 @@ void register_w4a8_mls_bindings(pybind11::module& m) {
     m.def("w4a8_mls_launch", &w4a8_mls_launch,
           pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("w4a8_mls_query_occupancy", &w4a8_mls_query_occupancy);
+    m.def("w4a8_mls_prof_fetch", &w4a8_mls_prof_fetch);
 }
 
 }  // namespace deep_gemm::mega::w4a8_mls
