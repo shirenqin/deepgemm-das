@@ -74,16 +74,18 @@ __device__ __forceinline__ U32x4 make_buffer_resource(const void* base, uint32_t
 // Each wave loads 8 rows x 128 B = 1024 B per raw_buffer_load_lds.
 template <int BM, int K, int Waves>
 __device__ __forceinline__ void stage_activation(
-    int8_t* shared, const U32x4& input, int stage, int wave, int lane, int valid_rows) {
+    int8_t* shared, const U32x4& input, int stage, int wave, int lane, int valid_rows,
+    int runtime_k = K) {
     constexpr int kRowStrips = BM / 8;
     constexpr int kTileActBytes = BM * kStepK;
+    const int eff_k = (K > 0) ? K : runtime_k;
     asm volatile("" : "+s"(wave));
     const int row_group = lane >> 3;
     const int panel = ((lane & 7) ^ row_group) * 16;
     #pragma unroll
     for (int strip = wave; strip < kRowStrips; strip += Waves) {
         if (strip * 8 >= valid_rows) break;
-        const int offset = (strip * 8 + row_group) * K + stage * kStepK + panel;
+        const int offset = (strip * 8 + row_group) * eff_k + stage * kStepK + panel;
         auto* lds = shared + (stage % 2) * kTileActBytes + strip * 1024;
         __builtin_amdgcn_raw_buffer_load_lds(
             input, (__attribute__((address_space(3))) int*)lds, 16, offset, 0, 0, 0);
@@ -94,14 +96,16 @@ __device__ __forceinline__ void stage_activation(
 // Waves 0..(BM/16 - 1) each issue one matrix_load_128x16_b8 in parallel (2048 B / strip).
 template <int BM, int K, int Waves>
 __device__ __forceinline__ void stage_activation_mls(
-    bool mls_active, uint64_t strip_base, uint32_t rsrc_w3, uint32_t lds_soff, int stage) {
+    bool mls_active, uint64_t strip_base, uint32_t rsrc_w3, uint32_t lds_soff, int stage,
+    int runtime_k = K) {
 #ifdef __HIP_DEVICE_COMPILE__
     if (mls_active) {
+        const int eff_k = (K > 0) ? K : __builtin_amdgcn_readfirstlane(runtime_k);
         const uint64_t addr = strip_base + static_cast<uint64_t>(stage) * kStepK;
         const I32x4 rsrc{
             static_cast<int>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr))),
             static_cast<int>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr >> 32))),
-            static_cast<int>(K),
+            static_cast<int>(eff_k),
             static_cast<int>(__builtin_amdgcn_readfirstlane(rsrc_w3))};
         const uint32_t soff = __builtin_amdgcn_readfirstlane(lds_soff);
         asm volatile("s_nop 4\n\t"
@@ -157,12 +161,28 @@ __device__ __forceinline__ void read_activations_mls(
 // from HIPC N32 layout [K/64, N/32, 4, 32, 8].
 // Lane offset (panel << 8) + (row << 4) == lane * 16.
 template <int N>
-__device__ __forceinline__ void load_fp4_weights(
-    Fp4WeightPacket& packet, const U32x4& weights, int stage, int n32, int lane) {
+__device__ __forceinline__ void load_fp4_weight_stripe(
+    U32x4& dst_stripe, const U32x4& weights, int stage, int stripe, int n32, int lane,
+    int runtime_n = N) {
     constexpr int kN32Bytes = 4 * 32 * 8;  // 1024 bytes per (k64, n32)
-    const int first = __builtin_amdgcn_readfirstlane((stage * 2 * (N / 32) + n32) * kN32Bytes);
+    const int n32_stride = (N > 0) ? (N / 32) : (__builtin_amdgcn_readfirstlane(runtime_n) >> 5);
+    const int soff = __builtin_amdgcn_readfirstlane(((stage * 2 + stripe) * n32_stride + n32) * kN32Bytes);
     const int lane_offset = lane * 16;
-    const int second = first + (N / 32) * kN32Bytes;
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0"
+                 : "=v"(dst_stripe)
+                 : "v"(lane_offset), "s"(weights), "s"(soff)
+                 : "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void load_fp4_weights(
+    Fp4WeightPacket& packet, const U32x4& weights, int stage, int n32, int lane,
+    int runtime_n = N) {
+    constexpr int kN32Bytes = 4 * 32 * 8;  // 1024 bytes per (k64, n32)
+    const int n32_stride = (N > 0) ? (N / 32) : (__builtin_amdgcn_readfirstlane(runtime_n) >> 5);
+    const int first = __builtin_amdgcn_readfirstlane((stage * 2 * n32_stride + n32) * kN32Bytes);
+    const int lane_offset = lane * 16;
+    const int second = first + n32_stride * kN32Bytes;
     asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0"
                  : "=v"(packet.stripes[0])
                  : "v"(lane_offset), "s"(weights), "s"(first)
@@ -240,25 +260,33 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
     float clamp,
     bool fast_math,
     int k_stage_begin = 0,
-    int k_stage_end = K / kStepK,
+    int k_stage_end = -1,
     float* split_buf = nullptr,
     uint32_t* split_cnt = nullptr,
-    uint32_t* split_ready = nullptr) {
+    uint32_t* split_ready = nullptr,
+    int runtime_n = N,
+    int runtime_k = K) {
+    constexpr bool kStaticN = (N > 0);
+    constexpr bool kStaticK = (K > 0);
     static_assert(BM == 16 || BM == 32 || BM == 48 || BM == 64);
     static_assert(Columns == 64 || Columns == 128 || Columns == 256 || Columns == 512);
     static_assert(Waves == 2 || Waves == 4 || Waves == 8);
-    static_assert(K % (2 * kStepK) == 0);
-    static_assert(N % Columns == 0);
+    static_assert(!kStaticK || (K % (2 * kStepK) == 0));
+    static_assert(!kStaticN || (N % Columns == 0));
     static_assert(QuantGroup == 128 || QuantGroup == 256);
-    static_assert(!GateUp || ((N / 2) % QuantGroup == 0 && Columns == 2 * QuantGroup));
-    static_assert(GateUp || (K % QuantGroup == 0));
+    static_assert(!GateUp || Columns == 2 * QuantGroup);
+    static_assert(!GateUp || !kStaticN || ((N / 2) % QuantGroup == 0));
+    static_assert(GateUp || !kStaticK || (K % QuantGroup == 0));
+
+    const int eff_n = kStaticN ? N : __builtin_amdgcn_readfirstlane(runtime_n);
+    const int eff_k = kStaticK ? K : __builtin_amdgcn_readfirstlane(runtime_k);
 
     constexpr int kTileActBytes = BM * kStepK;
     constexpr int kMGroups      = BM / 16;
     constexpr int kMWaves       = (!GateUp && BM == 64 && Waves == 8 && Columns <= 256) ? 2 : 1;
     constexpr int kNWaves       = Waves / kMWaves;
     constexpr int kMPerWave     = kMGroups / kMWaves;
-    constexpr int stages        = K / kStepK;
+    const int stages            = eff_k / kStepK;
     constexpr int kPairBands    = GateUp
         ? ((Columns > kNWaves * 64) ? (Columns / (kNWaves * 64)) : 1)
         : 1;
@@ -301,8 +329,9 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
     };
 
     auto* shared = reinterpret_cast<int8_t*>(scratch);
-    const auto lhs = make_buffer_resource(matrix_a, static_cast<uint32_t>(valid_rows * K));
-    const auto rhs = make_buffer_resource(matrix_b, static_cast<uint32_t>(N * (K / 2)));
+    const auto lhs = make_buffer_resource(matrix_a, static_cast<uint32_t>(valid_rows * eff_k));
+    const auto rhs = make_buffer_resource(
+        matrix_b, static_cast<uint32_t>(static_cast<uint64_t>(eff_n) * (eff_k >> 1)));
     const uint32_t lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared));
     // BM == 16 address temps (zeroed for kUseMlsA so BM>=32 does not allocate VGPRs for them).
     const uint32_t a_first  = kUseMlsA ? 0u : (lds + (m_base_rows + row) * kStepK + (panel ^ (row & 7)) * 16);
@@ -318,7 +347,7 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
     const int mls_strip_rows = mls_active ? min(16, valid_rows - wave * 16) : 16;
     const uint32_t mls_rsrc_w3 = static_cast<uint32_t>(16 - mls_strip_rows) << 8;
     const uint64_t mls_strip_base =
-        reinterpret_cast<uint64_t>(matrix_a) + static_cast<uint64_t>(wave * 16) * K;
+        reinterpret_cast<uint64_t>(matrix_a) + static_cast<uint64_t>(wave * 16) * eff_k;
     const uint32_t mls_lds_slot[2] = {
         (lds + static_cast<uint32_t>(wave * 2048)) | 0x80000000u,
         (lds + static_cast<uint32_t>(kTileActBytes + wave * 2048)) | 0x80000000u};
@@ -330,45 +359,65 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
         static_cast<uint32_t>(__builtin_amdgcn_readfirstlane((lds + static_cast<uint32_t>(kTileActBytes) + m_base_rows * kStepK + 1024u) | 0x80000000u))};
 
     if constexpr (!GateUp) {
-        constexpr int kL2Groups = K / QuantGroup;
-        constexpr int kSfRowStride = K / 128;
-        for (int r = static_cast<int>(threadIdx.x); r < BM; r += static_cast<int>(blockDim.x)) {
-            if (r < valid_rows) {
-                const float* src_s = a_scale + r * kSfRowStride;
-                float sc[kL2Groups];
-                #pragma unroll
-                for (int g = 0; g < kL2Groups; ++g) sc[g] = src_s[g];
-                l2_ratios[r] = sc[kL2Groups - 1] * kWfp4a8Bf8Restore;
-                #pragma unroll
-                for (int g = 1; g < kL2Groups; ++g) {
-                    l2_ratios[g * BM + r] = sc[g - 1] * __frcp_rn(sc[g]);
+        if constexpr (kStaticK) {
+            constexpr int kL2Groups = K / QuantGroup;
+            constexpr int kSfRowStride = K / 128;
+            for (int r = static_cast<int>(threadIdx.x); r < BM; r += static_cast<int>(blockDim.x)) {
+                if (r < valid_rows) {
+                    const float* src_s = a_scale + r * kSfRowStride;
+                    float sc[kL2Groups];
+                    #pragma unroll
+                    for (int g = 0; g < kL2Groups; ++g) sc[g] = src_s[g];
+                    l2_ratios[r] = sc[kL2Groups - 1] * kWfp4a8Bf8Restore;
+                    #pragma unroll
+                    for (int g = 1; g < kL2Groups; ++g) {
+                        l2_ratios[g * BM + r] = sc[g - 1] * __frcp_rn(sc[g]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int g = 0; g < kL2Groups; ++g) l2_ratios[g * BM + r] = 1.0f;
                 }
-            } else {
-                #pragma unroll
-                for (int g = 0; g < kL2Groups; ++g) l2_ratios[g * BM + r] = 1.0f;
+            }
+        } else {
+            const int l2_groups = eff_k / QuantGroup;
+            const int sf_row_stride = eff_k >> 7;
+            for (int r = static_cast<int>(threadIdx.x); r < BM; r += static_cast<int>(blockDim.x)) {
+                if (r < valid_rows) {
+                    const float* src_s = a_scale + r * sf_row_stride;
+                    float prev_sc = src_s[0];
+                    for (int g = 1; g < l2_groups; ++g) {
+                        const float cur_sc = src_s[g];
+                        l2_ratios[g * BM + r] = prev_sc * __frcp_rn(cur_sc);
+                        prev_sc = cur_sc;
+                    }
+                    l2_ratios[r] = prev_sc * kWfp4a8Bf8Restore;
+                } else {
+                    for (int g = 0; g < l2_groups; ++g) l2_ratios[g * BM + r] = 1.0f;
+                }
             }
         }
     }
 
     constexpr bool kSingleBufWeights = (BM == 64 && kBands >= 2);
     constexpr bool kAllowSplitK = (BM == 16 && GateUp && Columns == 512);
+    const int eff_k_stage_end = (k_stage_end >= 0) ? k_stage_end : stages;
     const int stage_begin = kAllowSplitK ? k_stage_begin : 0;
-    const int stage_end   = kAllowSplitK ? k_stage_end   : stages;
+    const int stage_end   = kAllowSplitK ? eff_k_stage_end : stages;
     F32x4 acc[kBands][kMPerWave][2]{};
     Fp4WeightPacket weights[kSingleBufWeights ? 1 : 2][kBands];
 
     if constexpr (kUseMlsA) {
-        stage_activation_mls<BM, K, Waves>(mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[0], stage_begin);
+        stage_activation_mls<BM, K, Waves>(mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[0], stage_begin, eff_k);
     } else {
-        stage_activation<BM, K, Waves>(shared, lhs, stage_begin, wave, lane, valid_rows);
+        stage_activation<BM, K, Waves>(shared, lhs, stage_begin, wave, lane, valid_rows, eff_k);
     }
     if (math_wave) {
         #pragma unroll
         for (int band = 0; band < kBands; ++band) {
             const int n32 = band_n32(band);
-            load_fp4_weights<N>(weights[0][band], rhs, stage_begin, n32, lane);
+            load_fp4_weights<N>(weights[0][band], rhs, stage_begin, n32, lane, eff_n);
             if constexpr (!kSingleBufWeights) {
-                load_fp4_weights<N>(weights[1][band], rhs, stage_begin + 1, n32, lane);
+                load_fp4_weights<N>(weights[1][band], rhs, stage_begin + 1, n32, lane, eff_n);
             }
         }
     }
@@ -378,12 +427,99 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
     auto execute_stage = [&](auto active_m_tag, auto slot_tag, int stage) {
         constexpr int ActiveM = decltype(active_m_tag)::value;
         constexpr int slot = decltype(slot_tag)::value;
+        if constexpr (kSingleBufWeights) {
+            // Half-Stage Ping-Pong Weight Pipeline (0 extra VGPRs, 100% HBM/MMAC overlap):
+            // On entry: mls(stage) and stripes[0](stage) are complete; stripes[1](stage) is in flight
+            // (except stage == stage_begin where both stripes[0] and stripes[1] are complete).
+            if (math_wave) {
+                ActFragment a_frag[ActiveM];
+                if constexpr (kUseMlsA) {
+                    read_activations_mls<ActiveM>(mls_read_h0[slot], a_frag);
+                } else if constexpr (GateUp) {
+                    static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
+                    asm volatile("ds_read_b64 %0, %2 offset:%c4\n\t"
+                                 "ds_read_b64 %1, %3 offset:%c4\n\t"
+                                 "s_waitcnt lgkmcnt(0)"
+                                 : "=&v"(a_frag[0].halves[0]), "=&v"(a_frag[0].halves[1])
+                                 : "v"(a_first_lo), "v"(a_first_hi), "n"(slot * kTileActBytes)
+                                 : "memory");
+                } else {
+                    static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
+                    asm volatile("ds_read_b128 %0, %1 offset:%c2\n\t"
+                                 "s_waitcnt lgkmcnt(0)"
+                                 : "=&v"(a_frag[0].words)
+                                 : "v"(a_first), "n"(slot * kTileActBytes)
+                                 : "memory");
+                }
+                #pragma unroll
+                for (int band = 0; band < kBands; ++band)
+                    accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[0][band], 0, bf8_mask);
+
+                // Drain stripes[1](stage) right before Half 1 uses it (hidden by Half 0 MMAC).
+                wait_global();
+            }
+            // Issue mls(stage+1) and stripes[0](stage+1) to overlap with Half 1 MMAC.
+            if (stage + 1 < stage_end) {
+                if constexpr (kUseMlsA) {
+                    stage_activation_mls<BM, K, Waves>(
+                        mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[slot ^ 1], stage + 1, eff_k);
+                } else {
+                    stage_activation<BM, K, Waves>(shared, lhs, stage + 1, wave, lane, valid_rows, eff_k);
+                }
+                if (math_wave) {
+                    #pragma unroll
+                    for (int band = 0; band < kBands; ++band)
+                        load_fp4_weight_stripe<N>(weights[0][band].stripes[0], rhs, stage + 1, 0, band_n32(band), lane, eff_n);
+                }
+            }
+            if (math_wave) {
+                ActFragment a_frag[ActiveM];
+                if constexpr (kUseMlsA) {
+                    read_activations_mls<ActiveM>(mls_read_h1[slot], a_frag);
+                } else if constexpr (GateUp) {
+                    static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
+                    asm volatile("ds_read_b64 %0, %2 offset:%c4\n\t"
+                                 "ds_read_b64 %1, %3 offset:%c4\n\t"
+                                 "s_waitcnt lgkmcnt(0)"
+                                 : "=&v"(a_frag[0].halves[0]), "=&v"(a_frag[0].halves[1])
+                                 : "v"(a_second_lo), "v"(a_second_hi), "n"(slot * kTileActBytes)
+                                 : "memory");
+                } else {
+                    static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
+                    asm volatile("ds_read_b128 %0, %1 offset:%c2\n\t"
+                                 "s_waitcnt lgkmcnt(0)"
+                                 : "=&v"(a_frag[0].words)
+                                 : "v"(a_second), "n"(slot * kTileActBytes)
+                                 : "memory");
+                }
+                #pragma unroll
+                for (int band = 0; band < kBands; ++band)
+                    accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[0][band], 1, bf8_mask);
+            }
+            if (stage + 1 < stage_end) {
+                if (math_wave) {
+                    #pragma unroll
+                    for (int band = 0; band < kBands; ++band)
+                        load_fp4_weight_stripe<N>(weights[0][band].stripes[1], rhs, stage + 1, 1, band_n32(band), lane, eff_n);
+                    // Wait until mls(stage+1) + stripes[0](stage+1) complete; keep stripes[1](stage+1) in flight.
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("s_waitcnt vmcnt(%c0)" :: "n"(kBands) : "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                } else {
+                    wait_global();
+                }
+            } else {
+                wait_global();
+            }
+            tile_barrier();
+            return;
+        }
         if (stage + 1 < stage_end) {
             if constexpr (kUseMlsA) {
                 stage_activation_mls<BM, K, Waves>(
-                    mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[slot ^ 1], stage + 1);
+                    mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[slot ^ 1], stage + 1, eff_k);
             } else {
-                stage_activation<BM, K, Waves>(shared, lhs, stage + 1, wave, lane, valid_rows);
+                stage_activation<BM, K, Waves>(shared, lhs, stage + 1, wave, lane, valid_rows, eff_k);
             }
         }
         if (math_wave) {
@@ -407,10 +543,9 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
                              : "v"(a_first), "n"(slot * kTileActBytes)
                              : "memory");
             }
-            constexpr int w_slot = kSingleBufWeights ? 0 : slot;
             #pragma unroll
             for (int band = 0; band < kBands; ++band)
-                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[w_slot][band], 0, bf8_mask);
+                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[slot][band], 0, bf8_mask);
 
             // Half 1 (k in [64..128)): read ActiveM A fragments, dequant B once per band.
             if constexpr (kUseMlsA) {
@@ -433,22 +568,13 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
             }
             #pragma unroll
             for (int band = 0; band < kBands; ++band)
-                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[w_slot][band], 1, bf8_mask);
+                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[slot][band], 1, bf8_mask);
         }
-        if constexpr (kSingleBufWeights) {
-            if (math_wave && stage + 1 < stage_end) {
-                #pragma unroll
-                for (int band = 0; band < kBands; ++band)
-                    load_fp4_weights<N>(weights[0][band], rhs, stage + 1, band_n32(band), lane);
-            }
-            wait_global();
-        } else {
-            wait_global();
-            if (math_wave && stage + 2 < stage_end) {
-                #pragma unroll
-                for (int band = 0; band < kBands; ++band)
-                    load_fp4_weights<N>(weights[slot][band], rhs, stage + 2, band_n32(band), lane);
-            }
+        wait_global();
+        if (math_wave && stage + 2 < stage_end) {
+            #pragma unroll
+            for (int band = 0; band < kBands; ++band)
+                load_fp4_weights<N>(weights[slot][band], rhs, stage + 2, band_n32(band), lane, eff_n);
         }
         tile_barrier();
     };
@@ -583,7 +709,7 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
         //   3) Quantize to FP8 E4M3FN in registers via __builtin_hcu_cvt_pk_fp8_f32 and
         //      write directly to l2_token_buffer (with K8 permute for BM>=32) + l2_sf_out.
         static_assert(kMWaves == 1, "Fused groupwise L1 epilogue expects kMWaves == 1");
-        constexpr int kSfRowStride = (N / 2) / 128;
+        const int sf_row_stride = (eff_n >> 1) >> 7;
         const int g_col = (column_base >> 1) / QuantGroup;
         float* smem_max = reinterpret_cast<float*>(scratch);
 
@@ -675,7 +801,7 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
                 const float g_scale = g_amax * (1.0f / 448.0f);
                 const float inv_scale = 448.0f / g_amax;
                 if (nw == 0 && panel == 0) {
-                    l2_sf_out[global_row * kSfRowStride + g_col] = g_scale;
+                    l2_sf_out[global_row * sf_row_stride + g_col] = g_scale;
                 }
 
                 #pragma unroll
@@ -704,7 +830,7 @@ __device__ __forceinline__ bool wfp4a8_decode_tile(
                     const uint32_t dst_idx = BM >= 32
                         ? ((c_idx & ~7u) | ((c_idx & 1u) << 2) | ((c_idx >> 1) & 3u))
                         : c_idx;
-                    *reinterpret_cast<uint2*>(l2_fp8_out + global_row * (N / 2) + (dst_idx << 3)) =
+                    *reinterpret_cast<uint2*>(l2_fp8_out + global_row * (eff_n >> 1) + (dst_idx << 3)) =
                         make_uint2(out0, out1);
                 }
             }

@@ -15,6 +15,17 @@
         }
       ]
     },
+    "TK8_H6144_IH2048": {
+      "rules": [
+        {
+          "max_tokens_per_rank": 512,
+          "tested_tokens_per_rank": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+          "weight_layout": "hipc_n32_tile256_bf8",
+          "buffer_layout": "decode_phased",
+          "scale_mode": "channelwise_fp32"
+        }
+      ]
+    },
     "DEFAULT": {
       "rules": [
         {

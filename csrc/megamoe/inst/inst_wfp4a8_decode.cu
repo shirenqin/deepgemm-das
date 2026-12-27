@@ -21,10 +21,23 @@ namespace {
 
 template <typename Problem, typename Tile>
 struct Wfp4a8DecodeWrapper {
-    // At least 6144 B so BM=16 can stage a 5120 B FP8 token + wave reduction in scratch during fused Push.
-    static constexpr size_t kSmemBytes =
-        (2 * Tile::kBM * Tile::kBK) >= 6144 ? (2 * Tile::kBM * Tile::kBK) : 6144;
+    static constexpr bool   kGenericShape = (Problem::kHidden == 0);
+    static constexpr size_t kMinSmemBytes = 2 * Tile::kBM * Tile::kBK;
+    static constexpr size_t kDefaultSmemBytes =
+        ((kMinSmemBytes >= Problem::kHidden ? kMinSmemBytes : Problem::kHidden) >= 6144)
+            ? (kMinSmemBytes >= Problem::kHidden ? kMinSmemBytes : Problem::kHidden)
+            : 6144;
     static constexpr int    kBlockThreads = static_cast<int>(Tile::kNumThreads);
+
+    static size_t resolve_smem_bytes(int32_t runtime_hidden) noexcept {
+        if constexpr (!kGenericShape) {
+            return kDefaultSmemBytes;
+        } else {
+            const size_t need = (runtime_hidden > 0) ? static_cast<size_t>(runtime_hidden) : 6144u;
+            const size_t base = (kMinSmemBytes >= need) ? kMinSmemBytes : need;
+            return base >= 6144u ? base : 6144u;
+        }
+    }
 
     static constexpr auto kernel_ptr() noexcept {
         return &wfp4a8_decode::wfp4a8_decode<Problem, Tile>;
@@ -40,16 +53,17 @@ struct Wfp4a8DecodeWrapper {
         hipError_t err = hipFuncGetAttributes(&attr, sym);
         TORCH_CHECK(err == hipSuccess,
                     "hipFuncGetAttributes failed: ", hipGetErrorString(err));
+        const size_t smem_bytes = kDefaultSmemBytes;
         int occ = 0;
         err = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-            &occ, sym, kBlockThreads, kSmemBytes);
+            &occ, sym, kBlockThreads, smem_bytes);
         TORCH_CHECK(err == hipSuccess,
                     "hipOccupancyMaxActiveBlocksPerMultiprocessor failed: ",
                     hipGetErrorString(err));
         if (out != nullptr) {
             out->num_regs       = attr.numRegs;
             out->spill_bytes    = attr.localSizeBytes;
-            out->smem_bytes     = kSmemBytes;
+            out->smem_bytes     = smem_bytes;
             out->max_occ_per_cu = occ;
             out->resolved_grid  = (rt.grid_size > 0)
                 ? rt.grid_size
@@ -62,7 +76,7 @@ struct Wfp4a8DecodeWrapper {
     // hipOccupancyMaxActiveBlocksPerMultiprocessor (it can over-report when SGPRs >= 84 or
     // dynamic LDS is used). 2 CTA/CU x 8 waves needs <= 192 VGPR (with -support-768-vgprs)
     // and <= 32 KiB LDS per CTA; any scratch spill indicates the VGPR cliff was crossed.
-    static void verify_explicit_residency() {
+    static void verify_explicit_residency(size_t smem_bytes) {
         static const bool verified = [] {
             const void* sym = reinterpret_cast<const void*>(kernel_ptr());
             hipFuncAttributes attr{};
@@ -73,7 +87,7 @@ struct Wfp4a8DecodeWrapper {
                         "wfp4a8_decode tile spills ", attr.localSizeBytes,
                         " B to scratch (VGPR cliff exceeded)");
             if constexpr (Tile::kCTAsPerCU == 2 && Tile::kTotalWarps == 8) {
-                static_assert(kSmemBytes <= 32768,
+                static_assert(kDefaultSmemBytes <= 32768,
                               "2 CTA/CU x 8 waves requires <= 32 KiB LDS per CTA");
                 TORCH_CHECK(attr.numRegs <= 192,
                             "wfp4a8_decode 2 CTA/CU x 8 waves requires <= 192 VGPR, got ",
@@ -82,6 +96,11 @@ struct Wfp4a8DecodeWrapper {
             return true;
         }();
         (void)verified;
+        if constexpr (Tile::kCTAsPerCU == 2 && Tile::kTotalWarps == 8) {
+            TORCH_CHECK(smem_bytes <= 32768,
+                        "wfp4a8_decode 2 CTA/CU x 8 waves requires <= 32 KiB dynamic LDS, got ",
+                        smem_bytes);
+        }
     }
 
     static bool supports_runtime(const MegaMoeTensorArgs& args,
@@ -101,6 +120,22 @@ struct Wfp4a8DecodeWrapper {
         if (args.num_experts_per_rank < 1 ||
             static_cast<uint32_t>(args.num_experts_per_rank) > wfp4a8::kWfp4a8DecodeMaxExpertsPerRank) {
             return false;
+        }
+        if constexpr (kGenericShape) {
+            if (args.num_topk < 1 ||
+                static_cast<uint32_t>(args.num_topk) > wfp4a8::kWfp4a8DecodeMaxTopK) {
+                return false;
+            }
+            if (args.hidden < 256 ||
+                static_cast<uint32_t>(args.hidden) > wfp4a8::kWfp4a8DecodeMaxHidden ||
+                (static_cast<uint32_t>(args.hidden) % Tile::kL2BN != 0u)) {
+                return false;
+            }
+            if (args.intermediate_hidden < 256 ||
+                static_cast<uint32_t>(args.intermediate_hidden) > wfp4a8::kWfp4a8DecodeMaxIH ||
+                ((2u * static_cast<uint32_t>(args.intermediate_hidden)) % Tile::kL1BN != 0u)) {
+                return false;
+            }
         }
         if (rt.ctas_per_cu != 0 &&
             rt.ctas_per_cu != static_cast<int32_t>(Tile::kCTAsPerCU)) {
@@ -124,7 +159,8 @@ struct Wfp4a8DecodeWrapper {
                        const LaunchConfig& rt,
                        int num_cus,
                        hipStream_t stream) {
-        verify_explicit_residency();
+        const size_t smem_bytes = resolve_smem_bytes(args.hidden);
+        verify_explicit_residency(smem_bytes);
         const int grid_blocks = (rt.grid_size > 0)
             ? rt.grid_size
             : num_cus * static_cast<int>(Tile::kCTAsPerCU);
@@ -136,7 +172,7 @@ struct Wfp4a8DecodeWrapper {
             kernel_ptr(),
             grid_blocks,
             kBlockThreads,
-            kSmemBytes,
+            smem_bytes,
             num_cus,
             stream,
             args.y,
@@ -159,7 +195,10 @@ struct Wfp4a8DecodeWrapper {
             args.topk_weights,
             args.topk_idx_i64,
             args.topk_weights_bf16,
-            split_k_thresh);
+            split_k_thresh,
+            args.num_topk,
+            args.hidden,
+            args.intermediate_hidden);
     }
 };
 
@@ -208,11 +247,31 @@ void register_wfp4a8_problem_tiles(KernelRegistry& reg) {
     register_one_wfp4a8_tile<Problem, 64, 512, 512, 8, 2>(reg);
 }
 
+void register_wfp4a8_generic_tiles(KernelRegistry& reg) {
+    using Generic = ProblemSpec<0, 0, 0>;
+    // Core runtime-generic fallback tiles (hidden % 256 == 0, ih % 256 == 0, 1 <= topk <= 32).
+    // L2BN=256 covers all hidden % 256 == 0; L2BN=512 accelerates hidden % 512 == 0 at large T.
+    // Omit c=3 from Generic so large hidden (>6144 B dynamic LDS) never crosses 3-CTA LDS residency.
+    register_one_wfp4a8_tile<Generic, 16, 512, 256, 4, 4>(reg);
+    register_one_wfp4a8_tile<Generic, 16, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Generic, 32, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Generic, 32, 512, 512, 8, 2>(reg);
+    register_one_wfp4a8_tile<Generic, 48, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Generic, 48, 512, 512, 8, 2>(reg);
+    register_one_wfp4a8_tile<Generic, 64, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Generic, 64, 512, 512, 8, 2>(reg);
+    register_one_wfp4a8_tile<Generic, 64, 512, 256, 8, 1>(reg);
+}
+
 }  // namespace
 
 void register_wfp4a8_decode_kernels(KernelRegistry& reg) {
     // DeepSeek V4.1 (topk=6, hidden=5120, ih=2304), generic across EP & CU counts.
     register_wfp4a8_problem_tiles<ProblemSpec<6, 5120, 2304>>(reg);
+    // DeepSeek V4.2 (topk=8, hidden=6144, ih=2048), generic across EP & CU counts.
+    register_wfp4a8_problem_tiles<ProblemSpec<8, 6144, 2048>>(reg);
+    // Runtime-generic fallback for arbitrary aligned shapes.
+    register_wfp4a8_generic_tiles(reg);
 }
 
 }  // namespace deep_gemm::mega

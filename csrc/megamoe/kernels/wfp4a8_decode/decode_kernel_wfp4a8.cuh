@@ -139,6 +139,31 @@ struct PhaseGemmTile {
     uint32_t group_id;
 };
 
+// Fast unsigned 32-bit division by a runtime positive divisor (precomputed once per CTA).
+struct FastDivU32 {
+    uint32_t d;
+    uint32_t mul;
+    uint32_t shift;
+};
+
+__device__ __forceinline__ FastDivU32 make_fast_div_u32(uint32_t d) {
+    // Power-of-2 fast path + general Barrett/Granlund-Montgomery for d >= 1.
+    if (d <= 1u) return {1u, 0u, 0u};
+    if ((d & (d - 1u)) == 0u) {
+        return {d, 0u, static_cast<uint32_t>(__ffs(static_cast<int>(d)) - 1)};
+    }
+    const uint32_t l = 32u - static_cast<uint32_t>(__clz(d - 1u));
+    const uint64_t m = ((1ULL << (32u + l)) + d - 1ULL) / d;
+    return {d, static_cast<uint32_t>(m - (1ULL << 32)), l};
+}
+
+__device__ __forceinline__ uint32_t fast_div_u32(uint32_t n, const FastDivU32& fd) {
+    if (fd.d <= 1u) return n;
+    if (fd.mul == 0u) return n >> fd.shift;
+    const uint32_t t = __umulhi(fd.mul, n);
+    return (t + ((n - t) >> 1)) >> (fd.shift - 1u);
+}
+
 // Group-major multi-slot (up to 128 local experts = 2 wave64 slots) tile lookup.
 template <uint32_t Rows, uint32_t Columns, uint32_t Width>
 __device__ __forceinline__ PhaseGemmTile phase_gemm_tile_group_major(
@@ -148,10 +173,11 @@ __device__ __forceinline__ PhaseGemmTile phase_gemm_tile_group_major(
     const uint32_t (&count)[2],
     const uint32_t (&pool_start)[2],
     const uint32_t (&group_start)[2],
-    uint32_t slot0_groups) {
-    constexpr uint32_t tile_columns = Width / Columns;
+    uint32_t slot0_groups,
+    const FastDivU32& col_div = {1u, 0u, 0u}) {
+    const uint32_t tile_columns = (Width > 0u) ? (Width / Columns) : col_div.d;
     const uint32_t lane = threadIdx.x % hcu::kWarpSize;
-    const uint32_t group_id = index / tile_columns;
+    const uint32_t group_id = (Width > 0u) ? (index / (Width / Columns)) : fast_div_u32(index, col_div);
     const uint32_t col_tile = index - group_id * tile_columns;
     uint32_t expert = 0;
     uint32_t expert_count = 0;
@@ -256,6 +282,89 @@ __device__ __forceinline__ uint32_t first_route(const int64_t* ids, uint32_t k) 
     return first;
 }
 
+__device__ __forceinline__ uint32_t first_route_rt(const int64_t* ids, uint32_t k) {
+    uint32_t first = k;
+    for (uint32_t i = 0; i < k; ++i) {
+        if (ids[i] == ids[k]) {
+            first = i;
+            break;
+        }
+    }
+    return first;
+}
+
+// Runtime-generic helper: streams FP8 token from LDS or local L2-cached buffer to peer
+// with K8 permutation and 16B nontemporal stores. Supports any hidden % 256 == 0.
+__device__ __forceinline__ void push_token_to_peer_generic(
+    const uint8_t* src_fp8,
+    uint32_t hidden,
+    float scale,
+    uint32_t src_rank,
+    uint32_t src_tok,
+    uint32_t topk_k,
+    uint32_t local_expert,
+    int64_t dst_peer_delta,
+    const Wfp4a8PushIpcSlices& push,
+    uint32_t lane) {
+    auto* dst_exp_cnt = reinterpret_cast<uint32_t*>(
+        reinterpret_cast<uint8_t*>(push.exp_recv_count) + dst_peer_delta);
+    uint32_t ordinal = 0u;
+    if (lane == 0) {
+        ordinal = __hip_atomic_fetch_add(
+            dst_exp_cnt + local_expert, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    ordinal = __shfl(ordinal, 0, hcu::kWarpSize);
+
+    const uint64_t slot = static_cast<uint64_t>(local_expert) * push.max_recv_per_expert + ordinal;
+    uint8_t* dst_tok_row = push.l1_token_base + dst_peer_delta + slot * hidden;
+    const auto* src_vec = reinterpret_cast<const PushVec4*>(src_fp8);
+    const uint32_t odd = lane & 1u;
+    const uint32_t chunk16 = ((lane & 1u) << 1) | ((lane >> 1) & 1u);
+    uint8_t* out_base = dst_tok_row + static_cast<uint64_t>(lane >> 2) * 64u + chunk16 * 16u;
+
+    const uint32_t full_chunks = hidden >> 10;  // 1024 B per full wave64 chunk
+    for (uint32_t i = 0; i < full_chunks; ++i) {
+        const PushVec4 v = src_vec[lane + i * hcu::kWarpSize];
+        const int32_t send0 = odd ? v[0] : v[2];
+        const int32_t send1 = odd ? v[1] : v[3];
+        const int32_t r0 = __shfl_xor(send0, 1, hcu::kWarpSize);
+        const int32_t r1 = __shfl_xor(send1, 1, hcu::kWarpSize);
+        const PushVec4 out = odd ? PushVec4{r0, r1, v[2], v[3]}
+                                 : PushVec4{v[0], v[1], r0, r1};
+        __builtin_nontemporal_store(out, reinterpret_cast<PushVec4*>(out_base + i * 1024u));
+    }
+    const uint32_t rem_bytes = hidden & 1023u;
+    if (rem_bytes != 0u) {
+        // rem_bytes is 256, 512, or 768 => rem_lanes is 16, 32, or 48 (always a multiple of 4).
+        const uint32_t rem_lanes = rem_bytes >> 4;
+        const PushVec4 v = (lane < rem_lanes)
+            ? src_vec[lane + full_chunks * hcu::kWarpSize]
+            : PushVec4{0, 0, 0, 0};
+        const int32_t send0 = odd ? v[0] : v[2];
+        const int32_t send1 = odd ? v[1] : v[3];
+        const int32_t r0 = __shfl_xor(send0, 1, hcu::kWarpSize);
+        const int32_t r1 = __shfl_xor(send1, 1, hcu::kWarpSize);
+        if (lane < rem_lanes) {
+            const PushVec4 out = odd ? PushVec4{r0, r1, v[2], v[3]}
+                                     : PushVec4{v[0], v[1], r0, r1};
+            __builtin_nontemporal_store(
+                out, reinterpret_cast<PushVec4*>(out_base + full_chunks * 1024u));
+        }
+    }
+    if (lane == 0) {
+        auto* dst_sf = reinterpret_cast<float*>(
+            reinterpret_cast<uint8_t*>(push.l1_sf_base) + dst_peer_delta);
+        auto* dst_meta = reinterpret_cast<uint64_t*>(
+            reinterpret_cast<uint8_t*>(push.meta_base) + dst_peer_delta);
+        __builtin_nontemporal_store(scale, dst_sf + slot);
+        const uint64_t packed =
+            static_cast<uint64_t>(src_tok) |
+            (static_cast<uint64_t>(src_rank) << 32) |
+            (static_cast<uint64_t>(topk_k) << 40);
+        __builtin_nontemporal_store(packed, dst_meta + slot);
+    }
+}
+
 // Helper: push one token vector (already in registers) to destination (dst_rank, local_expert).
 template <uint32_t Hidden>
 __device__ __forceinline__ void push_token_to_peer(
@@ -340,7 +449,10 @@ void wfp4a8_decode(
     const void* topk_weights,
     bool topk_idx_i64,
     bool topk_weights_bf16,
-    int split_k_threshold) {
+    int split_k_threshold,
+    int runtime_topk = 0,
+    int runtime_hidden = 0,
+    int runtime_ih = 0) {
 #if defined(__gfx938__)
     static_assert(std::is_base_of_v<TileSpecTag, Tile>,
                   "Tile must derive from BaseGemmTileSpec");
@@ -348,19 +460,28 @@ void wfp4a8_decode(
                       Tile::kBK == 128 &&
                       (Tile::kTotalWarps == 2 || Tile::kTotalWarps == 4 || Tile::kTotalWarps == 8),
                   "WFP4A8 decode requires BM in {16,32,48,64}, BK=128, TotalWarps in {2,4,8}");
+    static_assert((Problem::kTopK == 0 && Problem::kHidden == 0 && Problem::kIH == 0) ||
+                      (Problem::kTopK > 0 && Problem::kHidden > 0 && Problem::kIH > 0),
+                  "ProblemSpec must be either all-0 (generic) or all-positive (specialized)");
 
-    constexpr uint32_t hidden       = Problem::kHidden;
-    constexpr uint32_t intermediate = Problem::kIH;
-    constexpr uint32_t topk         = Problem::kTopK;
+    constexpr bool kGenericShape    = (Problem::kHidden == 0);
+    const uint32_t hidden           = kGenericShape ? static_cast<uint32_t>(runtime_hidden) : Problem::kHidden;
+    const uint32_t intermediate     = kGenericShape ? static_cast<uint32_t>(runtime_ih) : Problem::kIH;
+    const uint32_t topk             = kGenericShape ? static_cast<uint32_t>(runtime_topk) : Problem::kTopK;
     constexpr uint32_t rows         = Tile::kBM;
     constexpr uint32_t Waves        = Tile::kTotalWarps;
     constexpr uint32_t kG1Columns   = Tile::kL1BN;
     constexpr uint32_t kG2Columns   = Tile::kL2BN;
-    constexpr uint32_t kCombineChunks = hidden / (hcu::kWarpSize * 8);
+    const uint32_t combine_chunks   = kGenericShape
+        ? ((hidden + (hcu::kWarpSize * 8u - 1u)) / (hcu::kWarpSize * 8u))
+        : (Problem::kHidden / (hcu::kWarpSize * 8u));
 
-    static_assert(hidden % (16 * hcu::kWarpSize) == 0, "hidden must be divisible by 1024");
-    static_assert(hidden % (hcu::kWarpSize * 8) == 0, "hidden must be divisible by 512");
-    static_assert(intermediate % 256 == 0, "intermediate_hidden must be divisible by 256");
+    static_assert(kGenericShape || (Problem::kHidden % (16 * hcu::kWarpSize) == 0),
+                  "specialized hidden must be divisible by 1024");
+    static_assert(kGenericShape || (Problem::kHidden % (hcu::kWarpSize * 8) == 0),
+                  "specialized hidden must be divisible by 512");
+    static_assert(kGenericShape || (Problem::kIH % 256 == 0),
+                  "specialized intermediate_hidden must be divisible by 256");
 
     const uint32_t lane             = threadIdx.x % hcu::kWarpSize;
     const uint32_t wave             = threadIdx.x / hcu::kWarpSize;
@@ -472,15 +593,9 @@ void wfp4a8_decode(
     if (local_tokens > 0u) {
         using Vector = PushVec4;
         if (fused_preprocess) {
-            // CTA-cooperative fused BF16 -> FP8 quant into scratch LDS (5120 B) + parallel topk Push.
-            // Eliminates separate preprocess launch AND serial P2P atomicAdd_system latency.
-            constexpr uint32_t kVecs = hidden / (16 * hcu::kWarpSize);
-            constexpr uint32_t kBf16Vec8Count = hidden / 8u;  // 640 uint4s per token
-            constexpr uint32_t kMaxCacheIters =
-                (kBf16Vec8Count + Waves * hcu::kWarpSize - 1u) / (Waves * hcu::kWarpSize);
             auto* smem_fp8 = reinterpret_cast<uint8_t*>(scratch);
             __shared__ uint32_t s_wave_max_bits[Waves];
-            __shared__ int64_t s_route_ids[topk];
+            __shared__ int64_t s_route_ids[kGenericShape ? wfp4a8::kWfp4a8DecodeMaxTopK : Problem::kTopK];
 
             const uint32_t route_base = block % fused_cpta;
             for (uint32_t t = block / fused_cpta; t < local_tokens; t += fused_token_slots) {
@@ -503,80 +618,165 @@ void wfp4a8_decode(
                     s_route_ids[threadIdx.x] = ge;
                 }
 
-                // Pass 1: cache the uint4 BF16 row slice in registers and reduce amax on packed
-                // u16 |bf16| bit patterns (unsigned order matches float order for non-NaN).
-                uint4 cached[kMaxCacheIters];
-                uint32_t pk_max = 0u;
-                #pragma unroll
-                for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
-                    const uint32_t v_idx = threadIdx.x + it * (Waves * hcu::kWarpSize);
-                    uint4 x{0u, 0u, 0u, 0u};
-                    if (v_idx < kBf16Vec8Count) x = reinterpret_cast<const uint4*>(row_bf16)[v_idx];
-                    cached[it] = x;
-                    pk_max = fused_pk_max_u16(pk_max, x.x & 0x7fff7fffu);
-                    pk_max = fused_pk_max_u16(pk_max, x.y & 0x7fff7fffu);
-                    pk_max = fused_pk_max_u16(pk_max, x.z & 0x7fff7fffu);
-                    pk_max = fused_pk_max_u16(pk_max, x.w & 0x7fff7fffu);
-                }
-                const uint32_t local_bits =
-                    fused_pk_max_u16(pk_max, pk_max >> 16) & 0xffffu;
-                const uint32_t w_bits = fused_wave_reduce_max_u32_64(local_bits);
-                if (lane == 0) s_wave_max_bits[wave] = w_bits;
-                __syncthreads();
+                if constexpr (!kGenericShape) {
+                    // Specialized path: cache BF16 row slice in registers for zero-reread quant.
+                    constexpr uint32_t kVecs = Problem::kHidden / (16 * hcu::kWarpSize);
+                    constexpr uint32_t kBf16Vec8Count = Problem::kHidden / 8u;
+                    constexpr uint32_t kMaxCacheIters =
+                        (kBf16Vec8Count + Waves * hcu::kWarpSize - 1u) / (Waves * hcu::kWarpSize);
 
-                uint32_t block_bits = s_wave_max_bits[0];
-                #pragma unroll
-                for (uint32_t w = 1; w < Waves; ++w)
-                    block_bits = block_bits > s_wave_max_bits[w] ? block_bits : s_wave_max_bits[w];
-                float b_max;
-                if (block_bits > 0x7f80u) {
-                    // Slow path: any NaN present. Re-run with fabsf + fmaxf so NaN inputs are
-                    // ignored exactly like the reference preprocess (bit-max would pick NaN).
-                    // Uniform branch; barrier orders the read of s_wave_max_bits above before
-                    // lane 0 warps overwrite their slot below (WAR hazard).
-                    __syncthreads();
-                    float local_max = 0.0f;
+                    uint4 cached[kMaxCacheIters];
+                    uint32_t pk_max = 0u;
                     #pragma unroll
                     for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
-                        const uint4 x = cached[it];
-                        const float f0 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x)));
-                        const float f1 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x >> 16)));
-                        const float f2 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y)));
-                        const float f3 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y >> 16)));
-                        const float f4 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z)));
-                        const float f5 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z >> 16)));
-                        const float f6 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w)));
-                        const float f7 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w >> 16)));
-                        local_max = fmaxf(local_max,
-                                          fmaxf(fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)),
-                                                fmaxf(fmaxf(f4, f5), fmaxf(f6, f7))));
+                        const uint32_t v_idx = threadIdx.x + it * (Waves * hcu::kWarpSize);
+                        uint4 x{0u, 0u, 0u, 0u};
+                        if (v_idx < kBf16Vec8Count) x = reinterpret_cast<const uint4*>(row_bf16)[v_idx];
+                        cached[it] = x;
+                        pk_max = fused_pk_max_u16(pk_max, x.x & 0x7fff7fffu);
+                        pk_max = fused_pk_max_u16(pk_max, x.y & 0x7fff7fffu);
+                        pk_max = fused_pk_max_u16(pk_max, x.z & 0x7fff7fffu);
+                        pk_max = fused_pk_max_u16(pk_max, x.w & 0x7fff7fffu);
                     }
-                    const float w_max = fused_wave_reduce_max_64(local_max);
-                    if (lane == 0) s_wave_max_bits[wave] = __float_as_uint(w_max);
+                    const uint32_t local_bits =
+                        fused_pk_max_u16(pk_max, pk_max >> 16) & 0xffffu;
+                    const uint32_t w_bits = fused_wave_reduce_max_u32_64(local_bits);
+                    if (lane == 0) s_wave_max_bits[wave] = w_bits;
                     __syncthreads();
-                    float b_fmax = __uint_as_float(s_wave_max_bits[0]);
+
+                    uint32_t block_bits = s_wave_max_bits[0];
                     #pragma unroll
                     for (uint32_t w = 1; w < Waves; ++w)
-                        b_fmax = fmaxf(b_fmax, __uint_as_float(s_wave_max_bits[w]));
-                    b_max = b_fmax;
+                        block_bits = block_bits > s_wave_max_bits[w] ? block_bits : s_wave_max_bits[w];
+                    float b_max;
+                    if (block_bits > 0x7f80u) {
+                        __syncthreads();
+                        float local_max = 0.0f;
+                        #pragma unroll
+                        for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
+                            const uint4 x = cached[it];
+                            const float f0 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x)));
+                            const float f1 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x >> 16)));
+                            const float f2 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y)));
+                            const float f3 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y >> 16)));
+                            const float f4 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z)));
+                            const float f5 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z >> 16)));
+                            const float f6 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w)));
+                            const float f7 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w >> 16)));
+                            local_max = fmaxf(local_max,
+                                              fmaxf(fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)),
+                                                    fmaxf(fmaxf(f4, f5), fmaxf(f6, f7))));
+                        }
+                        const float w_max = fused_wave_reduce_max_64(local_max);
+                        if (lane == 0) s_wave_max_bits[wave] = __float_as_uint(w_max);
+                        __syncthreads();
+                        float b_fmax = __uint_as_float(s_wave_max_bits[0]);
+                        #pragma unroll
+                        for (uint32_t w = 1; w < Waves; ++w)
+                            b_fmax = fmaxf(b_fmax, __uint_as_float(s_wave_max_bits[w]));
+                        b_max = b_fmax;
+                    } else {
+                        b_max = fused_bf16_to_f32(static_cast<uint16_t>(block_bits));
+                    }
+
+                    float scale = fmaxf(b_max, 1.0e-4f) / 448.0f;
+                    asm volatile("" : "+v"(scale));
+                    const float inv_scale = 1.0f / scale;
+
+                    #pragma unroll
+                    for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
+                        const uint32_t v_idx = threadIdx.x + it * (Waves * hcu::kWarpSize);
+                        if (v_idx < kBf16Vec8Count) {
+                            const uint4 x = cached[it];
+                            const float f0 = fused_bf16_to_f32(static_cast<uint16_t>(x.x)) * inv_scale;
+                            const float f1 = fused_bf16_to_f32(static_cast<uint16_t>(x.x >> 16)) * inv_scale;
+                            const float f2 = fused_bf16_to_f32(static_cast<uint16_t>(x.y)) * inv_scale;
+                            const float f3 = fused_bf16_to_f32(static_cast<uint16_t>(x.y >> 16)) * inv_scale;
+                            const float f4 = fused_bf16_to_f32(static_cast<uint16_t>(x.z)) * inv_scale;
+                            const float f5 = fused_bf16_to_f32(static_cast<uint16_t>(x.z >> 16)) * inv_scale;
+                            const float f6 = fused_bf16_to_f32(static_cast<uint16_t>(x.w)) * inv_scale;
+                            const float f7 = fused_bf16_to_f32(static_cast<uint16_t>(x.w >> 16)) * inv_scale;
+                            reinterpret_cast<uint2*>(smem_fp8)[v_idx] = make_uint2(
+                                fused_pack4_fp8(f0, f1, f2, f3),
+                                fused_pack4_fp8(f4, f5, f6, f7));
+                        }
+                    }
+                    __syncthreads();
+
+                    for (uint32_t s = route_base + wave * fused_cpta;
+                         s < topk;
+                         s += Waves * fused_cpta) {
+                        const uint32_t k = (s + self_rank) % topk;
+                        const int64_t ge = s_route_ids[k];
+                        if (ge < 0 || ge >= static_cast<int64_t>(total_experts) ||
+                            first_route<Problem::kTopK>(s_route_ids, k) != k) continue;
+                        const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
+                        const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
+                        Vector values[kVecs];
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kVecs; ++i)
+                            values[i] = reinterpret_cast<const Vector*>(smem_fp8)[lane + i * hcu::kWarpSize];
+                        push_token_to_peer<Problem::kHidden>(
+                            values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                    }
                 } else {
-                    b_max = fused_bf16_to_f32(static_cast<uint16_t>(block_bits));
-                }
+                    // Runtime-generic path: 2-pass L2-cached BF16 amax + quant to smem_fp8[hidden]
+                    // (0 extra VGPR cache array -> safe up to hidden=16384 within <=192 VGPR).
+                    const uint32_t bf16_vec8_count = hidden >> 3;
+                    uint32_t pk_max = 0u;
+                    for (uint32_t v_idx = threadIdx.x; v_idx < bf16_vec8_count; v_idx += Waves * hcu::kWarpSize) {
+                        const uint4 x = reinterpret_cast<const uint4*>(row_bf16)[v_idx];
+                        pk_max = fused_pk_max_u16(pk_max, x.x & 0x7fff7fffu);
+                        pk_max = fused_pk_max_u16(pk_max, x.y & 0x7fff7fffu);
+                        pk_max = fused_pk_max_u16(pk_max, x.z & 0x7fff7fffu);
+                        pk_max = fused_pk_max_u16(pk_max, x.w & 0x7fff7fffu);
+                    }
+                    const uint32_t local_bits =
+                        fused_pk_max_u16(pk_max, pk_max >> 16) & 0xffffu;
+                    const uint32_t w_bits = fused_wave_reduce_max_u32_64(local_bits);
+                    if (lane == 0) s_wave_max_bits[wave] = w_bits;
+                    __syncthreads();
 
-                // Every thread computes the identical scale locally: saves one CTA barrier and the
-                // thread-0 broadcast, and is bitwise identical to the previous s_row_scale path.
-                float scale = fmaxf(b_max, 1.0e-4f) / 448.0f;
-                // Pin the rounded scale before the reciprocal so -ffast-math cannot fold
-                // 1/scale into 448/max(...), keeping the same rounding as the s_row_scale path.
-                asm volatile("" : "+v"(scale));
-                const float inv_scale = 1.0f / scale;
+                    uint32_t block_bits = s_wave_max_bits[0];
+                    #pragma unroll
+                    for (uint32_t w = 1; w < Waves; ++w)
+                        block_bits = block_bits > s_wave_max_bits[w] ? block_bits : s_wave_max_bits[w];
+                    float b_max;
+                    if (block_bits > 0x7f80u) {
+                        __syncthreads();
+                        float local_max = 0.0f;
+                        for (uint32_t v_idx = threadIdx.x; v_idx < bf16_vec8_count; v_idx += Waves * hcu::kWarpSize) {
+                            const uint4 x = reinterpret_cast<const uint4*>(row_bf16)[v_idx];
+                            const float f0 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x)));
+                            const float f1 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x >> 16)));
+                            const float f2 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y)));
+                            const float f3 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y >> 16)));
+                            const float f4 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z)));
+                            const float f5 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z >> 16)));
+                            const float f6 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w)));
+                            const float f7 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w >> 16)));
+                            local_max = fmaxf(local_max,
+                                              fmaxf(fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)),
+                                                    fmaxf(fmaxf(f4, f5), fmaxf(f6, f7))));
+                        }
+                        const float w_max = fused_wave_reduce_max_64(local_max);
+                        if (lane == 0) s_wave_max_bits[wave] = __float_as_uint(w_max);
+                        __syncthreads();
+                        float b_fmax = __uint_as_float(s_wave_max_bits[0]);
+                        #pragma unroll
+                        for (uint32_t w = 1; w < Waves; ++w)
+                            b_fmax = fmaxf(b_fmax, __uint_as_float(s_wave_max_bits[w]));
+                        b_max = b_fmax;
+                    } else {
+                        b_max = fused_bf16_to_f32(static_cast<uint16_t>(block_bits));
+                    }
 
-                // Pass 2: quantize directly from the register-cached BF16 into smem_fp8[5120].
-                #pragma unroll
-                for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
-                    const uint32_t v_idx = threadIdx.x + it * (Waves * hcu::kWarpSize);
-                    if (v_idx < kBf16Vec8Count) {
-                        const uint4 x = cached[it];
+                    float scale = fmaxf(b_max, 1.0e-4f) / 448.0f;
+                    asm volatile("" : "+v"(scale));
+                    const float inv_scale = 1.0f / scale;
+
+                    for (uint32_t v_idx = threadIdx.x; v_idx < bf16_vec8_count; v_idx += Waves * hcu::kWarpSize) {
+                        const uint4 x = reinterpret_cast<const uint4*>(row_bf16)[v_idx];
                         const float f0 = fused_bf16_to_f32(static_cast<uint16_t>(x.x)) * inv_scale;
                         const float f1 = fused_bf16_to_f32(static_cast<uint16_t>(x.x >> 16)) * inv_scale;
                         const float f2 = fused_bf16_to_f32(static_cast<uint16_t>(x.y)) * inv_scale;
@@ -589,24 +789,20 @@ void wfp4a8_decode(
                             fused_pack4_fp8(f0, f1, f2, f3),
                             fused_pack4_fp8(f4, f5, f6, f7));
                     }
-                }
-                __syncthreads();
+                    __syncthreads();
 
-                // Pass 3: parallel topk P2P Push across waves and fan-out CTAs (reads smem_fp8 from LDS).
-                for (uint32_t s = route_base + wave * fused_cpta;
-                     s < topk;
-                     s += Waves * fused_cpta) {
-                    const uint32_t k = (s + self_rank) % topk;
-                    const int64_t ge = s_route_ids[k];
-                    if (ge < 0 || ge >= static_cast<int64_t>(total_experts) || first_route<topk>(s_route_ids, k) != k) continue;
-                    const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
-                    const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
-                    Vector values[kVecs];
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kVecs; ++i)
-                        values[i] = reinterpret_cast<const Vector*>(smem_fp8)[lane + i * hcu::kWarpSize];
-                    push_token_to_peer<hidden>(
-                        values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                    for (uint32_t s = route_base + wave * fused_cpta;
+                         s < topk;
+                         s += Waves * fused_cpta) {
+                        const uint32_t k = (s + self_rank) % topk;
+                        const int64_t ge = s_route_ids[k];
+                        if (ge < 0 || ge >= static_cast<int64_t>(total_experts) ||
+                            first_route_rt(s_route_ids, k) != k) continue;
+                        const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
+                        const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
+                        push_token_to_peer_generic(
+                            smem_fp8, hidden, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                    }
                 }
                 if (t + fused_token_slots < local_tokens) __syncthreads();
             }
@@ -618,46 +814,131 @@ void wfp4a8_decode(
                 const uint32_t k = job - t * topk;
                 const auto* topk_ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(t);
                 const int64_t ge = topk_ids[k];
-                if (ge < 0 || ge >= static_cast<int64_t>(total_experts) || first_route<topk>(topk_ids, k) != k) continue;
+                const uint32_t first_k = kGenericShape ? first_route_rt(topk_ids, k) : first_route<Problem::kTopK>(topk_ids, k);
+                if (ge < 0 || ge >= static_cast<int64_t>(total_experts) || first_k != k) continue;
 
                 const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
                 const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
-                const auto* input = reinterpret_cast<const Vector*>(
-                    slices.input_token_buffer.get_data_buffer(t));
                 const float scale = (lane == 0)
                     ? *slices.input_sf_buffer.get_data_buffer<float>(t)
                     : 0.0f;
-                Vector values[hidden / (16 * hcu::kWarpSize)];
-                #pragma unroll
-                for (uint32_t i = 0; i < hidden / (16 * hcu::kWarpSize); ++i)
-                    values[i] = input[lane + i * hcu::kWarpSize];
-
-                push_token_to_peer<hidden>(
-                    values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                if constexpr (!kGenericShape) {
+                    const auto* input = reinterpret_cast<const Vector*>(
+                        slices.input_token_buffer.get_data_buffer(t));
+                    Vector values[Problem::kHidden / (16 * hcu::kWarpSize)];
+                    #pragma unroll
+                    for (uint32_t i = 0; i < Problem::kHidden / (16 * hcu::kWarpSize); ++i)
+                        values[i] = input[lane + i * hcu::kWarpSize];
+                    push_token_to_peer<Problem::kHidden>(
+                        values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                } else {
+                    const auto* input_u8 = slices.input_token_buffer.get_data_buffer<uint8_t>(t);
+                    push_token_to_peer_generic(
+                        input_u8, hidden, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                }
             }
         } else {
-            // Large T: load each local token ONCE into registers and push to all topk destinations.
+            // Large T: load each local token ONCE into registers (specialized) or stream from L2 (generic).
             for (uint32_t t = global_wave; t < local_tokens; t += total_waves) {
                 const auto* topk_ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(t);
-                const auto* input = reinterpret_cast<const Vector*>(
-                    slices.input_token_buffer.get_data_buffer(t));
                 const float scale = (lane == 0)
                     ? *slices.input_sf_buffer.get_data_buffer<float>(t)
                     : 0.0f;
-                Vector values[hidden / (16 * hcu::kWarpSize)];
-                #pragma unroll
-                for (uint32_t i = 0; i < hidden / (16 * hcu::kWarpSize); ++i)
-                    values[i] = input[lane + i * hcu::kWarpSize];
+                if constexpr (!kGenericShape) {
+                    const auto* input = reinterpret_cast<const Vector*>(
+                        slices.input_token_buffer.get_data_buffer(t));
+                    Vector values[Problem::kHidden / (16 * hcu::kWarpSize)];
+                    #pragma unroll
+                    for (uint32_t i = 0; i < Problem::kHidden / (16 * hcu::kWarpSize); ++i)
+                        values[i] = input[lane + i * hcu::kWarpSize];
 
-                #pragma unroll
-                for (uint32_t s = 0; s < topk; ++s) {
-                    const uint32_t k = (s + self_rank) % topk;
-                    const int64_t ge = topk_ids[k];
-                    if (ge < 0 || ge >= static_cast<int64_t>(total_experts) || first_route<topk>(topk_ids, k) != k) continue;
-                    const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
-                    const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
-                    push_token_to_peer<hidden>(
-                        values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                    #pragma unroll
+                    for (uint32_t s = 0; s < Problem::kTopK; ++s) {
+                        const uint32_t k = (s + self_rank) % Problem::kTopK;
+                        const int64_t ge = topk_ids[k];
+                        if (ge < 0 || ge >= static_cast<int64_t>(total_experts) ||
+                            first_route<Problem::kTopK>(topk_ids, k) != k) continue;
+                        const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
+                        const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
+                        push_token_to_peer<Problem::kHidden>(
+                            values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                    }
+                } else {
+                    // Large T generic: pre-claim ordinals for all valid topk destinations using
+                    // scratch LDS (0 extra static LDS), precomputing dst_row pointers once, then
+                    // read each 1024B input chunk ONCE from L2 and fan out to all destinations.
+                    const auto* input_vec = reinterpret_cast<const Vector*>(
+                        slices.input_token_buffer.get_data_buffer<uint8_t>(t));
+                    auto* s_dst_row_base = reinterpret_cast<uint8_t**>(scratch);
+                    uint8_t** wave_dst_row = s_dst_row_base + wave * wfp4a8::kWfp4a8DecodeMaxTopK;
+                    uint32_t n_valid = 0u;
+                    for (uint32_t s = 0; s < topk; ++s) {
+                        const uint32_t k = (s + self_rank) % topk;
+                        const int64_t ge = topk_ids[k];
+                        if (ge < 0 || ge >= static_cast<int64_t>(total_experts) ||
+                            first_route_rt(topk_ids, k) != k) continue;
+                        const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
+                        const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
+                        const int64_t d_delta = peer_delta[dst_rank];
+                        uint32_t ordinal = 0u;
+                        if (lane == 0) {
+                            auto* dst_exp_cnt = reinterpret_cast<uint32_t*>(
+                                reinterpret_cast<uint8_t*>(push.exp_recv_count) + d_delta);
+                            ordinal = __hip_atomic_fetch_add(
+                                dst_exp_cnt + local_expert, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                            const uint64_t slot = static_cast<uint64_t>(local_expert) * push.max_recv_per_expert + ordinal;
+                            wave_dst_row[n_valid] = push.l1_token_base + d_delta + slot * hidden;
+                            auto* dst_sf = reinterpret_cast<float*>(
+                                reinterpret_cast<uint8_t*>(push.l1_sf_base) + d_delta);
+                            auto* dst_meta = reinterpret_cast<uint64_t*>(
+                                reinterpret_cast<uint8_t*>(push.meta_base) + d_delta);
+                            __builtin_nontemporal_store(scale, dst_sf + slot);
+                            const uint64_t packed =
+                                static_cast<uint64_t>(t) |
+                                (static_cast<uint64_t>(self_rank) << 32) |
+                                (static_cast<uint64_t>(k) << 40);
+                            __builtin_nontemporal_store(packed, dst_meta + slot);
+                        }
+                        ++n_valid;
+                    }
+                    if (n_valid > 0u) {
+                        const uint32_t odd = lane & 1u;
+                        const uint32_t chunk16 = ((lane & 1u) << 1) | ((lane >> 1) & 1u);
+                        const uint64_t lane_byte_off = static_cast<uint64_t>(lane >> 2) * 64u + chunk16 * 16u;
+                        const uint32_t full_chunks = hidden >> 10;
+                        for (uint32_t i = 0; i < full_chunks; ++i) {
+                            const Vector v = input_vec[lane + i * hcu::kWarpSize];
+                            const int32_t send0 = odd ? v[0] : v[2];
+                            const int32_t send1 = odd ? v[1] : v[3];
+                            const int32_t r0 = __shfl_xor(send0, 1, hcu::kWarpSize);
+                            const int32_t r1 = __shfl_xor(send1, 1, hcu::kWarpSize);
+                            const Vector out = odd ? Vector{r0, r1, v[2], v[3]}
+                                                   : Vector{v[0], v[1], r0, r1};
+                            for (uint32_t d = 0; d < n_valid; ++d) {
+                                __builtin_nontemporal_store(
+                                    out, reinterpret_cast<Vector*>(wave_dst_row[d] + lane_byte_off + i * 1024u));
+                            }
+                        }
+                        const uint32_t rem_bytes = hidden & 1023u;
+                        if (rem_bytes != 0u) {
+                            const uint32_t rem_lanes = rem_bytes >> 4;
+                            const Vector v = (lane < rem_lanes)
+                                ? input_vec[lane + full_chunks * hcu::kWarpSize]
+                                : Vector{0, 0, 0, 0};
+                            const int32_t send0 = odd ? v[0] : v[2];
+                            const int32_t send1 = odd ? v[1] : v[3];
+                            const int32_t r0 = __shfl_xor(send0, 1, hcu::kWarpSize);
+                            const int32_t r1 = __shfl_xor(send1, 1, hcu::kWarpSize);
+                            if (lane < rem_lanes) {
+                                const Vector out = odd ? Vector{r0, r1, v[2], v[3]}
+                                                       : Vector{v[0], v[1], r0, r1};
+                                for (uint32_t d = 0; d < n_valid; ++d) {
+                                    __builtin_nontemporal_store(
+                                        out, reinterpret_cast<Vector*>(wave_dst_row[d] + lane_byte_off + full_chunks * 1024u));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -730,14 +1011,19 @@ void wfp4a8_decode(
         __shared__ uint32_t s_l2_ticket;
         __shared__ uint16_t* peer_row_ptrs[2][rows];
         constexpr uint32_t kQuantGroup = kG1Columns / 2;
-        __shared__ float l2_ratios[(intermediate / kQuantGroup) * rows];
+        constexpr uint32_t kMaxL2Groups = kGenericShape
+            ? (wfp4a8::kWfp4a8DecodeMaxIH / kQuantGroup)
+            : (Problem::kIH / kQuantGroup);
+        __shared__ float l2_ratios[kMaxL2Groups * rows];
 
-        constexpr uint32_t kL1ColTiles = (2 * intermediate) / kG1Columns;
-        constexpr uint32_t kL2ColTiles = hidden / kG2Columns;
-        constexpr uint64_t kL1ExpertBytes = static_cast<uint64_t>(2 * intermediate) * (hidden / 2);
-        constexpr uint64_t kL2ExpertBytes = static_cast<uint64_t>(hidden) * (intermediate / 2);
-        const uint32_t total_l1 = total_groups * kL1ColTiles;
-        const uint32_t total_l2 = total_groups * kL2ColTiles;
+        const uint32_t l1_col_tiles = (2u * intermediate) / kG1Columns;
+        const uint32_t l2_col_tiles = hidden / kG2Columns;
+        const FastDivU32 l1_col_div = kGenericShape ? make_fast_div_u32(l1_col_tiles) : FastDivU32{1u, 0u, 0u};
+        const FastDivU32 l2_col_div = kGenericShape ? make_fast_div_u32(l2_col_tiles) : FastDivU32{1u, 0u, 0u};
+        const uint64_t l1_expert_bytes = static_cast<uint64_t>(2u * intermediate) * (hidden >> 1);
+        const uint64_t l2_expert_bytes = static_cast<uint64_t>(hidden) * (intermediate >> 1);
+        const uint32_t total_l1 = total_groups * l1_col_tiles;
+        const uint32_t total_l2 = total_groups * l2_col_tiles;
 
         // Post-Push Dynamic L1 Split-K=2 gate (BM == 16, L1BN == 512, c<=2 only; zero D2H, 100% HIP Graph safe).
         // split_k_threshold: <0 disables; 0 uses default auto threshold (144); >0 uses explicit cap.
@@ -747,10 +1033,12 @@ void wfp4a8_decode(
             : ((split_k_threshold > 0)
                    ? hcu::constexpr_min(static_cast<uint32_t>(split_k_threshold), kMaxSplitL1Tiles)
                    : 144u);
-        const bool use_l1_splitk = kTileSupportsSplitK && (total_l1 > 0u) && (total_l1 <= eff_splitk_cap);
+        const int l1_stages = static_cast<int>(hidden / kStepK);
+        // K-loop advances by 2 stages per iteration; keep split midpoint even so both halves are even.
+        const int l1_half_stages = (l1_stages >> 2) << 1;
+        const bool use_l1_splitk = kTileSupportsSplitK && (l1_half_stages >= 2) &&
+                                   (total_l1 > 0u) && (total_l1 <= eff_splitk_cap);
         const uint32_t total_l1_tasks = use_l1_splitk ? (total_l1 * 2u) : total_l1;
-        constexpr int kL1Stages = static_cast<int>(hidden / kStepK);
-        constexpr int kL1HalfStages = kL1Stages / 2;
 
         // Stage A: Dynamic L1 GEMM + in-place quantization by last col tile of each group.
         bool first_l1 = true;
@@ -769,19 +1057,20 @@ void wfp4a8_decode(
 
             const uint32_t base_idx = use_l1_splitk ? (index >> 1) : index;
             const uint32_t k_part   = use_l1_splitk ? (index & 1u) : 0u;
-            const auto gemm_tile = phase_gemm_tile_group_major<rows, kG1Columns, 2 * intermediate>(
+            const auto gemm_tile = phase_gemm_tile_group_major<rows, kG1Columns, 2 * Problem::kIH>(
                 base_idx, experts_per_rank, push.max_recv_per_expert,
-                exp_count, exp_pool_start, exp_group_start, slot0_groups);
-            const int st_begin = use_l1_splitk ? (k_part ? kL1HalfStages : 0) : 0;
-            const int st_end   = use_l1_splitk ? (k_part ? kL1Stages : kL1HalfStages) : kL1Stages;
+                exp_count, exp_pool_start, exp_group_start, slot0_groups,
+                l1_col_div);
+            const int st_begin = use_l1_splitk ? (k_part ? l1_half_stages : 0) : 0;
+            const int st_end   = use_l1_splitk ? (k_part ? l1_stages : l1_half_stages) : l1_stages;
             float* tile_split_buf = use_l1_splitk
                 ? (l1_split_buf + static_cast<uint64_t>(base_idx) * kSplitL1TileFloats)
                 : nullptr;
-            const bool epilogue_done = wfp4a8_decode_tile<rows, 2 * intermediate, hidden, kG1Columns, true, Waves, 1, kQuantGroup>(
+            const bool epilogue_done = wfp4a8_decode_tile<rows, 2 * Problem::kIH, Problem::kHidden, kG1Columns, true, Waves, 1, kQuantGroup>(
                 reinterpret_cast<const char*>(push.l1_token_base + static_cast<uint64_t>(gemm_tile.push_row) * hidden),
                 push.l1_sf_base + gemm_tile.push_row,
-                l1_weights + static_cast<uint64_t>(gemm_tile.expert) * kL1ExpertBytes,
-                l1_scales + static_cast<uint64_t>(gemm_tile.expert) * (2 * intermediate),
+                l1_weights + static_cast<uint64_t>(gemm_tile.expert) * l1_expert_bytes,
+                l1_scales + static_cast<uint64_t>(gemm_tile.expert) * (2u * intermediate),
                 static_cast<int>(gemm_tile.column),
                 static_cast<int>(gemm_tile.valid_rows),
                 scratch,
@@ -795,7 +1084,9 @@ void wfp4a8_decode(
                 st_end,
                 tile_split_buf,
                 use_l1_splitk ? (l1_split_cnt + base_idx) : nullptr,
-                use_l1_splitk ? (l1_split_ready + base_idx) : nullptr);
+                use_l1_splitk ? (l1_split_ready + base_idx) : nullptr,
+                static_cast<int>(2u * intermediate),
+                static_cast<int>(hidden));
             if (epilogue_done) {
                 __syncthreads();
                 __threadfence();
@@ -803,7 +1094,7 @@ void wfp4a8_decode(
                 if (threadIdx.x == 0) {
                     const uint32_t prev = __hip_atomic_fetch_add(
                         l1_done_cnt + gemm_tile.group_id, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-                    if (prev + 1u == kL1ColTiles) {
+                    if (prev + 1u == l1_col_tiles) {
                         __hip_atomic_store(
                             l2_group_ready + gemm_tile.group_id, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                     }
@@ -829,9 +1120,10 @@ void wfp4a8_decode(
             }
             if (index >= total_l2) break;
 
-            const auto gemm_tile = phase_gemm_tile_group_major<rows, kG2Columns, hidden>(
+            const auto gemm_tile = phase_gemm_tile_group_major<rows, kG2Columns, Problem::kHidden>(
                 index, experts_per_rank, push.max_recv_per_expert,
-                exp_count, exp_pool_start, exp_group_start, slot0_groups);
+                exp_count, exp_pool_start, exp_group_start, slot0_groups,
+                l2_col_div);
 
             // Wave 0 warms the first K128 weight packet only on a pending group.
             uint32_t prefetch_wave = wave;
@@ -842,8 +1134,8 @@ void wfp4a8_decode(
                     ready_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
                 if (ready == 0u) {
                     const auto weights = make_buffer_resource(
-                        l2_weights + static_cast<uint64_t>(gemm_tile.expert) * kL2ExpertBytes,
-                        kL2ExpertBytes);
+                        l2_weights + static_cast<uint64_t>(gemm_tile.expert) * l2_expert_bytes,
+                        static_cast<uint32_t>(l2_expert_bytes));
                     uint32_t lane_offset = lane * 16;
                     asm volatile("" : "+v"(lane_offset));
                     #pragma unroll
@@ -852,7 +1144,7 @@ void wfp4a8_decode(
                         for (uint32_t n = 0; n < kG2Columns / 32; ++n) {
                             const uint32_t offset =
                                 __builtin_amdgcn_readfirstlane(
-                                    (stripe * (hidden / 32) + gemm_tile.column / 32 + n) * 1024);
+                                    (stripe * (hidden >> 5) + (gemm_tile.column >> 5) + n) * 1024u);
                             __builtin_amdgcn_raw_buffer_load_lds(
                                 weights, (__attribute__((address_space(3))) int*)scratch,
                                 16, lane_offset, offset, 0, 0);
@@ -887,10 +1179,10 @@ void wfp4a8_decode(
             __syncthreads();
             asm volatile("buffer_wbinvl1_vol" ::: "memory");
 
-            wfp4a8_decode_tile<rows, hidden, intermediate, kG2Columns, false, Waves, 1, kQuantGroup>(
+            wfp4a8_decode_tile<rows, Problem::kHidden, Problem::kIH, kG2Columns, false, Waves, 1, kQuantGroup>(
                 reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.compact_row)),
                 slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.compact_row),
-                l2_weights + static_cast<uint64_t>(gemm_tile.expert) * kL2ExpertBytes,
+                l2_weights + static_cast<uint64_t>(gemm_tile.expert) * l2_expert_bytes,
                 l2_scales + static_cast<uint64_t>(gemm_tile.expert) * hidden,
                 static_cast<int>(gemm_tile.column),
                 static_cast<int>(gemm_tile.valid_rows),
@@ -900,7 +1192,14 @@ void wfp4a8_decode(
                 l2_ratios,
                 cur_peer_ptrs,
                 activation_clamp,
-                fast_math);
+                fast_math,
+                0,
+                -1,
+                nullptr,
+                nullptr,
+                nullptr,
+                static_cast<int>(hidden),
+                static_cast<int>(intermediate));
             __syncthreads();
             ++iter;
         }
@@ -925,33 +1224,53 @@ void wfp4a8_decode(
 
     // Phase 6: Weighted BF16 combine across topk experts.
     for (uint32_t job = block * Waves + wave;
-         job < local_tokens * kCombineChunks;
+         job < local_tokens * combine_chunks;
          job += num_blocks * Waves) {
-        const uint32_t token = job / kCombineChunks;
-        const uint32_t chunk = job % kCombineChunks;
+        const uint32_t token = job / combine_chunks;
+        const uint32_t chunk = job - token * combine_chunks;
+        const uint32_t elem_idx = (chunk * hcu::kWarpSize + lane) * 8u;
+        if constexpr (kGenericShape) {
+            if (elem_idx >= hidden) continue;
+        }
         const auto* expert_ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(token);
-        float weights[topk];
-        #pragma unroll
-        for (uint32_t k = 0; k < topk; ++k)
-            weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token)[k];
+        const auto* token_weights = slices.input_topk_weights_buffer.get_data_buffer<float>(token);
         float values[8]{};
-        #pragma unroll
-        for (uint32_t k = 0; k < topk; ++k) {
-            if (expert_ids[k] < 0 || expert_ids[k] >= static_cast<int64_t>(total_experts))
-                continue;
-            const auto* input = reinterpret_cast<const int4*>(
-                slices.combine_token_buffer.get_data_buffer(token, first_route<topk>(expert_ids, k)));
-            const int4 packed = input[chunk * hcu::kWarpSize + lane];
-            const auto* elements = reinterpret_cast<const hip_bfloat16*>(&packed);
+        if constexpr (!kGenericShape) {
+            float weights[Problem::kTopK];
             #pragma unroll
-            for (uint32_t c = 0; c < 8; ++c)
-                values[c] += weights[k] * static_cast<float>(elements[c]);
+            for (uint32_t k = 0; k < Problem::kTopK; ++k)
+                weights[k] = token_weights[k];
+            #pragma unroll
+            for (uint32_t k = 0; k < Problem::kTopK; ++k) {
+                if (expert_ids[k] < 0 || expert_ids[k] >= static_cast<int64_t>(total_experts))
+                    continue;
+                const auto* input = reinterpret_cast<const int4*>(
+                    slices.combine_token_buffer.get_data_buffer(token, first_route<Problem::kTopK>(expert_ids, k)));
+                const int4 packed = input[chunk * hcu::kWarpSize + lane];
+                const auto* elements = reinterpret_cast<const hip_bfloat16*>(&packed);
+                #pragma unroll
+                for (uint32_t c = 0; c < 8; ++c)
+                    values[c] += weights[k] * static_cast<float>(elements[c]);
+            }
+        } else {
+            for (uint32_t k = 0; k < topk; ++k) {
+                if (expert_ids[k] < 0 || expert_ids[k] >= static_cast<int64_t>(total_experts))
+                    continue;
+                const float w = token_weights[k];
+                const auto* input = reinterpret_cast<const int4*>(
+                    slices.combine_token_buffer.get_data_buffer(token, first_route_rt(expert_ids, k)));
+                const int4 packed = input[chunk * hcu::kWarpSize + lane];
+                const auto* elements = reinterpret_cast<const hip_bfloat16*>(&packed);
+                #pragma unroll
+                for (uint32_t c = 0; c < 8; ++c)
+                    values[c] += w * static_cast<float>(elements[c]);
+            }
         }
         int4 result;
         auto* elements = reinterpret_cast<hip_bfloat16*>(&result);
         #pragma unroll
         for (uint32_t c = 0; c < 8; ++c) elements[c] = hip_bfloat16(values[c]);
-        reinterpret_cast<int4*>(y + token * hidden)[chunk * hcu::kWarpSize + lane] = result;
+        reinterpret_cast<int4*>(y + static_cast<uint64_t>(token) * hidden)[chunk * hcu::kWarpSize + lane] = result;
     }
 #endif  // defined(__gfx938__)
 }

@@ -584,7 +584,9 @@ class SymmBuffer:
         use_wfp4a8_decode = (
             want_wfp4a8_decode
             and hasattr(_C, "wfp4a8_decode_mega_moe")
-            and (num_topk, hidden, intermediate_hidden) == (6, 5120, 2304)
+            and 1 <= num_topk <= 32
+            and 256 <= hidden <= 16384 and hidden % 256 == 0
+            and 256 <= intermediate_hidden <= 8192 and intermediate_hidden % 256 == 0
             and 1 <= group.size() <= 8
             and num_experts % group.size() == 0
             and 1 <= (num_experts // group.size()) <= 128
@@ -1209,8 +1211,18 @@ def transform_weights_for_mega_moe(
             return packed
 
         l1_packed, l2_packed = (entry[0] if isinstance(entry, tuple) else entry for entry in packed)
-        weight_shapes = (tuple(l1_packed.shape[1:]), tuple(l2_packed.shape[1:]))
-        if (weight_shapes not in (((4608, 2560), (5120, 1152)), ((4096, 3072), (6144, 1024)))
+        bf8_shape_ok = (
+            l1_packed.dim() == 3
+            and l2_packed.dim() == 3
+            and l1_packed.shape[1] % 2 == 0
+            and l2_packed.shape[1] == l1_packed.shape[2] * 2
+            and l2_packed.shape[2] * 2 == l1_packed.shape[1] // 2
+            and 256 <= l2_packed.shape[1] <= 16384
+            and l2_packed.shape[1] % 256 == 0
+            and 256 <= (l1_packed.shape[1] // 2) <= 8192
+            and (l1_packed.shape[1] // 2) % 256 == 0
+        )
+        if (not bf8_shape_ok
                 or not l1_packed.is_cuda or l2_packed.device != l1_packed.device):
             return packed
         props = torch.cuda.get_device_properties(l1_packed.device)

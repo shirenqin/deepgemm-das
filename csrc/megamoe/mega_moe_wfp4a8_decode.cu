@@ -100,8 +100,18 @@ static void wfp4a8_decode_mega_moe_launch(
                 "WFP4A8 MegaMoE decode: expert count mismatch");
     TORCH_CHECK(hid1 == hidden && hid2 == hidden && ih2 == 2 * ih,
                 "WFP4A8 MegaMoE decode: weight shape mismatch");
-    TORCH_CHECK(num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304,
-                "WFP4A8 MegaMoE decode supports (TopK, H, IH) = (6, 5120, 2304)");
+    TORCH_CHECK(num_topk >= 1 && num_topk <= static_cast<int>(wfp4a8::kWfp4a8DecodeMaxTopK),
+                "WFP4A8 MegaMoE decode supports 1 <= num_topk <= ",
+                wfp4a8::kWfp4a8DecodeMaxTopK, ", got ", num_topk);
+    TORCH_CHECK(hidden >= 256 && hidden <= static_cast<int>(wfp4a8::kWfp4a8DecodeMaxHidden) &&
+                    (hidden % 256 == 0),
+                "WFP4A8 MegaMoE decode requires hidden % 256 == 0 in [256, ",
+                wfp4a8::kWfp4a8DecodeMaxHidden, "], got ", hidden);
+    TORCH_CHECK(intermediate_hidden >= 256 &&
+                    intermediate_hidden <= static_cast<int>(wfp4a8::kWfp4a8DecodeMaxIH) &&
+                    (intermediate_hidden % 256 == 0),
+                "WFP4A8 MegaMoE decode requires intermediate_hidden % 256 == 0 in [256, ",
+                wfp4a8::kWfp4a8DecodeMaxIH, "], got ", intermediate_hidden);
 
     TORCH_CHECK(l1_weights_sf.dim() == 2 &&
                     l1_weights_sf.size(0) == num_experts_per_rank &&
@@ -139,12 +149,36 @@ static void wfp4a8_decode_mega_moe_launch(
 
     KernelHandle handle = kernel_handle;
     if (handle == kInvalidKernelHandle) {
-        // Keep these Push tiles in codegen_aot_whitelist.py for table-free dispatch.
-        using Small = Wfp4a8DecodeTileSpec<16, 512, 256, 8, 2>;
-        using Medium = Wfp4a8DecodeTileSpec<32, 512, 256, 8, 2>;
-        using Large = Wfp4a8DecodeTileSpec<48, 512, 256, 8, 2>;
-        const uint64_t preferred_hash = num_tokens <= 64 ? Small::kSpecHash
-            : num_tokens <= 128 ? Medium::kSpecHash : Large::kSpecHash;
+        // Expected-tokens-per-expert-aware table-free dispatch (works for V4.1, V4.2, and generic shapes).
+        using SmallC2   = Wfp4a8DecodeTileSpec<16, 512, 256, 8, 2>;
+        using SmallC4   = Wfp4a8DecodeTileSpec<16, 512, 256, 4, 4>;
+        using SmallC3   = Wfp4a8DecodeTileSpec<16, 512, 256, 8, 3>;
+        using Med256    = Wfp4a8DecodeTileSpec<32, 512, 256, 8, 2>;
+        using Large256  = Wfp4a8DecodeTileSpec<48, 512, 256, 8, 2>;
+        using Large512  = Wfp4a8DecodeTileSpec<48, 512, 512, 8, 2>;
+        using XLarge256 = Wfp4a8DecodeTileSpec<64, 512, 256, 8, 2>;
+        using XLarge512 = Wfp4a8DecodeTileSpec<64, 512, 512, 8, 2>;
+
+        const double exp_tok = (num_experts > 0)
+            ? (static_cast<double>(num_ranks) * num_tokens * num_topk / static_cast<double>(num_experts))
+            : static_cast<double>(num_tokens);
+        const bool can_l2_512 = (hidden % 512 == 0);
+
+        uint64_t preferred_hash = SmallC2::kSpecHash;
+        if (exp_tok <= 0.75) {
+            preferred_hash = (hidden <= 6144) ? SmallC3::kSpecHash : SmallC2::kSpecHash;
+        } else if (exp_tok <= 4.5) {
+            preferred_hash = (hidden <= 6144) ? SmallC4::kSpecHash : SmallC2::kSpecHash;
+        } else if (exp_tok <= 10.0) {
+            preferred_hash = (hidden <= 6144) ? SmallC3::kSpecHash : SmallC2::kSpecHash;
+        } else if (exp_tok <= 22.0) {
+            preferred_hash = Med256::kSpecHash;
+        } else if (exp_tok <= 42.0) {
+            preferred_hash = can_l2_512 ? Large512::kSpecHash : Large256::kSpecHash;
+        } else {
+            preferred_hash = can_l2_512 ? XLarge512::kSpecHash : XLarge256::kSpecHash;
+        }
+
         handle = registry.resolve_by_hash(
             preferred_hash,
             BufferLayout::DECODE_PHASED,
@@ -155,7 +189,7 @@ static void wfp4a8_decode_mega_moe_launch(
             static_cast<uint32_t>(num_ranks));
         if (handle == kInvalidKernelHandle) {
             handle = registry.resolve_by_hash(
-                Small::kSpecHash,
+                SmallC2::kSpecHash,
                 BufferLayout::DECODE_PHASED,
                 static_cast<uint32_t>(num_topk),
                 static_cast<uint32_t>(hidden),
@@ -168,7 +202,8 @@ static void wfp4a8_decode_mega_moe_launch(
                     "(topk, hidden, ih, experts_per_rank, num_ranks) = (",
                     num_topk, ", ", hidden, ", ", intermediate_hidden, ", ",
                     num_experts_per_rank, ", ", num_ranks,
-                    "). Supported: DeepSeek V4.1 (topk=6, hidden=5120, ih=2304).");
+                    "). Supported: specialized V4.1 (6,5120,2304), V4.2 (8,6144,2048), "
+                    "and generic aligned shapes (hidden%256==0, ih%256==0, 1<=topk<=32).");
     }
 
     MegaMoeTensorArgs args{};
@@ -185,6 +220,9 @@ static void wfp4a8_decode_mega_moe_launch(
     args.num_ranks               = num_ranks;
     args.num_tokens              = num_tokens;
     args.num_max_tokens_per_rank = num_max_tokens_per_rank;
+    args.num_topk                = num_topk;
+    args.hidden                  = hidden;
+    args.intermediate_hidden     = intermediate_hidden;
     args.activation_clamp        = activation_clamp;
     args.fast_math               = fast_math;
 

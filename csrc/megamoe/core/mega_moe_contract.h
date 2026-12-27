@@ -178,6 +178,9 @@ using Wfp4a8DecodeContract = QuantContract<
 namespace wfp4a8 {
 constexpr uint32_t kWfp4a8DecodeMaxRanks = 8;
 constexpr uint32_t kWfp4a8DecodeMaxExpertsPerRank = 128;
+constexpr uint32_t kWfp4a8DecodeMaxTopK = 32;
+constexpr uint32_t kWfp4a8DecodeMaxHidden = 16384;
+constexpr uint32_t kWfp4a8DecodeMaxIH = 8192;
 }  // namespace wfp4a8
 
 // ---------------------------------------------------------------------------

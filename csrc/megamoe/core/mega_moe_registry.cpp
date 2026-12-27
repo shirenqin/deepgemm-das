@@ -268,7 +268,8 @@ std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> KernelRegistry::query
     uint32_t topk, uint32_t hidden, uint32_t ih,
     uint32_t epr, uint32_t nr, int num_cus) const {
     std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> exact_matches;
-    std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> generic_matches;
+    std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> generic_topo_matches;
+    std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> generic_shape_matches;
 
     for (size_t i = 0; i < kernels_.size(); ++i) {
         const auto& m = kernels_[i];
@@ -276,20 +277,33 @@ std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> KernelRegistry::query
             m.weight_dtype != weight ||
             m.weight_layout != wlayout ||
             m.buffer_layout != blayout ||
-            m.topk != topk ||
-            m.hidden != hidden ||
-            m.ih != ih ||
             !cu_mask_matches(m.supported_cu_mask, num_cus)) {
             continue;
         }
         const KernelHandle handle = static_cast<KernelHandle>(i);
-        if (epr > 0 && nr > 0 && m.epr == epr && m.nr == nr) {
-            exact_matches.emplace_back(handle, &m);
-        } else if (m.epr == 0 && m.nr == 0) {
-            generic_matches.emplace_back(handle, &m);
+        const bool exact_shape = (m.topk == topk && m.hidden == hidden && m.ih == ih);
+        const bool wildcard_shape = (m.topk == 0 && m.hidden == 0 && m.ih == 0);
+        if (exact_shape) {
+            if (epr > 0 && nr > 0 && m.epr == epr && m.nr == nr) {
+                exact_matches.emplace_back(handle, &m);
+            } else if (m.epr == 0 && m.nr == 0) {
+                generic_topo_matches.emplace_back(handle, &m);
+            }
+        } else if (wildcard_shape && m.epr == 0 && m.nr == 0) {
+            const bool l1_ok = (m.desc.l1_bn == 0 || ih == 0 || ((2u * ih) % m.desc.l1_bn == 0u));
+            const bool l2_ok = (m.desc.l2_bn == 0 || hidden == 0 || (hidden % m.desc.l2_bn == 0u));
+            if (l1_ok && l2_ok) {
+                generic_shape_matches.emplace_back(handle, &m);
+            }
         }
     }
-    return !exact_matches.empty() ? exact_matches : generic_matches;
+    if (!exact_matches.empty()) {
+        return exact_matches;
+    }
+    if (!generic_topo_matches.empty()) {
+        return generic_topo_matches;
+    }
+    return generic_shape_matches;
 }
 
 KernelHandle KernelRegistry::resolve_by_hash(
@@ -302,8 +316,15 @@ KernelHandle KernelRegistry::resolve_by_hash(
         return it->second;
     }
     if (epr != 0 || nr != 0) {
-        NumericEntryKey generic_key{spec_hash, blayout, topk, hidden, ih, 0, 0};
-        it = index_.find(generic_key);
+        NumericEntryKey generic_topo_key{spec_hash, blayout, topk, hidden, ih, 0, 0};
+        it = index_.find(generic_topo_key);
+        if (it != index_.end()) {
+            return it->second;
+        }
+    }
+    if (topk != 0 || hidden != 0 || ih != 0) {
+        NumericEntryKey generic_shape_key{spec_hash, blayout, 0, 0, 0, 0, 0};
+        it = index_.find(generic_shape_key);
         if (it != index_.end()) {
             return it->second;
         }
