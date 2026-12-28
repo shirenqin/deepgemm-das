@@ -41,6 +41,10 @@ __device__ __forceinline__ uint32_t phase_inclusive_sum(uint32_t value) {
 
 // Fused Push-Done barrier: waits for all local CTAs to finish pushing + __threadfence_system(),
 // then the last arriving CTA runs rank_barrier_epoch(slot=1) and releases the local grid.
+// The arrival counter packs the arrival count in the low 16 bits and the epoch in the upper
+// 16 bits, so num_blocks must stay <= 65535 (enforced by supports_runtime's grid check).
+// CTAs that did not push only publish local_buffer zeroing; a device fence + ACQ_REL arrival
+// atomic is sufficient because they never write remote/peer memory.
 __device__ __forceinline__ void phase_sync_push_done(
     uint32_t* counter,
     int** signal_buffers,
@@ -79,6 +83,10 @@ __device__ __forceinline__ void phase_sync_push_done(
 
 // Fused Completion barrier: drains peer combine stores, resets local IPC exp_recv_count[] to 0
 // BEFORE releasing rank_barrier_epoch(slot=3) so the next iteration can Push immediately.
+// Same 16-bit arrival / 16-bit epoch packing as phase_sync_push_done (num_blocks <= 65535).
+// The exp_recv_count reset is ordered before the rank barrier release, and the next kernel
+// launch (same stream / graph replay) is stream-ordered after this kernel completes, so the
+// reset cannot race with the next launch's Push atomics.
 __device__ __forceinline__ void phase_complete_ranks(
     uint32_t* counter,
     uint32_t* push_exp_recv_count,
@@ -87,10 +95,15 @@ __device__ __forceinline__ void phase_complete_ranks(
     uint32_t num_blocks,
     uint32_t experts_per_rank,
     uint32_t ranks,
-    uint32_t barrier_epoch) {
+    uint32_t barrier_epoch,
+    bool did_peer_store) {
     __shared__ uint32_t arrival;
     __syncthreads();
-    __threadfence_system();
+    if (did_peer_store) {
+        __threadfence_system();
+    } else {
+        __threadfence();
+    }
     __syncthreads();
     if (threadIdx.x == 0)
         arrival = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
@@ -421,6 +434,8 @@ void wfp4a8_decode(
     phase_sync_push_done(grid_sync_0, signal_buffers, self_rank, num_blocks, ranks, epoch_scratch, did_push);
 
     // Invalidate TCP L1 so every CU observes fresh remote-pushed counts, tokens, scales, and metadata.
+    // (The peer stores are nontemporal/system-scope; the acquire/release barrier does not
+    // invalidate TCP L1, so this CU-scoped invalidate is required before reading any peer data.)
     asm volatile("buffer_wbinvl1_vol" ::: "memory");
 
     __shared__ uint32_t s_barrier_epoch;
@@ -464,7 +479,7 @@ void wfp4a8_decode(
     // Phase 3 + 4 + 5: Unified barrier-free dynamic L1 -> Quant -> L2 pipeline
     // All num_blocks CTAs participate immediately (no pull/compute partition).
     // =========================================================================
-    {
+    if (total_groups > 0u) {
         __shared__ uint32_t s_l1_ticket;
         __shared__ uint32_t s_l2_ticket;
         __shared__ uint16_t* peer_row_ptrs[2][rows];
@@ -621,7 +636,19 @@ void wfp4a8_decode(
     // Fused completion barrier: drain peer stores, reset local push_exp_recv_count, rank handshake.
     phase_complete_ranks(
         grid_sync_0, push.exp_recv_count, signal_buffers, self_rank,
-        num_blocks, experts_per_rank, ranks, s_barrier_epoch);
+        num_blocks, experts_per_rank, ranks, s_barrier_epoch,
+        total_groups > 0u);
+
+    // P0.1: Scope contract for reading combine_token_buffer (written by remote ranks via
+    // posted nontemporal P2P stores into uncached IPC memory, then published by
+    // phase_complete_ranks' system-scope release/acquire rank barrier). Acquire/release
+    // atomics do not invalidate TCP L1, and buffer_wbinvl1_vol is CU-scoped, so each CTA
+    // must drain its own stores and invalidate L1 before reading the combine buffer;
+    // this makes graph replays and repeated launches safe even if this CU cached lines.
+    __syncthreads();
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    asm volatile("buffer_wbinvl1_vol" ::: "memory");
+    __syncthreads();
 
     // Phase 6: Weighted BF16 combine across topk experts.
     for (uint32_t job = block * Waves + wave;
