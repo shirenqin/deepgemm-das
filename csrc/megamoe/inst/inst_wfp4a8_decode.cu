@@ -84,6 +84,26 @@ struct Wfp4a8DecodeWrapper {
         (void)verified;
     }
 
+    static std::vector<LaunchAxis> suggest_launch_axes(int /*num_cus*/,
+                                                       int /*num_tokens*/,
+                                                       int /*epr*/) {
+        std::vector<LaunchAxis> axes;
+        if constexpr (Tile::kBM == 16 && Tile::kL1BN == 512 && Tile::kCTAsPerCU <= 2) {
+            LaunchAxis axis;
+            axis.axis_name = "split_k_threshold";
+            // Stage 1 already times default 0 (auto cap = 144 in kernel).
+            for (int32_t th : {-1, 72, 256}) {
+                LaunchConfig cfg;
+                Wfp4a8DecodeExtraLaunch extra;
+                extra.split_k_threshold = th;
+                cfg.extra = extra;
+                axis.candidates.push_back(cfg);
+            }
+            axes.push_back(std::move(axis));
+        }
+        return axes;
+    }
+
     static bool supports_runtime(const MegaMoeTensorArgs& args,
                                  const LaunchConfig& rt,
                                  int num_cus) {
@@ -173,7 +193,7 @@ void register_one_wfp4a8_tile(KernelRegistry& reg) {
 
         auto meta = make_kernel_meta<Wfp4a8DecodeContract, Problem, Tile>(kCuMask64Or72);
         meta.query_hw_attrs      = &Wrapper::query_hw_attrs;
-        meta.suggest_launch_axes = nullptr;  // Push has no runtime pull/compute split.
+        meta.suggest_launch_axes = &Wrapper::suggest_launch_axes;
         meta.supports_runtime    = &Wrapper::supports_runtime;
         meta.launch              = &Wrapper::launch;
         reg.register_kernel(std::move(meta));
