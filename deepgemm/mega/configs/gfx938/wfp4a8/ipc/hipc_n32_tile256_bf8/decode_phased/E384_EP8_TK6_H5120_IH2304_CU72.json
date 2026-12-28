@@ -9,8 +9,8 @@
     "buffer_layout": "decode_phased",
     "bucket_key": "expected_tokens_per_expert",
     "empty_rank_policy": "capacity_expected",
-    "git_sha": "4d3a511",
-    "tuned_at": "2026-12-23T01:44:17Z",
+    "git_sha": "74ee217",
+    "tuned_at": "2026-12-24T09:24:00Z",
     "shape": {
       "num_experts": 384,
       "num_ranks": 8,
@@ -18,133 +18,125 @@
       "hidden": 5120,
       "intermediate_hidden": 2304
     },
-    "extension_sha256": "8dd96086022f1001ff2299f846ca7b90626c2d19f00d5dfa874660d9785458a2"
+    "extension_sha256": "acbce3de5ecb0ebea17759165f4d89c221706e277b523304ecc5cc9546240334"
   },
   "buckets": {
     "0.125": {
-      "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 384,
-        "pull_blocks": 16
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n256x128_w4_s2_c4",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-          "launch": {
-            "overlap_threshold": 384,
-            "pull_blocks": 16
-          }
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "launch": {}
         }
       ]
     },
     "0.25": {
-      "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 768,
-        "pull_blocks": 16
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n256x128_w4_s2_c4",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c4",
-          "launch": {
-            "overlap_threshold": 256,
-            "pull_blocks": 24
-          }
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "launch": {}
         }
       ]
     },
     "0.5": {
-      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
-      "launch": {
-        "pull_blocks": 64
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n256x128_w4_s2_c4",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
           "launch": {}
         }
       ]
     },
     "1.0": {
-      "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 256,
-        "pull_blocks": 32
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c5",
-          "launch": {
-            "overlap_threshold": 384
-          }
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {}
         }
       ]
     },
     "2.0": {
-      "kernel_id": "wfp4a8_decode.m16k128_n128x128_w4_s2_c6",
-      "launch": {
-        "overlap_threshold": 768,
-        "pull_blocks": 32
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
-          "launch": {
-            "overlap_threshold": 384
-          }
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {}
         }
       ]
     },
     "4.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
-      "launch": {
-        "overlap_threshold": 768
-      },
+      "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
-          "launch": {
-            "overlap_threshold": 768,
-            "pull_blocks": 64
-          }
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {}
         }
       ]
     },
     "8.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 768
-      },
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
-          "launch": {
-            "overlap_threshold": 768,
-            "pull_blocks": 32
-          }
+          "kernel_id": "wfp4a8_decode.m32k128_n512x512_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
         }
       ]
     },
     "16.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 768
-      },
+      "kernel_id": "wfp4a8_decode.m32k128_n512x512_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {}
+        },
+        {
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
           "launch": {}
         }
       ]
     },
     "32.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c4",
-      "launch": {
-        "overlap_threshold": 768
-      },
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+          "launch": {}
+        }
+      ]
+    },
+    "64.0": {
+      "kernel_id": "wfp4a8_decode.m64k128_n512x512_w8_s2_c2",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
           "launch": {}
         }
       ]

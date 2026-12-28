@@ -24,7 +24,7 @@
 //   * Activation staging:
 //       - BM == 16: raw_buffer_load_lds + single ds_read_b128 (matches HIPC K order).
 //       - BM >= 32: multi-wave MLS (matrix_load_128x16_b8) + ds_read_matrix_trans_format,
-//         paired with K8 permutation in Phase 2 pull and L1->L2 quantization.
+//         paired with K8 permutation in peer Push and L1->L2 quantization.
 
 #include <type_traits>
 #include "../activation_device.cuh"
@@ -139,6 +139,16 @@ __device__ __forceinline__ void read_activations_mls(
                      "s_waitcnt lgkmcnt(0)"
                      : "=&v"(a_frag[0].words), "=&v"(a_frag[1].words), "=&v"(a_frag[2].words)
                      : "s"(m0_addr) : "memory", "m0");
+    } else if constexpr (MPerWave == 4) {
+        asm volatile("s_mov_b32 m0, %4\n\t"
+                     "s_nop 0\n\t"
+                     "ds_read_matrix_trans_format %0, m0 offset:0 element:0x1 row:0x3 col:0x1 alt:0x0\n\t"
+                     "ds_read_matrix_trans_format %1, m0 offset:2048 element:0x1 row:0x3 col:0x1 alt:0x0\n\t"
+                     "ds_read_matrix_trans_format %2, m0 offset:4096 element:0x1 row:0x3 col:0x1 alt:0x0\n\t"
+                     "ds_read_matrix_trans_format %3, m0 offset:6144 element:0x1 row:0x3 col:0x1 alt:0x0\n\t"
+                     "s_waitcnt lgkmcnt(0)"
+                     : "=&v"(a_frag[0].words), "=&v"(a_frag[1].words), "=&v"(a_frag[2].words), "=&v"(a_frag[3].words)
+                     : "s"(m0_addr) : "memory", "m0");
     }
 #endif
 }
@@ -214,7 +224,7 @@ __device__ __forceinline__ float from_bf16(uint16_t value) {
 //   GateUp      : true for L1 (TILE256 Gate/Up + SwiGLU), false for L2 (Direct PeerStore)
 //   Waves       : number of active waves (2, 4, 8)
 //   ScaleStride : stride in floats between consecutive rows of a_scale
-template <int BM, int N, int K, int Columns, bool GateUp, int Waves = 4, int ScaleStride = 1>
+template <int BM, int N, int K, int Columns, bool GateUp, int Waves = 4, int ScaleStride = 1, int QuantGroup = 256>
 __device__ __forceinline__ void wfp4a8_decode_tile(
     const char* matrix_a,
     const float* a_scale,
@@ -223,20 +233,24 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
     int column_base,
     int valid_rows,
     hip_bfloat16* scratch,
-    uint16_t* activation,
+    uint8_t* l2_fp8_out,
+    float* l2_sf_out,
+    float* l2_ratios,
     uint16_t* const* peer_row_ptrs,
     float clamp,
     bool fast_math) {
     static_assert(BM == 16 || BM == 32 || BM == 48 || BM == 64);
-    static_assert(Columns == 64 || Columns == 128 || Columns == 256);
+    static_assert(Columns == 64 || Columns == 128 || Columns == 256 || Columns == 512);
     static_assert(Waves == 2 || Waves == 4 || Waves == 8);
     static_assert(K % (2 * kStepK) == 0);
     static_assert(N % Columns == 0);
-    static_assert(!GateUp || ((N / 2) % 256 == 0 && Columns % 64 == 0));
+    static_assert(QuantGroup == 128 || QuantGroup == 256);
+    static_assert(!GateUp || ((N / 2) % QuantGroup == 0 && Columns == 2 * QuantGroup));
+    static_assert(GateUp || (K % QuantGroup == 0));
 
     constexpr int kTileActBytes = BM * kStepK;
     constexpr int kMGroups      = BM / 16;
-    constexpr int kMWaves       = (BM == 64 && Waves == 8) ? 2 : 1;
+    constexpr int kMWaves       = (!GateUp && BM == 64 && Waves == 8 && Columns <= 256) ? 2 : 1;
     constexpr int kNWaves       = Waves / kMWaves;
     constexpr int kMPerWave     = kMGroups / kMWaves;
     constexpr int stages        = K / kStepK;
@@ -247,6 +261,8 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
         ? (2 * kPairBands)
         : ((Columns > kNWaves * 32) ? (Columns / (kNWaves * 32)) : 1);
     constexpr int kActiveNWaves = GateUp ? (Columns / 64) : (Columns / 32);
+    // BM >= 32 uses multi-wave MLS (K8 layout). BM == 16 uses 2-wave raw_buffer_load_lds
+    // (paired ds_read_b64 for K8 Push rows in GateUp, single ds_read_b128 for linear L2 rows).
     constexpr bool kUseMlsA     = (BM >= 32);
     static_assert(kMGroups % kMWaves == 0);
     static_assert(Columns % 32 == 0);
@@ -283,9 +299,14 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
     const auto lhs = make_buffer_resource(matrix_a, static_cast<uint32_t>(valid_rows * K));
     const auto rhs = make_buffer_resource(matrix_b, static_cast<uint32_t>(N * (K / 2)));
     const uint32_t lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared));
-    // BM == 16 uses single ds_read_b128 matching HIPC K order (K[panel*16 .. panel*16 + 15]).
-    const uint32_t a_first  = lds + (m_base_rows + row) * kStepK + (panel ^ (row & 7)) * 16;
-    const uint32_t a_second = lds + (m_base_rows + row) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
+    // BM == 16 address temps (zeroed for kUseMlsA so BM>=32 does not allocate VGPRs for them).
+    const uint32_t a_first  = kUseMlsA ? 0u : (lds + (m_base_rows + row) * kStepK + (panel ^ (row & 7)) * 16);
+    const uint32_t a_second = kUseMlsA ? 0u : (lds + (m_base_rows + row) * kStepK + ((panel + 4) ^ (row & 7)) * 16);
+    const uint32_t k8_row_base = kUseMlsA ? 0u : (lds + (m_base_rows + row) * kStepK + (panel & 1) * 8);
+    const uint32_t a_first_lo  = kUseMlsA ? 0u : (k8_row_base + ((panel >> 1) ^ (row & 7)) * 16);
+    const uint32_t a_first_hi  = kUseMlsA ? 0u : (k8_row_base + (((panel >> 1) + 2) ^ (row & 7)) * 16);
+    const uint32_t a_second_lo = kUseMlsA ? 0u : (k8_row_base + (((panel >> 1) + 4) ^ (row & 7)) * 16);
+    const uint32_t a_second_hi = kUseMlsA ? 0u : (k8_row_base + (((panel >> 1) + 6) ^ (row & 7)) * 16);
 
     // Precomputed per-wave MLS descriptors for BM >= 32 (waves 0..kMGroups-1 load in parallel).
     const bool mls_active = kUseMlsA && (wave < kMGroups) && (wave * 16 < valid_rows);
@@ -303,8 +324,30 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
         static_cast<uint32_t>(__builtin_amdgcn_readfirstlane((lds + m_base_rows * kStepK + 1024u) | 0x80000000u)),
         static_cast<uint32_t>(__builtin_amdgcn_readfirstlane((lds + static_cast<uint32_t>(kTileActBytes) + m_base_rows * kStepK + 1024u) | 0x80000000u))};
 
+    if constexpr (!GateUp) {
+        constexpr int kL2Groups = K / QuantGroup;
+        constexpr int kSfRowStride = K / 128;
+        for (int r = static_cast<int>(threadIdx.x); r < BM; r += static_cast<int>(blockDim.x)) {
+            if (r < valid_rows) {
+                const float* src_s = a_scale + r * kSfRowStride;
+                float sc[kL2Groups];
+                #pragma unroll
+                for (int g = 0; g < kL2Groups; ++g) sc[g] = src_s[g];
+                l2_ratios[r] = sc[kL2Groups - 1] * kWfp4a8Bf8Restore;
+                #pragma unroll
+                for (int g = 1; g < kL2Groups; ++g) {
+                    l2_ratios[g * BM + r] = sc[g - 1] * __frcp_rn(sc[g]);
+                }
+            } else {
+                #pragma unroll
+                for (int g = 0; g < kL2Groups; ++g) l2_ratios[g * BM + r] = 1.0f;
+            }
+        }
+    }
+
+    constexpr bool kSingleBufWeights = (BM == 64 && kBands >= 2);
     F32x4 acc[kBands][kMPerWave][2]{};
-    Fp4WeightPacket weights[2][kBands];
+    Fp4WeightPacket weights[kSingleBufWeights ? 1 : 2][kBands];
 
     if constexpr (kUseMlsA) {
         stage_activation_mls<BM, K, Waves>(mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[0], 0);
@@ -316,7 +359,9 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
         for (int band = 0; band < kBands; ++band) {
             const int n32 = band_n32(band);
             load_fp4_weights<N>(weights[0][band], rhs, 0, n32, lane);
-            load_fp4_weights<N>(weights[1][band], rhs, 1, n32, lane);
+            if constexpr (!kSingleBufWeights) {
+                load_fp4_weights<N>(weights[1][band], rhs, 1, n32, lane);
+            }
         }
     }
     wait_global();
@@ -338,6 +383,14 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
             ActFragment a_frag[ActiveM];
             if constexpr (kUseMlsA) {
                 read_activations_mls<ActiveM>(mls_read_h0[slot], a_frag);
+            } else if constexpr (GateUp) {
+                static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
+                asm volatile("ds_read_b64 %0, %2 offset:%c4\n\t"
+                             "ds_read_b64 %1, %3 offset:%c4\n\t"
+                             "s_waitcnt lgkmcnt(0)"
+                             : "=&v"(a_frag[0].halves[0]), "=&v"(a_frag[0].halves[1])
+                             : "v"(a_first_lo), "v"(a_first_hi), "n"(slot * kTileActBytes)
+                             : "memory");
             } else {
                 static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
                 asm volatile("ds_read_b128 %0, %1 offset:%c2\n\t"
@@ -346,13 +399,22 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
                              : "v"(a_first), "n"(slot * kTileActBytes)
                              : "memory");
             }
+            constexpr int w_slot = kSingleBufWeights ? 0 : slot;
             #pragma unroll
             for (int band = 0; band < kBands; ++band)
-                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[slot][band], 0, bf8_mask);
+                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[w_slot][band], 0, bf8_mask);
 
             // Half 1 (k in [64..128)): read ActiveM A fragments, dequant B once per band.
             if constexpr (kUseMlsA) {
                 read_activations_mls<ActiveM>(mls_read_h1[slot], a_frag);
+            } else if constexpr (GateUp) {
+                static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
+                asm volatile("ds_read_b64 %0, %2 offset:%c4\n\t"
+                             "ds_read_b64 %1, %3 offset:%c4\n\t"
+                             "s_waitcnt lgkmcnt(0)"
+                             : "=&v"(a_frag[0].halves[0]), "=&v"(a_frag[0].halves[1])
+                             : "v"(a_second_lo), "v"(a_second_hi), "n"(slot * kTileActBytes)
+                             : "memory");
             } else {
                 static_assert(kMPerWave == 1, "BM<32 path expects kMPerWave == 1");
                 asm volatile("ds_read_b128 %0, %1 offset:%c2\n\t"
@@ -363,47 +425,108 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
             }
             #pragma unroll
             for (int band = 0; band < kBands; ++band)
-                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[slot][band], 1, bf8_mask);
+                accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[w_slot][band], 1, bf8_mask);
         }
-        wait_global();
-        if (math_wave && stage + 2 < stages) {
-            #pragma unroll
-            for (int band = 0; band < kBands; ++band)
-                load_fp4_weights<N>(weights[slot][band], rhs, stage + 2, band_n32(band), lane);
+        if constexpr (kSingleBufWeights) {
+            if (math_wave && stage + 1 < stages) {
+                #pragma unroll
+                for (int band = 0; band < kBands; ++band)
+                    load_fp4_weights<N>(weights[0][band], rhs, stage + 1, band_n32(band), lane);
+            }
+            wait_global();
+        } else {
+            wait_global();
+            if (math_wave && stage + 2 < stages) {
+                #pragma unroll
+                for (int band = 0; band < kBands; ++band)
+                    load_fp4_weights<N>(weights[slot][band], rhs, stage + 2, band_n32(band), lane);
+            }
         }
         tile_barrier();
     };
 
     auto run_k_loop = [&](auto active_m_tag) {
+        constexpr int ActiveM = decltype(active_m_tag)::value;
+        auto apply_l2_rescale = [&](int g) {
+            #pragma unroll
+            for (int mg = 0; mg < ActiveM; ++mg) {
+                const float ratio = l2_ratios[g * BM + static_cast<int>(m_base_rows) + mg * 16 + row];
+                const F32x2 r2{ratio, ratio};
+                #pragma unroll
+                for (int band = 0; band < kBands; ++band) {
+                    auto& c0 = acc[band][mg][0];
+                    auto& c1 = acc[band][mg][1];
+                    const F32x2 a01 = pk_mul_f32(F32x2{c0[0], c0[1]}, r2);
+                    const F32x2 a23 = pk_mul_f32(F32x2{c0[2], c0[3]}, r2);
+                    const F32x2 b01 = pk_mul_f32(F32x2{c1[0], c1[1]}, r2);
+                    const F32x2 b23 = pk_mul_f32(F32x2{c1[2], c1[3]}, r2);
+                    c0 = F32x4{a01[0], a01[1], a23[0], a23[1]};
+                    c1 = F32x4{b01[0], b01[1], b23[0], b23[1]};
+                }
+            }
+        };
         #pragma unroll 1
         for (int stage = 0; stage < stages; stage += 2) {
+            if constexpr (!GateUp) {
+                if (stage > 0 && math_wave) {
+                    apply_l2_rescale(QuantGroup == 128 ? stage : (stage >> 1));
+                }
+            }
             execute_stage(active_m_tag, std::integral_constant<int, 0>{}, stage);
+            if constexpr (!GateUp && QuantGroup == 128) {
+                if (math_wave) {
+                    apply_l2_rescale(stage + 1);
+                }
+            }
             execute_stage(active_m_tag, std::integral_constant<int, 1>{}, stage + 1);
         }
     };
 
-    if constexpr (kUseMlsA && kMWaves == 1 && (kMPerWave == 2 || kMPerWave == 3)) {
+    if constexpr (kUseMlsA && kMWaves == 1 && (kMPerWave >= 2 && kMPerWave <= 4)) {
         // All waves use the CTA's row count to select the same K-loop barrier path.
         const int uniform_valid_rows = __builtin_amdgcn_readfirstlane(valid_rows);
         if (uniform_valid_rows <= 16) {
             run_k_loop(std::integral_constant<int, 1>{});
-        } else if (kMPerWave == 3 && uniform_valid_rows <= 32) {
+        } else if constexpr (kMPerWave == 2) {
             run_k_loop(std::integral_constant<int, 2>{});
+        } else if constexpr (kMPerWave == 3) {
+            if (uniform_valid_rows <= 32) {
+                run_k_loop(std::integral_constant<int, 2>{});
+            } else {
+                run_k_loop(std::integral_constant<int, 3>{});
+            }
         } else {
-            run_k_loop(std::integral_constant<int, kMPerWave>{});
+            if (uniform_valid_rows <= 32) {
+                run_k_loop(std::integral_constant<int, 2>{});
+            } else if (uniform_valid_rows <= 48) {
+                run_k_loop(std::integral_constant<int, 3>{});
+            } else {
+                run_k_loop(std::integral_constant<int, 4>{});
+            }
         }
     } else {
         run_k_loop(std::integral_constant<int, kMPerWave>{});
     }
 
-    if (math_wave) {
-        if constexpr (GateUp) {
-            // TILE256 + lit=0 evenodd: every lane holds 8 contiguous Gate cols in
-            // acc[2*pb][mg][0..1] and matching 8 Up cols in acc[2*pb+1][mg][0..1].
-            // Zero LDS exchange, zero __syncthreads(), single 16B Bf16x8 store!
+    if constexpr (GateUp) {
+        // Fused Groupwise-256 L1 Epilogue (Columns == 512 -> 256 SwiGLU cols = 1 group):
+        //   1) Compute SwiGLU in FP32, overwrite acc[2*pb][mg][0..1] in place (0 extra VGPRs),
+        //      and reduce per-row amax within each wave.
+        //   2) Reduce row amax across kNWaves in LDS scratch (kNWaves * BM floats <= 2 KB).
+        //   3) Quantize to FP8 E4M3FN in registers via __builtin_hcu_cvt_pk_fp8_f32 and
+        //      write directly to l2_token_buffer (with K8 permute for BM>=32) + l2_sf_out.
+        static_assert(kMWaves == 1, "Fused groupwise L1 epilogue expects kMWaves == 1");
+        constexpr int kSfRowStride = (N / 2) / 128;
+        const int g_col = (column_base >> 1) / QuantGroup;
+        float* smem_max = reinterpret_cast<float*>(scratch);
+
+        float row_max[kMPerWave];
+        #pragma unroll
+        for (int mg = 0; mg < kMPerWave; ++mg) row_max[mg] = 0.0f;
+
+        if (math_wave) {
             #pragma unroll
             for (int pb = 0; pb < kPairBands; ++pb) {
-                const int out_col = (column_base >> 1) + pb * (kNWaves * 32) + nw * 32 + panel * 8;
                 const int gate_sf_col = band_n32(2 * pb) * 32 + panel * 8;
                 const int up_sf_col   = band_n32(2 * pb + 1) * 32 + panel * 8;
                 const F32x4 wsg0 = *reinterpret_cast<const F32x4*>(b_scale + gate_sf_col);
@@ -417,13 +540,13 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
                     const float scale = a_scale[global_row * ScaleStride] * kWfp4a8Bf8Restore;
                     const F32x2 s2{scale, scale};
 
-                    const auto& ag0 = acc[2 * pb][mg][0];
-                    const auto& ag1 = acc[2 * pb][mg][1];
-                    const auto& au0 = acc[2 * pb + 1][mg][0];
-                    const auto& au1 = acc[2 * pb + 1][mg][1];
+                    const F32x4 ag0 = acc[2 * pb][mg][0];
+                    const F32x4 ag1 = acc[2 * pb][mg][1];
+                    const F32x4 au0 = acc[2 * pb + 1][mg][0];
+                    const F32x4 au1 = acc[2 * pb + 1][mg][1];
 
-                    auto swiglu_pair = [&](float g_even, float g_odd, float u_even, float u_odd,
-                                           F32x2 sg, F32x2 su) -> S16x2 {
+                    auto swiglu_pair_f32 = [&](float g_even, float g_odd, float u_even, float u_odd,
+                                               F32x2 sg, F32x2 su) -> F32x2 {
                         const F32x2 gv = pk_mul_f32(pk_mul_f32(F32x2{g_even, g_odd}, s2), sg);
                         const F32x2 uv = pk_mul_f32(pk_mul_f32(F32x2{u_even, u_odd}, s2), su);
                         const S16x2 gb = cvt_pk_bf16_f32(gv[0], gv[1]);
@@ -434,64 +557,129 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
                         const float r1 = hcu::swiglu_nv(
                             from_bf16(static_cast<uint16_t>(gb[1])),
                             from_bf16(static_cast<uint16_t>(ub[1])), clamp, fast_math);
-                        return cvt_pk_bf16_f32(r0, r1);
+                        return F32x2{r0, r1};
                     };
 
-                    const S16x2 o01 = swiglu_pair(ag0[0], ag1[0], au0[0], au1[0],
-                                                  F32x2{wsg0[0], wsg0[1]}, F32x2{wsu0[0], wsu0[1]});
-                    const S16x2 o23 = swiglu_pair(ag0[1], ag1[1], au0[1], au1[1],
-                                                  F32x2{wsg0[2], wsg0[3]}, F32x2{wsu0[2], wsu0[3]});
-                    const S16x2 o45 = swiglu_pair(ag0[2], ag1[2], au0[2], au1[2],
-                                                  F32x2{wsg1[0], wsg1[1]}, F32x2{wsu1[0], wsu1[1]});
-                    const S16x2 o67 = swiglu_pair(ag0[3], ag1[3], au0[3], au1[3],
-                                                  F32x2{wsg1[2], wsg1[3]}, F32x2{wsu1[2], wsu1[3]});
-                    const Bf16x8 out_val{
-                        static_cast<uint16_t>(o01[0]), static_cast<uint16_t>(o01[1]),
-                        static_cast<uint16_t>(o23[0]), static_cast<uint16_t>(o23[1]),
-                        static_cast<uint16_t>(o45[0]), static_cast<uint16_t>(o45[1]),
-                        static_cast<uint16_t>(o67[0]), static_cast<uint16_t>(o67[1])};
-                    *reinterpret_cast<Bf16x8*>(activation + global_row * (N / 2) + out_col) = out_val;
+                    const F32x2 o01 = swiglu_pair_f32(ag0[0], ag1[0], au0[0], au1[0],
+                                                      F32x2{wsg0[0], wsg0[1]}, F32x2{wsu0[0], wsu0[1]});
+                    const F32x2 o23 = swiglu_pair_f32(ag0[1], ag1[1], au0[1], au1[1],
+                                                      F32x2{wsg0[2], wsg0[3]}, F32x2{wsu0[2], wsu0[3]});
+                    const F32x2 o45 = swiglu_pair_f32(ag0[2], ag1[2], au0[2], au1[2],
+                                                      F32x2{wsg1[0], wsg1[1]}, F32x2{wsu1[0], wsu1[1]});
+                    const F32x2 o67 = swiglu_pair_f32(ag0[3], ag1[3], au0[3], au1[3],
+                                                      F32x2{wsg1[2], wsg1[3]}, F32x2{wsu1[2], wsu1[3]});
+                    // Overwrite dead Gate accumulator in place to hold the 8 FP32 SwiGLU outputs.
+                    acc[2 * pb][mg][0] = F32x4{o01[0], o01[1], o23[0], o23[1]};
+                    acc[2 * pb][mg][1] = F32x4{o45[0], o45[1], o67[0], o67[1]};
+
+                    float lm = row_max[mg];
+                    lm = fmaxf(lm, fabsf(o01[0])); lm = fmaxf(lm, fabsf(o01[1]));
+                    lm = fmaxf(lm, fabsf(o23[0])); lm = fmaxf(lm, fabsf(o23[1]));
+                    lm = fmaxf(lm, fabsf(o45[0])); lm = fmaxf(lm, fabsf(o45[1]));
+                    lm = fmaxf(lm, fabsf(o67[0])); lm = fmaxf(lm, fabsf(o67[1]));
+                    row_max[mg] = lm;
                 }
             }
-        } else {
-            // L2 down projection (lit=0 evenodd) + Direct PeerStore:
-            // Writes 8 contiguous BF16s (16 B) directly to peer combine buffer with zero LDS roundtrip.
+            // Reduce row_max across the 4 panel lanes (offset 16 and 32 in wave64).
             #pragma unroll
-            for (int band = 0; band < kBands; ++band) {
-                const int col = band_n32(band) * 32 + panel * 8;
-                const F32x4 ws0 = *reinterpret_cast<const F32x4*>(b_scale + col);
-                const F32x4 ws1 = *reinterpret_cast<const F32x4*>(b_scale + col + 4);
-                #pragma unroll
-                for (int mg = 0; mg < kMPerWave; ++mg) {
+            for (int mg = 0; mg < kMPerWave; ++mg) {
+                float lm = row_max[mg];
+                lm = fmaxf(lm, __shfl_xor(lm, 16, hcu::kWarpSize));
+                lm = fmaxf(lm, __shfl_xor(lm, 32, hcu::kWarpSize));
+                if (panel == 0) {
                     const int global_row = static_cast<int>(m_base_rows) + mg * 16 + row;
-                    if (global_row >= valid_rows) continue;
-                    const float scale = a_scale[global_row * ScaleStride] * kWfp4a8Bf8Restore;
-                    const F32x2 s2{scale, scale};
-
-                    const F32x2 v01 = pk_mul_f32(
-                        pk_mul_f32(F32x2{acc[band][mg][0][0], acc[band][mg][1][0]}, s2),
-                        F32x2{ws0[0], ws0[1]});
-                    const F32x2 v23 = pk_mul_f32(
-                        pk_mul_f32(F32x2{acc[band][mg][0][1], acc[band][mg][1][1]}, s2),
-                        F32x2{ws0[2], ws0[3]});
-                    const F32x2 v45 = pk_mul_f32(
-                        pk_mul_f32(F32x2{acc[band][mg][0][2], acc[band][mg][1][2]}, s2),
-                        F32x2{ws1[0], ws1[1]});
-                    const F32x2 v67 = pk_mul_f32(
-                        pk_mul_f32(F32x2{acc[band][mg][0][3], acc[band][mg][1][3]}, s2),
-                        F32x2{ws1[2], ws1[3]});
-
-                    const S16x2 b01 = cvt_pk_bf16_f32(v01[0], v01[1]);
-                    const S16x2 b23 = cvt_pk_bf16_f32(v23[0], v23[1]);
-                    const S16x2 b45 = cvt_pk_bf16_f32(v45[0], v45[1]);
-                    const S16x2 b67 = cvt_pk_bf16_f32(v67[0], v67[1]);
-                    const Bf16x8 result{
-                        static_cast<uint16_t>(b01[0]), static_cast<uint16_t>(b01[1]),
-                        static_cast<uint16_t>(b23[0]), static_cast<uint16_t>(b23[1]),
-                        static_cast<uint16_t>(b45[0]), static_cast<uint16_t>(b45[1]),
-                        static_cast<uint16_t>(b67[0]), static_cast<uint16_t>(b67[1])};
-                    *reinterpret_cast<Bf16x8*>(peer_row_ptrs[global_row] + col) = result;
+                    smem_max[nw * BM + global_row] = lm;
                 }
+            }
+        }
+        tile_barrier();
+
+        if (math_wave) {
+            #pragma unroll
+            for (int mg = 0; mg < kMPerWave; ++mg) {
+                const int global_row = static_cast<int>(m_base_rows) + mg * 16 + row;
+                if (global_row >= valid_rows) continue;
+                float g_amax = 1.0e-10f;
+                constexpr int kReduceWaves = (kNWaves < kActiveNWaves) ? kNWaves : kActiveNWaves;
+                #pragma unroll
+                for (int w = 0; w < kReduceWaves; ++w) {
+                    g_amax = fmaxf(g_amax, smem_max[w * BM + global_row]);
+                }
+                const float g_scale = g_amax * (1.0f / 448.0f);
+                const float inv_scale = 448.0f / g_amax;
+                if (nw == 0 && panel == 0) {
+                    l2_sf_out[global_row * kSfRowStride + g_col] = g_scale;
+                }
+
+                #pragma unroll
+                for (int pb = 0; pb < kPairBands; ++pb) {
+                    const F32x4 v0 = acc[2 * pb][mg][0];
+                    const F32x4 v1 = acc[2 * pb][mg][1];
+                    auto pack2 = [&](float f0, float f1, uint32_t prev, auto hi_tag) -> uint32_t {
+                        const float c0 = fminf(fmaxf(f0 * inv_scale, -448.0f), 448.0f);
+                        const float c1 = fminf(fmaxf(f1 * inv_scale, -448.0f), 448.0f);
+                        constexpr bool kHi = decltype(hi_tag)::value;
+#ifdef __HIP_DEVICE_COMPILE__
+                        return __builtin_hcu_cvt_pk_fp8_f32(c0, c1, prev, kHi);
+#else
+                        const auto fp8 = __hip_cvt_float2_to_fp8x2(make_float2(c0, c1), __HIP_SATFINITE, __HIP_E4M3);
+                        return prev | (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, fp8)) << (kHi ? 16 : 0));
+#endif
+                    };
+                    uint32_t out0 = pack2(v0[0], v0[1], 0u, std::false_type{});
+                    out0 = pack2(v0[2], v0[3], out0, std::true_type{});
+                    uint32_t out1 = pack2(v1[0], v1[1], 0u, std::false_type{});
+                    out1 = pack2(v1[2], v1[3], out1, std::true_type{});
+
+                    const uint32_t out_col = static_cast<uint32_t>(
+                        (column_base >> 1) + pb * (kNWaves * 32) + nw * 32 + panel * 8);
+                    const uint32_t c_idx = out_col >> 3;
+                    const uint32_t dst_idx = BM >= 32
+                        ? ((c_idx & ~7u) | ((c_idx & 1u) << 2) | ((c_idx >> 1) & 3u))
+                        : c_idx;
+                    *reinterpret_cast<uint2*>(l2_fp8_out + global_row * (N / 2) + (dst_idx << 3)) =
+                        make_uint2(out0, out1);
+                }
+            }
+        }
+    } else if (math_wave) {
+        // L2 down projection (lit=0 evenodd) + Direct PeerStore:
+        // Writes 8 contiguous BF16s (16 B) directly to peer combine buffer with zero LDS roundtrip.
+        #pragma unroll
+        for (int band = 0; band < kBands; ++band) {
+            const int col = band_n32(band) * 32 + panel * 8;
+            const F32x4 ws0 = *reinterpret_cast<const F32x4*>(b_scale + col);
+            const F32x4 ws1 = *reinterpret_cast<const F32x4*>(b_scale + col + 4);
+            #pragma unroll
+            for (int mg = 0; mg < kMPerWave; ++mg) {
+                const int global_row = static_cast<int>(m_base_rows) + mg * 16 + row;
+                if (global_row >= valid_rows) continue;
+                const float scale = l2_ratios[global_row];
+                const F32x2 s2{scale, scale};
+
+                const F32x2 v01 = pk_mul_f32(
+                    pk_mul_f32(F32x2{acc[band][mg][0][0], acc[band][mg][1][0]}, s2),
+                    F32x2{ws0[0], ws0[1]});
+                const F32x2 v23 = pk_mul_f32(
+                    pk_mul_f32(F32x2{acc[band][mg][0][1], acc[band][mg][1][1]}, s2),
+                    F32x2{ws0[2], ws0[3]});
+                const F32x2 v45 = pk_mul_f32(
+                    pk_mul_f32(F32x2{acc[band][mg][0][2], acc[band][mg][1][2]}, s2),
+                    F32x2{ws1[0], ws1[1]});
+                const F32x2 v67 = pk_mul_f32(
+                    pk_mul_f32(F32x2{acc[band][mg][0][3], acc[band][mg][1][3]}, s2),
+                    F32x2{ws1[2], ws1[3]});
+
+                const S16x2 b01 = cvt_pk_bf16_f32(v01[0], v01[1]);
+                const S16x2 b23 = cvt_pk_bf16_f32(v23[0], v23[1]);
+                const S16x2 b45 = cvt_pk_bf16_f32(v45[0], v45[1]);
+                const S16x2 b67 = cvt_pk_bf16_f32(v67[0], v67[1]);
+                const Bf16x8 result{
+                    static_cast<uint16_t>(b01[0]), static_cast<uint16_t>(b01[1]),
+                    static_cast<uint16_t>(b23[0]), static_cast<uint16_t>(b23[1]),
+                    static_cast<uint16_t>(b45[0]), static_cast<uint16_t>(b45[1]),
+                    static_cast<uint16_t>(b67[0]), static_cast<uint16_t>(b67[1])};
+                *reinterpret_cast<Bf16x8*>(peer_row_ptrs[global_row] + col) = result;
             }
         }
     }

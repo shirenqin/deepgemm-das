@@ -41,9 +41,9 @@ TRAIT_PACK_FUSED = TRAIT_PACK_SCATTER | TRAIT_FUSE_COMPLETION
 
 # Built-in C++ default fallback kernel_ids that must never be pruned away in release_pruned.
 BUILTIN_SAFE_FALLBACK_IDS = (
-    "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-    "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
-    "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
+    "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+    "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+    "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
 )
 
 _KERNEL_ID_RE = re.compile(

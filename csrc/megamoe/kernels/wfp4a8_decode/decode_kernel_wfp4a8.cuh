@@ -1,23 +1,21 @@
 #pragma once
 
-// Decode (small-token) phased WFP4A8 channelwise MegaMoE kernel for HCU gfx938.
+// Decode (small-token) Push-based WFP4A8 channelwise MegaMoE kernel for HCU gfx938.
 //
-// Minimal template contract:
-//   template <typename Problem, typename Tile>
-//   - Problem = ProblemSpec<kTopK, kHidden, kIH> (topology-agnostic: epr/nr at runtime)
-//   - Tile    = Wfp4a8DecodeTileSpec<kL1BN, kL2BN> (= BaseGemmTileSpec<16, 128, L1BN, L2BN, 4, 2, 3>)
-//   - Grid size uses gridDim.x at runtime (CU-count agnostic: 64/72/80+ CU)
-//
-// Features:
-//   * persistent grid of Tile::kCTAsPerCU CTAs/CU, Tile::kNumThreads (256 = 4 waves) per CTA;
-//   * whole-grid phase barriers, source-driven dispatch, BM=16 tiles;
-//   * FP8 E4M3 activations (per-token float32 scale) + FP4 E2M1 weights
-//     (per-channel float32 scale, 7D fp4_pair32 layout);
-//   * supports up to 8 ranks and up to 128 local experts per rank (2 wave64 slots per lane),
-//     covering DeepSeek V4.1 EP8 (48 epr), EP4 (96 epr), and EPLB redundant experts;
-//   * supports intermediate_hidden % 256 == 0 (including IH=2304) in the
-//     standalone BF16 -> FP8 per-token quantization phase;
-//   * supports any hidden % 1024 == 0 (including H=5120 -> 10 combine chunks).
+// Refactored Push Architecture (merges legacy Phase 0 + Phase 1 + Phase 2):
+//   * Local-only L2-cached input buffers (input_token, input_sf, input_topk_idx, input_topk_weights)
+//     populated by preprocess -> zero remote P2P pulls, L2 hits on local Push reads.
+//   * Merged Push Phase: every CTA reads local tokens & topk_idx, claims per-expert
+//     slots on destination ranks via atomicAdd_system(dst.exp_recv_count[e], 1) in
+//     uncached IPC memory, and issues posted nontemporal P2P stores directly into
+//     contiguous per-expert rows (dst.l1_token[e * max_recv + ordinal]).
+//   * Eliminates legacy Phase 0 rank barrier, Phase 0 grid barrier, Phase 1 remote
+//     topk_idx scan + route table + grid barrier, Phase 2 pull + grid barrier, and
+//     the overlap_pull_blocks / ready_groups split.
+//   * Single fused Push-Done barrier (local grid arrival + rank_barrier_epoch slot 1).
+//   * 100% of CTAs immediately enter barrier-free dynamic L1 GEMM -> in-place Quant ->
+//     L2 GEMM + Direct PeerStore -> fused Completion Barrier (resets exp_recv_count
+//     before rank_barrier_epoch slot 3) -> Phase 6 Combine.
 
 #include "core/mega_moe_contract.h"
 #include "../params.h"
@@ -41,33 +39,49 @@ __device__ __forceinline__ uint32_t phase_inclusive_sum(uint32_t value) {
     return value;
 }
 
-struct PhaseSourceToken {
-    uint32_t rank;
-    uint32_t token;
-};
-
-__device__ __forceinline__ PhaseSourceToken phase_source_token(
-    uint32_t index, uint32_t rank_start, uint32_t rank_count, uint32_t ranks, uint32_t self_rank) {
-    const uint32_t lane = threadIdx.x % hcu::kWarpSize;
-    const uint64_t selected = __ballot(lane < ranks && rank_count != 0 &&
-                                       index >= rank_start && index < rank_start + rank_count);
-    const uint32_t pos = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
-    const uint32_t rank = (self_rank + pos) % ranks;
-    const uint32_t token = __builtin_amdgcn_readfirstlane(index - __shfl(rank_start, pos, hcu::kWarpSize));
-    return {rank, token};
+// Fused Push-Done barrier: waits for all local CTAs to finish pushing + __threadfence_system(),
+// then the last arriving CTA runs rank_barrier_epoch(slot=1) and releases the local grid.
+__device__ __forceinline__ void phase_sync_push_done(
+    uint32_t* counter,
+    int** signal_buffers,
+    uint32_t rank,
+    uint32_t num_blocks,
+    uint32_t ranks,
+    const uint32_t* epoch_scratch,
+    bool did_push) {
+    __shared__ uint32_t arrival;
+    __syncthreads();
+    if (did_push) {
+        __threadfence_system();
+    } else {
+        __threadfence();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+        arrival = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    if ((arrival & 0xffffu) == num_blocks - 1u) {
+        const uint32_t ep = __hip_atomic_load(
+            const_cast<uint32_t*>(epoch_scratch), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        hcu::rank_barrier_epoch(signal_buffers, static_cast<int>(rank), static_cast<int>(ranks),
+                                1, ep);
+        __syncthreads();
+        if (threadIdx.x == 0)
+            __hip_atomic_fetch_add(counter, 0x10000u - num_blocks,
+                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else if (threadIdx.x == 0) {
+        const uint32_t epoch = arrival & ~0xffffu;
+        while ((__hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) & ~0xffffu) == epoch)
+            __builtin_amdgcn_s_sleep(4);
+    }
+    __syncthreads();
 }
 
-__device__ __forceinline__ void phase_grid_barrier(uint32_t* counter, uint32_t num_blocks) {
-    __syncthreads();
-    __threadfence();
-    hcu::grid_sync(counter, static_cast<int>(num_blocks));
-    __syncthreads();
-}
-
-template <typename Workspace>
+// Fused Completion barrier: drains peer combine stores, resets local IPC exp_recv_count[] to 0
+// BEFORE releasing rank_barrier_epoch(slot=3) so the next iteration can Push immediately.
 __device__ __forceinline__ void phase_complete_ranks(
     uint32_t* counter,
-    Workspace& workspace,
+    uint32_t* push_exp_recv_count,
     int** signal_buffers,
     uint32_t rank,
     uint32_t num_blocks,
@@ -76,13 +90,18 @@ __device__ __forceinline__ void phase_complete_ranks(
     uint32_t barrier_epoch) {
     __shared__ uint32_t arrival;
     __syncthreads();
-    __threadfence();
+    __threadfence_system();
+    __syncthreads();
     if (threadIdx.x == 0)
         arrival = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
     if ((arrival & 0xffffu) == num_blocks - 1u) {
-        for (uint32_t e = threadIdx.x; e < experts_per_rank; e += blockDim.x)
-            *workspace.get_expert_recv_count_sum_ptr(e) = 0;
+        for (uint32_t e = threadIdx.x; e < experts_per_rank; e += blockDim.x) {
+            __hip_atomic_store(push_exp_recv_count + e, 0u,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        __syncthreads();
+        __threadfence_system();
         __syncthreads();
         hcu::rank_barrier_epoch(signal_buffers, static_cast<int>(rank), static_cast<int>(ranks),
                                 3, barrier_epoch);
@@ -100,19 +119,19 @@ __device__ __forceinline__ void phase_complete_ranks(
 
 struct PhaseGemmTile {
     uint32_t expert;
-    uint32_t pool_row;
+    uint32_t push_row;      // expert * max_recv_per_expert + m * Rows (contiguous in IPC push buf)
+    uint32_t compact_row;   // expert_pool_start + m * Rows (compact in local L1->L2 buf)
     uint32_t valid_rows;
     uint32_t column;
     uint32_t group_id;
 };
 
 // Group-major multi-slot (up to 128 local experts = 2 wave64 slots) tile lookup.
-// Ticket space is ordered by group_id = index / tile_columns, col_tile = index % tile_columns,
-// so all column tiles of a group finish together and immediately unlock in-place quantization & L2.
 template <uint32_t Rows, uint32_t Columns, uint32_t Width>
 __device__ __forceinline__ PhaseGemmTile phase_gemm_tile_group_major(
     uint32_t index,
     uint32_t experts_per_rank,
+    uint32_t max_recv_per_expert,
     const uint32_t (&count)[2],
     const uint32_t (&pool_start)[2],
     const uint32_t (&group_start)[2],
@@ -156,81 +175,79 @@ __device__ __forceinline__ PhaseGemmTile phase_gemm_tile_group_major(
         }
     }
     const uint32_t m = group_id - expert_group_start;
-    return {expert, expert_pool_start + m * Rows,
+    return {expert,
+            expert * max_recv_per_expert + m * Rows,
+            expert_pool_start + m * Rows,
             hcu::constexpr_min(Rows, expert_count - m * Rows),
-            col_tile * Columns, group_id};
+            col_tile * Columns,
+            group_id};
 }
 
-// 32-lane subwarp per-token BF16 -> FP8 E4M3FN quantization (Width % 256 == 0).
-// Each 64-lane wave processes 2 rows simultaneously using 16B (uint4) loads,
-// 5-step __shfl_xor reduction, hardware __builtin_hcu_cvt_pk_fp8_f32, and 8B (uint2) stores.
-#pragma float_control(precise, on, push)
-template <uint32_t Width, bool kMlsK8Permute = false>
-__device__ __forceinline__ void quantize_decode_l1_row_fp8_32(
-    const uint16_t* activation, uint8_t* output, float* scale_out) {
-    constexpr uint32_t kLanes = 32;
-    constexpr uint32_t kColsPerLane = 8;
-    constexpr uint32_t kVecsPerLane = Width / (kLanes * kColsPerLane);
-    static_assert(Width % (kLanes * kColsPerLane) == 0,
-                  "Width must be divisible by 256 (32 lanes x 8 BF16)");
-    using Packed4 = uint32_t __attribute__((vector_size(16)));
-    const uint32_t sub_lane = threadIdx.x & 31u;
-    const auto* values = reinterpret_cast<const Packed4*>(activation);
-    auto* quantized = reinterpret_cast<uint2*>(output);
 
-    Packed4 loaded[kVecsPerLane];
-    uint32_t magnitude = 0;
+using PushVec4 = int32_t __attribute__((vector_size(16)));
+
+// Each expert has at most one slot per source token. Reuse its output for repeated IDs.
+template <uint32_t TopK>
+__device__ __forceinline__ uint32_t first_route(const int64_t* ids, uint32_t k) {
+    uint32_t first = k;
     #pragma unroll
-    for (uint32_t i = 0; i < kVecsPerLane; ++i)
-        loaded[i] = __builtin_nontemporal_load(values + sub_lane + i * kLanes);
-    #pragma unroll
-    for (uint32_t i = 0; i < kVecsPerLane; ++i) {
+    for (uint32_t i = 0; i < TopK - 1; ++i) {
+        if (i < first && ids[i] == ids[k]) first = i;
+    }
+    return first;
+}
+
+// Helper: push one token vector (already in registers) to destination (dst_rank, local_expert).
+template <uint32_t Hidden>
+__device__ __forceinline__ void push_token_to_peer(
+    const PushVec4 (&values)[Hidden / (16 * hcu::kWarpSize)],
+    float scale,
+    uint32_t src_rank,
+    uint32_t src_tok,
+    uint32_t topk_k,
+    uint32_t local_expert,
+    int64_t dst_peer_delta,
+    const Wfp4a8PushIpcSlices& push,
+    uint32_t lane) {
+    auto* dst_exp_cnt = reinterpret_cast<uint32_t*>(
+        reinterpret_cast<uint8_t*>(push.exp_recv_count) + dst_peer_delta);
+    uint32_t ordinal = 0u;
+    if (lane == 0) {
+        ordinal = __hip_atomic_fetch_add(
+            dst_exp_cnt + local_expert, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    ordinal = __shfl(ordinal, 0, hcu::kWarpSize);
+
+    const uint64_t slot = static_cast<uint64_t>(local_expert) * push.max_recv_per_expert + ordinal;
+    uint8_t* dst_tok_row = push.l1_token_base + dst_peer_delta + slot * Hidden;
+    // All senders use K8 permutation. Peers may independently select different BM.
+    {
+        using Pair2 = int32_t __attribute__((vector_size(8)));
+        auto* output_p = reinterpret_cast<Pair2*>(dst_tok_row);
         #pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-            magnitude = max(magnitude, loaded[i][j] & 0x7fffu);
-            magnitude = max(magnitude, (loaded[i][j] >> 16) & 0x7fffu);
+        for (uint32_t i = 0; i < Hidden / (16 * hcu::kWarpSize); ++i) {
+            const uint32_t j = lane + i * hcu::kWarpSize;
+            const uint32_t dst = (j >> 2) * 8u + (j & 3u);
+            const auto v = values[i];
+            __builtin_nontemporal_store(Pair2{v[0], v[1]}, output_p + dst);
+            __builtin_nontemporal_store(Pair2{v[2], v[3]}, output_p + dst + 4u);
         }
     }
-    #pragma unroll
-    for (uint32_t mask = 16; mask; mask >>= 1)
-        magnitude = max(magnitude, __shfl_xor(magnitude, mask, 32));
-    const float amax = fmaxf(__uint_as_float(magnitude << 16), 1.0e-10f);
-    const float scale = amax * (1.0f / 448.0f);
-    const float inv_scale = 448.0f / amax;
-    if (sub_lane == 0) *scale_out = scale;
-
-    #pragma unroll
-    for (uint32_t i = 0; i < kVecsPerLane; ++i) {
-        const uint32_t p0 = loaded[i][0];
-        const uint32_t p1 = loaded[i][1];
-        const uint32_t p2 = loaded[i][2];
-        const uint32_t p3 = loaded[i][3];
-        auto q2 = [&](uint32_t pair, uint32_t acc, auto hi_tag) -> uint32_t {
-            const float f0 = fminf(fmaxf(__uint_as_float(pair << 16) * inv_scale, -448.0f), 448.0f);
-            const float f1 = fminf(fmaxf(__uint_as_float(pair & 0xffff0000u) * inv_scale, -448.0f), 448.0f);
-            constexpr bool kHi = decltype(hi_tag)::value;
-#ifdef __HIP_DEVICE_COMPILE__
-            return __builtin_hcu_cvt_pk_fp8_f32(f0, f1, acc, kHi);
-#else
-            const auto fp8 = __hip_cvt_float2_to_fp8x2(make_float2(f0, f1), __HIP_SATFINITE, __HIP_E4M3);
-            return acc | (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, fp8)) << (kHi ? 16 : 0));
-#endif
-        };
-        uint32_t out0 = q2(p0, 0u, std::false_type{});
-        out0 = q2(p1, out0, std::true_type{});
-        uint32_t out1 = q2(p2, 0u, std::false_type{});
-        out1 = q2(p3, out1, std::true_type{});
-        const uint32_t c_idx = sub_lane + i * kLanes;
-        const uint32_t dst_idx = kMlsK8Permute
-            ? ((c_idx & ~7u) | ((c_idx & 1u) << 2) | ((c_idx >> 1) & 3u))
-            : c_idx;
-        quantized[dst_idx] = make_uint2(out0, out1);
+    if (lane == 0) {
+        auto* dst_sf = reinterpret_cast<float*>(
+            reinterpret_cast<uint8_t*>(push.l1_sf_base) + dst_peer_delta);
+        auto* dst_meta = reinterpret_cast<uint64_t*>(
+            reinterpret_cast<uint8_t*>(push.meta_base) + dst_peer_delta);
+        __builtin_nontemporal_store(scale, dst_sf + slot);
+        const uint64_t packed =
+            static_cast<uint64_t>(src_tok) |
+            (static_cast<uint64_t>(src_rank) << 32) |
+            (static_cast<uint64_t>(topk_k) << 40);
+        __builtin_nontemporal_store(packed, dst_meta + slot);
     }
 }
-#pragma float_control(pop)
 
-// Persistent phased MegaMoE kernel for WFP4A8 channelwise decode.
-// Parameterized strictly by minimal (Problem, Tile) specs; grid size & EP topology are runtime.
+// Persistent Push-based MegaMoE kernel for WFP4A8 channelwise decode.
 template <typename Problem, typename Tile>
 __global__ __launch_bounds__(Tile::kNumThreads, Tile::kCTAsPerCU)
 void wfp4a8_decode(
@@ -248,23 +265,20 @@ void wfp4a8_decode(
     int num_tokens,
     int num_max_tokens_per_rank,
     float activation_clamp,
-    bool fast_math,
-    uint32_t overlap_threshold_arg = 512u,
-    uint32_t pull_blocks_arg = 48u) {
+    bool fast_math) {
 #if defined(__gfx938__)
     static_assert(std::is_base_of_v<TileSpecTag, Tile>,
                   "Tile must derive from BaseGemmTileSpec");
     static_assert((Tile::kBM == 16 || Tile::kBM == 32 || Tile::kBM == 48 || Tile::kBM == 64) &&
                       Tile::kBK == 128 &&
                       (Tile::kTotalWarps == 2 || Tile::kTotalWarps == 4 || Tile::kTotalWarps == 8),
-                  "WFP4A8 decode_phased requires BM in {16,32,48,64}, BK=128, TotalWarps in {2,4,8}");
+                  "WFP4A8 decode requires BM in {16,32,48,64}, BK=128, TotalWarps in {2,4,8}");
 
     constexpr uint32_t hidden       = Problem::kHidden;
     constexpr uint32_t intermediate = Problem::kIH;
     constexpr uint32_t topk         = Problem::kTopK;
     constexpr uint32_t rows         = Tile::kBM;
     constexpr uint32_t Waves        = Tile::kTotalWarps;
-    constexpr uint32_t CTAsPerCU    = Tile::kCTAsPerCU;
     constexpr uint32_t kG1Columns   = Tile::kL1BN;
     constexpr uint32_t kG2Columns   = Tile::kL2BN;
     constexpr uint32_t kCombineChunks = hidden / (hcu::kWarpSize * 8);
@@ -279,27 +293,26 @@ void wfp4a8_decode(
     const uint32_t num_blocks       = gridDim.x;
     const uint32_t experts_per_rank = static_cast<uint32_t>(num_experts_per_rank);
     const uint32_t ranks            = static_cast<uint32_t>(num_ranks);
+    const uint32_t self_rank        = static_cast<uint32_t>(rank_idx);
     const bool     two_slot         = (experts_per_rank > 64u);
 
-    using Workspace = hcu::HCUMegaMoeWorkspace<Problem::kEPR, Problem::kNR>;
-    auto* ipc_workspace = hcu::get_workspace_base(sym_buffer, ranks);
-    __shared__ __align__(16) uint8_t workspace_storage[sizeof(Workspace)];
     __shared__ __align__(16) uint8_t slices_storage[sizeof(hcu::BufferSlices)];
-    __shared__ uint32_t source_counts[kWfp4a8DecodeMaxRanks];
+    __shared__ Wfp4a8PushIpcSlices push;
     __shared__ int64_t peer_delta[kWfp4a8DecodeMaxRanks];
 
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
     auto* scratch = reinterpret_cast<hip_bfloat16*>(smem_buffer);
-    auto& workspace = *reinterpret_cast<Workspace*>(workspace_storage);
     auto& slices = *reinterpret_cast<hcu::BufferSlices*>(slices_storage);
 
     if (threadIdx.x == 0) {
-        const uint32_t num_cus = num_blocks / CTAsPerCU;
-        new (&workspace) Workspace(ipc_workspace, local_buffer, ranks, ranks * experts_per_rank,
-                                   num_max_tokens_per_rank, topk, num_cus, false);
-        slices = slice_wfp4a8_decode_buffers(ipc_workspace, local_buffer, ranks, ranks * experts_per_rank,
-                                             num_max_tokens_per_rank, topk, hidden, intermediate,
-                                             num_cus);
+        slices = slice_wfp4a8_decode_buffers(
+            sym_buffer, local_buffer, ranks, ranks * experts_per_rank,
+            static_cast<uint32_t>(num_max_tokens_per_rank), topk, hidden, intermediate, &push);
+    }
+    if (threadIdx.x < ranks) {
+        auto** peers = hcu::get_peer_buffer_ptrs(sym_buffer);
+        peer_delta[threadIdx.x] = reinterpret_cast<intptr_t>(peers[threadIdx.x]) -
+                                  reinterpret_cast<intptr_t>(peers[self_rank]);
     }
     __syncthreads();
 
@@ -307,123 +320,124 @@ void wfp4a8_decode(
         return static_cast<uint8_t*>(pointer) + peer_delta[rank];
     };
 
-    // Dedicated decode-only scratch: [0,64) source token counts, [64,header)
-    // peer pointer deltas, [header,..) route table (matches get_decode_route_buffer_bytes).
-    auto* source_count_cache = slices.decode_route_buffer.get_data_buffer<uint32_t>(0);
-    auto* peer_delta_cache = reinterpret_cast<int64_t*>(source_count_cache + 16);
-    auto* routes = reinterpret_cast<uint64_t*>(
-        reinterpret_cast<uint8_t*>(source_count_cache) + hcu::get_decode_route_header_bytes(ranks));
+    // Local grid sync counters (128B isolated slots at local_buffer + 0 / 128 / 256)
+    constexpr uint32_t kSyncStride = hcu::HCUMegaMoeWorkspace<>::kAtomicSlotStrideU32;
+    auto* grid_sync_0   = reinterpret_cast<uint32_t*>(local_buffer);
+    auto* l1_ticket_ptr = grid_sync_0 + kSyncStride;
+    auto* l2_ticket_ptr = grid_sync_0 + 2u * kSyncStride;
 
-    // Phase 0: Publish runtime token count + cross-rank handshake + reset atomic tickets.
-    if (block == 0) {
-        for (uint32_t e = threadIdx.x; e < experts_per_rank; e += blockDim.x)
-            *workspace.get_expert_recv_count_sum_ptr(e) = 0;
-        if (threadIdx.x == 0) {
-            *hcu::get_runtime_num_tokens_ptr(sym_buffer, ranks) = num_tokens;
-            // First ticket for each CTA is statically blockIdx.x (zero initial atomic contention).
-            *workspace.template get_grid_sync_count_ptr<1>() = num_blocks;  // l1_ticket
-            *workspace.template get_grid_sync_count_ptr<2>() = num_blocks;  // l2_ticket
-            source_count_cache[14] = 0u;  // matched_cnt for compact Phase 2 pull list
-            auto* epoch_ptr = reinterpret_cast<uint32_t*>(signal_buffers[rank_idx]);
-            uint32_t ep = *epoch_ptr + 1u;
-            if (ep == 0u) ep = 1u;
-            *epoch_ptr = ep;
-            source_count_cache[15] = ep;
-        }
-        __syncthreads();
-        hcu::rank_barrier_epoch(signal_buffers, rank_idx, static_cast<int>(ranks),
-                                1, source_count_cache[15]);
-        if (threadIdx.x < ranks) {
-            auto** peers = hcu::get_peer_buffer_ptrs(sym_buffer);
-            auto* peer = peers[threadIdx.x];
-            source_count_cache[threadIdx.x] = *hcu::get_runtime_num_tokens_ptr(peer, ranks);
-            peer_delta_cache[threadIdx.x] = reinterpret_cast<intptr_t>(peer) -
-                                            reinterpret_cast<intptr_t>(peers[rank_idx]);
+    // Compact local sync arrays (l1_done_cnt, l2_group_ready, epoch_scratch)
+    const uint32_t max_groups_cap = get_compact_max_groups(
+        ranks, ranks * experts_per_rank, static_cast<uint32_t>(num_max_tokens_per_rank), topk);
+    auto* l1_done_cnt    = slices.l2_sf_buffer.get_data_buffer<uint32_t>(0);
+    auto* l2_group_ready = l1_done_cnt + max_groups_cap;
+    auto* epoch_scratch  = l2_group_ready + max_groups_cap;
+
+    // =========================================================================
+    // Merged Phase 0 + 1 + 2: Local init + Direct P2P Push + Single Fused Barrier
+    // =========================================================================
+    // 1. Cooperatively zero l1_done_cnt + l2_group_ready across all CTAs (1 store/thread)
+    const uint32_t total_zero_words = max_groups_cap * 2u;
+    for (uint32_t g = block * blockDim.x + threadIdx.x;
+         g < total_zero_words;
+         g += num_blocks * blockDim.x) {
+        l1_done_cnt[g] = 0u;
+    }
+    if (block == 0 && threadIdx.x == 0) {
+        *l1_ticket_ptr = num_blocks;
+        *l2_ticket_ptr = num_blocks;
+        auto* epoch_ptr = reinterpret_cast<uint32_t*>(signal_buffers[self_rank]);
+        uint32_t ep = *epoch_ptr + 1u;
+        if (ep == 0u) ep = 1u;
+        *epoch_ptr = ep;
+        __hip_atomic_store(epoch_scratch, ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+
+    // 2. Direct Push from local L2-cached input buffers to destination ranks' IPC buffers
+    const uint32_t local_tokens = static_cast<uint32_t>(num_tokens);
+    const uint32_t total_waves = num_blocks * Waves;
+    const uint32_t global_wave = block * Waves + wave;
+    const uint32_t total_experts = ranks * experts_per_rank;
+
+    if (local_tokens > 0u) {
+        using Vector = PushVec4;
+        if (local_tokens * topk <= total_waves) {
+            // Small/medium T: parallelize directly over (token, topk) pairs so all topk
+            // destinations of a single token are pushed simultaneously in parallel!
+            for (uint32_t job = global_wave; job < local_tokens * topk; job += total_waves) {
+                const uint32_t t = job / topk;
+                const uint32_t k = job - t * topk;
+                const auto* topk_ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(t);
+                const int64_t ge = topk_ids[k];
+                if (ge < 0 || ge >= static_cast<int64_t>(total_experts) || first_route<topk>(topk_ids, k) != k) continue;
+
+                const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
+                const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
+                const auto* input = reinterpret_cast<const Vector*>(
+                    slices.input_token_buffer.get_data_buffer(t));
+                const float scale = (lane == 0)
+                    ? *slices.input_sf_buffer.get_data_buffer<float>(t)
+                    : 0.0f;
+                Vector values[hidden / (16 * hcu::kWarpSize)];
+                #pragma unroll
+                for (uint32_t i = 0; i < hidden / (16 * hcu::kWarpSize); ++i)
+                    values[i] = input[lane + i * hcu::kWarpSize];
+
+                push_token_to_peer<hidden>(
+                    values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+            }
+        } else {
+            // Large T: load each local token ONCE into registers and push to all topk destinations.
+            for (uint32_t t = global_wave; t < local_tokens; t += total_waves) {
+                const auto* topk_ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(t);
+                const auto* input = reinterpret_cast<const Vector*>(
+                    slices.input_token_buffer.get_data_buffer(t));
+                const float scale = (lane == 0)
+                    ? *slices.input_sf_buffer.get_data_buffer<float>(t)
+                    : 0.0f;
+                Vector values[hidden / (16 * hcu::kWarpSize)];
+                #pragma unroll
+                for (uint32_t i = 0; i < hidden / (16 * hcu::kWarpSize); ++i)
+                    values[i] = input[lane + i * hcu::kWarpSize];
+
+                #pragma unroll
+                for (uint32_t s = 0; s < topk; ++s) {
+                    const uint32_t k = (s + self_rank) % topk;
+                    const int64_t ge = topk_ids[k];
+                    if (ge < 0 || ge >= static_cast<int64_t>(total_experts) || first_route<topk>(topk_ids, k) != k) continue;
+                    const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
+                    const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
+                    push_token_to_peer<hidden>(
+                        values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                }
+            }
         }
     }
-    phase_grid_barrier(workspace.template get_grid_sync_count_ptr<0>(), num_blocks);
+
+    // 3. Single fused Push-Done barrier (replaces all legacy Phase 0/1/2 barriers)
+    const bool did_push = (local_tokens > 0u) &&
+        ((local_tokens * topk <= total_waves) ? (block * Waves < local_tokens * topk)
+                                              : (block * Waves < local_tokens));
+    phase_sync_push_done(grid_sync_0, signal_buffers, self_rank, num_blocks, ranks, epoch_scratch, did_push);
+
+    // Invalidate TCP L1 so every CU observes fresh remote-pushed counts, tokens, scales, and metadata.
+    asm volatile("buffer_wbinvl1_vol" ::: "memory");
 
     __shared__ uint32_t s_barrier_epoch;
-    if (threadIdx.x == 0) s_barrier_epoch = source_count_cache[15];
-    if (threadIdx.x < ranks) {
-        source_counts[threadIdx.x] = source_count_cache[threadIdx.x];
-        peer_delta[threadIdx.x] = peer_delta_cache[threadIdx.x];
-    }
+    if (threadIdx.x == 0) s_barrier_epoch = *epoch_scratch;
     __syncthreads();
 
-    // Ring-shifted rank order: lane pos handles physical rank (rank_idx + pos) % ranks
-    // (local rank first, then staggered peers to eliminate HSW switch incast).
-    const uint32_t self_rank = static_cast<uint32_t>(rank_idx);
-    const uint32_t source_count = lane < ranks ? source_counts[(self_rank + lane) % ranks] : 0u;
-    const uint32_t source_inclusive = phase_inclusive_sum(source_count);
-    const uint32_t source_start = source_inclusive - source_count;
-    const uint32_t total_source_tokens = __shfl(source_inclusive, hcu::kWarpSize - 1, hcu::kWarpSize);
-
-    // Phase 1: Build route table with relaxed per-expert ordinals + compact matched pull list.
-    // Stage-2 tunable runtime schedule knobs (defaults: overlap_threshold=512, pull_blocks=48).
-    const uint32_t eff_overlap_thresh = overlap_threshold_arg > 0u ? overlap_threshold_arg : 512u;
-    const uint32_t eff_pull_cap = pull_blocks_arg > 0u ? pull_blocks_arg : 48u;
-    const bool use_overlap = (total_source_tokens >= eff_overlap_thresh);
-    const uint32_t max_groups = experts_per_rank + hcu::ceil_div_u32(total_source_tokens * topk, rows);
-    const uint32_t overlap_pull_blocks = hcu::constexpr_min(num_blocks - 1u, eff_pull_cap);
-    auto* l1_done_cnt    = slices.l2_sf_buffer.get_data_buffer<uint32_t>(0);
-    auto* l2_group_ready = l1_done_cnt + max_groups;
-    auto* group_arrived  = l2_group_ready + max_groups;
-    auto* ready_groups   = group_arrived + max_groups;
-    auto* ready_tail     = ready_groups + max_groups;
-    auto* matched_jobs   = ready_tail + 1;
-    uint32_t* matched_cnt_ptr = &source_count_cache[14];
-    if (block == 0) {
-        const uint32_t zero_words = use_overlap ? (max_groups * 3u) : (max_groups * 2u);
-        for (uint32_t g = threadIdx.x; g < zero_words; g += blockDim.x)
-            l1_done_cnt[g] = 0u;
-        if (use_overlap) {
-            for (uint32_t g = threadIdx.x; g < max_groups; g += blockDim.x)
-                ready_groups[g] = UINT32_MAX;
-            if (threadIdx.x == 0) {
-                *ready_tail = 0u;
-                *workspace.template get_grid_sync_count_ptr<1>() = num_blocks - overlap_pull_blocks;
-            }
-        }
-    }
-    for (uint32_t index = block + wave * num_blocks; index < total_source_tokens; index += num_blocks * Waves) {
-        const auto source = phase_source_token(index, source_start, source_count, ranks, self_rank);
-        const uint64_t route_base =
-            (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
-        uint64_t descriptor = UINT64_MAX;
-        if (lane < topk) {
-            auto* source_ids = reinterpret_cast<const int64_t*>(map_peer(
-                slices.input_topk_idx_buffer.get_data_buffer(source.token), source.rank));
-            const int64_t expert = source_ids[lane] - static_cast<int64_t>(rank_idx) * experts_per_rank;
-            if (expert >= 0 && expert < static_cast<int64_t>(experts_per_rank)) {
-                auto* count = reinterpret_cast<uint32_t*>(workspace.get_expert_recv_count_sum_ptr(expert));
-                const uint32_t ordinal = __hip_atomic_fetch_add(
-                    count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                descriptor = (static_cast<uint64_t>(expert) << 32) | ordinal;
-            }
-            routes[route_base + lane] = descriptor;
-        }
-        if (!use_overlap) {
-            const bool has_match = __ballot(lane < topk && descriptor != UINT64_MAX) != 0;
-            if (has_match && lane == 0) {
-                const uint32_t pos = __hip_atomic_fetch_add(
-                    matched_cnt_ptr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                matched_jobs[pos] = (source.rank << 24) | source.token;
-            }
-        }
-    }
-    phase_grid_barrier(workspace.template get_grid_sync_count_ptr<0>(), num_blocks);
-    const uint32_t num_matched_tokens = *matched_cnt_ptr;
-
-    // Load per-expert counts into 1 or 2 warp64 slots (reused across Phases 2..5).
+    // Load per-expert received counts directly from local IPC push counters (1 or 2 warp64 slots).
     uint32_t exp_count[2]{0, 0};
     exp_count[0] = lane < experts_per_rank
-                       ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane))
-                       : 0;
+                       ? __hip_atomic_load(push.exp_recv_count + lane,
+                                           __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)
+                       : 0u;
     if (two_slot) {
         exp_count[1] = (64u + lane) < experts_per_rank
-                           ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(64u + lane))
-                           : 0;
+                           ? __hip_atomic_load(push.exp_recv_count + 64u + lane,
+                                               __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)
+                           : 0u;
     }
 
     uint32_t exp_groups[2]{0, 0};
@@ -446,146 +460,16 @@ void wfp4a8_decode(
         total_groups = slot0_groups + __shfl(g_inc1, hcu::kWarpSize - 1, hcu::kWarpSize);
     }
 
-    auto get_pool_start = [&](uint32_t expert) -> uint32_t {
-        if (!two_slot) {
-            return __shfl(exp_pool_start[0], expert, hcu::kWarpSize);
-        }
-        return expert < 64u
-                   ? __shfl(exp_pool_start[0], expert, hcu::kWarpSize)
-                   : __shfl(exp_pool_start[1], expert - 64u, hcu::kWarpSize);
-    };
-    auto get_group_start = [&](uint32_t expert) -> uint32_t {
-        if (!two_slot) {
-            return __shfl(exp_group_start[0], expert, hcu::kWarpSize);
-        }
-        return expert < 64u
-                   ? __shfl(exp_group_start[0], expert, hcu::kWarpSize)
-                   : __shfl(exp_group_start[1], expert - 64u, hcu::kWarpSize);
-    };
-    auto get_exp_count = [&](uint32_t expert) -> uint32_t {
-        if (!two_slot) {
-            return __shfl(exp_count[0], expert, hcu::kWarpSize);
-        }
-        return expert < 64u
-                   ? __shfl(exp_count[0], expert, hcu::kWarpSize)
-                   : __shfl(exp_count[1], expert - 64u, hcu::kWarpSize);
-    };
-
-    // Phase 2:
-    //   - For T >= 64 (use_overlap): ring-shifted local-first FP8 pull overlapped with L1 via ready_groups[].
-    //   - For T < 64 (!use_overlap): compact matched-token pull list (eliminates ~45% empty scans) + barrier.
-    const uint32_t pull_blocks = use_overlap
-        ? overlap_pull_blocks
-        : ((num_matched_tokens == 0u) ? 0u
-           : hcu::constexpr_min(num_blocks, hcu::constexpr_min(eff_pull_cap, hcu::ceil_div_u32(num_matched_tokens, Waves))));
-    const bool is_pull_cta = (block < pull_blocks);
-    if (is_pull_cta) {
-        using Vector = int32_t __attribute__((vector_size(16)));
-        const uint32_t pull_limit = use_overlap ? total_source_tokens : num_matched_tokens;
-        for (uint32_t j = block + wave * pull_blocks; j < pull_limit; j += pull_blocks * Waves) {
-            uint32_t src_rank, src_tok;
-            if (use_overlap) {
-                const auto source = phase_source_token(j, source_start, source_count, ranks, self_rank);
-                src_rank = source.rank;
-                src_tok = source.token;
-            } else {
-                const uint32_t packed_src = matched_jobs[j];
-                src_rank = packed_src >> 24;
-                src_tok = packed_src & 0xffffffu;
-            }
-            const uint64_t route_base =
-                (static_cast<uint64_t>(src_rank) * num_max_tokens_per_rank + src_tok) * topk;
-            const uint64_t destination_route = lane < topk ? routes[route_base + lane] : UINT64_MAX;
-            if (use_overlap && __ballot(lane < topk && destination_route != UINT64_MAX) == 0) continue;
-
-            const auto* input = reinterpret_cast<const Vector*>(map_peer(
-                slices.input_token_buffer.get_data_buffer(src_tok), src_rank));
-            const auto* input_scale = reinterpret_cast<const float*>(map_peer(
-                slices.input_sf_buffer.get_data_buffer(src_tok), src_rank));
-            Vector values[hidden / (16 * hcu::kWarpSize)];
-            float scale = 0.0f;
-            if (lane == 0) scale = __builtin_nontemporal_load(input_scale);
-            #pragma unroll
-            for (uint32_t i = 0; i < hidden / (16 * hcu::kWarpSize); ++i)
-                values[i] = __builtin_nontemporal_load(input + lane + i * hcu::kWarpSize);
-
-            uint32_t matched_g[topk];
-            uint32_t matched_vrows[topk];
-            uint32_t num_matched = 0u;
-            #pragma unroll
-            for (uint32_t k = 0; k < topk; ++k) {
-                const uint32_t lower = __shfl(static_cast<uint32_t>(destination_route), k, hcu::kWarpSize);
-                const uint32_t upper = __shfl(static_cast<uint32_t>(destination_route >> 32), k, hcu::kWarpSize);
-                const uint64_t destination = (static_cast<uint64_t>(upper) << 32) | lower;
-                if (destination == UINT64_MAX) continue;
-                const uint32_t expert = static_cast<uint32_t>(destination >> 32);
-                const uint32_t ordinal = static_cast<uint32_t>(destination);
-                const uint32_t output_row = get_pool_start(expert) + ordinal;
-                if constexpr (rows >= 32u) {
-                    using Pair2 = int32_t __attribute__((vector_size(8)));
-                    auto* output_p = reinterpret_cast<Pair2*>(slices.l1_token_buffer.get_data_buffer(output_row));
-                    #pragma unroll
-                    for (uint32_t i = 0; i < hidden / (16 * hcu::kWarpSize); ++i) {
-                        const uint32_t j = lane + i * hcu::kWarpSize;
-                        const uint32_t dst = (j >> 2) * 8u + (j & 3u);
-                        const auto v = values[i];
-                        __builtin_nontemporal_store(Pair2{v[0], v[1]}, output_p + dst);
-                        __builtin_nontemporal_store(Pair2{v[2], v[3]}, output_p + dst + 4u);
-                    }
-                } else {
-                    auto* output = reinterpret_cast<Vector*>(slices.l1_token_buffer.get_data_buffer(output_row));
-                    #pragma unroll
-                    for (uint32_t i = 0; i < hidden / (16 * hcu::kWarpSize); ++i)
-                        __builtin_nontemporal_store(values[i], output + lane + i * hcu::kWarpSize);
-                }
-                if (lane == 0) {
-                    *slices.l1_sf_buffer.get_data_buffer<float>(output_row) = scale;
-                    auto* metadata = workspace.get_token_src_metadata_ptr(output_row);
-                    metadata->rank_idx = src_rank;
-                    metadata->token_idx = src_tok;
-                    metadata->topk_idx = k;
-                }
-                if (use_overlap) {
-                    const uint32_t group_in_exp = ordinal / rows;
-                    matched_g[num_matched] = get_group_start(expert) + group_in_exp;
-                    matched_vrows[num_matched] = hcu::constexpr_min(
-                        rows, get_exp_count(expert) - group_in_exp * rows);
-                    ++num_matched;
-                }
-            }
-            if (use_overlap && num_matched > 0u) {
-                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-                __threadfence();
-                if (lane == 0) {
-                    for (uint32_t m = 0u; m < num_matched; ++m) {
-                        const uint32_t g = matched_g[m];
-                        const uint32_t old = __hip_atomic_fetch_add(
-                            group_arrived + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-                        if (old + 1u == matched_vrows[m]) {
-                            const uint32_t slot = __hip_atomic_fetch_add(
-                                ready_tail, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                            __hip_atomic_store(
-                                ready_groups + slot, g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-                        }
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-    if (!use_overlap) {
-        phase_grid_barrier(workspace.template get_grid_sync_count_ptr<0>(), num_blocks);
-    }
-
-    // Phase 3 + 4 + 5: Barrier-free dynamic atomic ticket pipeline
-    //   L1 GEMM (group-major) -> last col tile of group quantizes in-place (hot L2) -> L2 GEMM + Direct PeerStore.
-    // Eliminates BOTH whole-grid barriers between L1, Quant, and L2, and eliminates static skew stragglers.
+    // =========================================================================
+    // Phase 3 + 4 + 5: Unified barrier-free dynamic L1 -> Quant -> L2 pipeline
+    // All num_blocks CTAs participate immediately (no pull/compute partition).
+    // =========================================================================
     {
         __shared__ uint32_t s_l1_ticket;
         __shared__ uint32_t s_l2_ticket;
-        __shared__ uint32_t s_group_done;
-        __shared__ uint32_t s_ready_g;
         __shared__ uint16_t* peer_row_ptrs[2][rows];
+        constexpr uint32_t kQuantGroup = kG1Columns / 2;
+        __shared__ float l2_ratios[(intermediate / kQuantGroup) * rows];
 
         constexpr uint32_t kL1ColTiles = (2 * intermediate) / kG1Columns;
         constexpr uint32_t kL2ColTiles = hidden / kG2Columns;
@@ -593,36 +477,13 @@ void wfp4a8_decode(
         constexpr uint64_t kL2ExpertBytes = static_cast<uint64_t>(hidden) * (intermediate / 2);
         const uint32_t total_l1 = total_groups * kL1ColTiles;
         const uint32_t total_l2 = total_groups * kL2ColTiles;
-        uint32_t* l1_ticket_ptr = workspace.template get_grid_sync_count_ptr<1>();
-        uint32_t* l2_ticket_ptr = workspace.template get_grid_sync_count_ptr<2>();
 
-        auto wait_ready_group = [&](uint32_t slot) -> uint32_t {
-            if (threadIdx.x == 0) {
-                const uint32_t* ptr = ready_groups + slot;
-                uint32_t g;
-                // Scalar GLC poll with s_sleep(4) avoids flooding L2/VALU and starving co-resident pull CTAs.
-                do {
-                    asm volatile("s_load_dword %0, %1, 0 glc\n\t"
-                                 "s_waitcnt lgkmcnt(0)"
-                                 : "=s"(g)
-                                 : "s"(ptr) : "memory");
-                    if (g != UINT32_MAX) break;
-                    __builtin_amdgcn_s_sleep(4);
-                } while (true);
-                // Final agent-scope acquire load establishes happens-before with pull CTA's release store.
-                g = __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-                s_ready_g = g;
-            }
-            __syncthreads();
-            return s_ready_g;
-        };
-
-        // Stage A: Dynamic L1 GEMM + in-place quantization.
-        bool first_l1 = (!use_overlap) || (!is_pull_cta);
+        // Stage A: Dynamic L1 GEMM + in-place quantization by last col tile of each group.
+        bool first_l1 = true;
         while (true) {
             uint32_t index;
             if (first_l1) {
-                index = use_overlap ? (block - overlap_pull_blocks) : block;
+                index = block;
                 first_l1 = false;
             } else {
                 if (threadIdx.x == 0)
@@ -632,57 +493,35 @@ void wfp4a8_decode(
             }
             if (index >= total_l1) break;
 
-            uint32_t l1_index = index;
-            if (use_overlap) {
-                const uint32_t ready_slot = index / kL1ColTiles;
-                const uint32_t col_tile = index - ready_slot * kL1ColTiles;
-                const uint32_t g_ready = wait_ready_group(ready_slot);
-                asm volatile("buffer_wbinvl1_vol" ::: "memory");
-                l1_index = g_ready * kL1ColTiles + col_tile;
-            }
             const auto gemm_tile = phase_gemm_tile_group_major<rows, kG1Columns, 2 * intermediate>(
-                l1_index, experts_per_rank, exp_count, exp_pool_start, exp_group_start, slot0_groups);
-            wfp4a8_decode_tile<rows, 2 * intermediate, hidden, kG1Columns, true, Waves, 1>(
-                reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(gemm_tile.pool_row)),
-                slices.l1_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
+                index, experts_per_rank, push.max_recv_per_expert,
+                exp_count, exp_pool_start, exp_group_start, slot0_groups);
+            wfp4a8_decode_tile<rows, 2 * intermediate, hidden, kG1Columns, true, Waves, 1, kQuantGroup>(
+                reinterpret_cast<const char*>(push.l1_token_base + static_cast<uint64_t>(gemm_tile.push_row) * hidden),
+                push.l1_sf_base + gemm_tile.push_row,
                 l1_weights + static_cast<uint64_t>(gemm_tile.expert) * kL1ExpertBytes,
                 l1_scales + static_cast<uint64_t>(gemm_tile.expert) * (2 * intermediate),
                 static_cast<int>(gemm_tile.column),
                 static_cast<int>(gemm_tile.valid_rows),
                 scratch,
-                slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(gemm_tile.pool_row),
+                slices.l2_token_buffer.get_data_buffer<uint8_t>(gemm_tile.compact_row),
+                slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.compact_row),
+                nullptr,
                 nullptr,
                 activation_clamp,
                 fast_math);
-
             __syncthreads();
             __threadfence();
-            if (threadIdx.x == 0) {
-                s_group_done = __hip_atomic_fetch_add(
-                    l1_done_cnt + gemm_tile.group_id, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
-            }
             __syncthreads();
-
-            if (s_group_done == kL1ColTiles) {
-                // Invalidate TCP L1 so all waves read fresh L1 BF16 outputs written by other CUs.
-                asm volatile("buffer_wbinvl1_vol" ::: "memory");
-                const uint32_t subwarp = threadIdx.x >> 5;
-                constexpr uint32_t kSubwarps = Waves * 2u;
-                for (uint32_t r = subwarp; r < gemm_tile.valid_rows; r += kSubwarps) {
-                    const uint32_t row_idx = gemm_tile.pool_row + r;
-                    quantize_decode_l1_row_fp8_32<intermediate, (rows >= 32u)>(
-                        slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(row_idx),
-                        slices.l2_token_buffer.get_data_buffer<uint8_t>(row_idx),
-                        slices.decode_l2_sf_buffer.get_data_buffer<float>(row_idx));
-                }
-                __syncthreads();
-                __threadfence();
-                if (threadIdx.x == 0) {
+            if (threadIdx.x == 0) {
+                const uint32_t prev = __hip_atomic_fetch_add(
+                    l1_done_cnt + gemm_tile.group_id, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                if (prev + 1u == kL1ColTiles) {
                     __hip_atomic_store(
                         l2_group_ready + gemm_tile.group_id, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
-                __syncthreads();
             }
+            __syncthreads();
         }
         __syncthreads();
 
@@ -702,15 +541,11 @@ void wfp4a8_decode(
             }
             if (index >= total_l2) break;
 
-            const uint32_t ready_slot = index / kL2ColTiles;
-            const uint32_t col_tile = index - ready_slot * kL2ColTiles;
-            const uint32_t g_l2 = use_overlap ? wait_ready_group(ready_slot) : ready_slot;
             const auto gemm_tile = phase_gemm_tile_group_major<rows, kG2Columns, hidden>(
-                g_l2 * kL2ColTiles + col_tile, experts_per_rank, exp_count, exp_pool_start, exp_group_start, slot0_groups);
+                index, experts_per_rank, push.max_recv_per_expert,
+                exp_count, exp_pool_start, exp_group_start, slot0_groups);
 
-            // Wave 0 warms the first K128 weight packet only on a pending
-            // group. DMA targets retired scratch: no weight-result VGPRs.
-            // Keep this predicate out of the register-heavy L1 live range.
+            // Wave 0 warms the first K128 weight packet only on a pending group.
             uint32_t prefetch_wave = wave;
             asm volatile("" : "+s"(prefetch_wave));
             if (prefetch_wave == 0) {
@@ -721,7 +556,6 @@ void wfp4a8_decode(
                     const auto weights = make_buffer_resource(
                         l2_weights + static_cast<uint64_t>(gemm_tile.expert) * kL2ExpertBytes,
                         kL2ExpertBytes);
-                    // Keep address temporaries inside the pending branch.
                     uint32_t lane_offset = lane * 16;
                     asm volatile("" : "+v"(lane_offset));
                     #pragma unroll
@@ -736,9 +570,6 @@ void wfp4a8_decode(
                                 16, lane_offset, offset, 0, 0);
                         }
                     }
-                    // Scalar polling has an independent LGKM counter, so it
-                    // cannot drain the outstanding VMEM prefetches. The final
-                    // acquire retains the producer/consumer ordering contract.
                     if (threadIdx.x == 0) {
                         uint32_t observed;
                         do {
@@ -752,29 +583,33 @@ void wfp4a8_decode(
                                    ready_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u)
                             __builtin_amdgcn_s_sleep(1);
                     }
-                    // Drain only after readiness, before scratch can be reused.
                     wait_global();
                 }
             }
             uint16_t** cur_peer_ptrs = peer_row_ptrs[iter & 1u];
             if (threadIdx.x < gemm_tile.valid_rows) {
-                const auto metadata = *workspace.get_token_src_metadata_ptr(gemm_tile.pool_row + threadIdx.x);
+                const uint64_t packed = push.meta_base[gemm_tile.push_row + threadIdx.x];
+                const uint32_t src_tok  = static_cast<uint32_t>(packed & 0xffffffffu);
+                const uint32_t src_rank = static_cast<uint32_t>((packed >> 32) & 0xffu);
+                const uint32_t topk_k   = static_cast<uint32_t>((packed >> 40) & 0xffu);
                 cur_peer_ptrs[threadIdx.x] = reinterpret_cast<uint16_t*>(map_peer(
-                    slices.combine_token_buffer.get_data_buffer(metadata.token_idx, metadata.topk_idx),
-                    metadata.rank_idx));
+                    slices.combine_token_buffer.get_data_buffer(src_tok, topk_k),
+                    src_rank));
             }
             __syncthreads();
             asm volatile("buffer_wbinvl1_vol" ::: "memory");
 
-            wfp4a8_decode_tile<rows, hidden, intermediate, kG2Columns, false, Waves, 1>(
-                reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
-                slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
+            wfp4a8_decode_tile<rows, hidden, intermediate, kG2Columns, false, Waves, 1, kQuantGroup>(
+                reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.compact_row)),
+                slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.compact_row),
                 l2_weights + static_cast<uint64_t>(gemm_tile.expert) * kL2ExpertBytes,
                 l2_scales + static_cast<uint64_t>(gemm_tile.expert) * hidden,
                 static_cast<int>(gemm_tile.column),
                 static_cast<int>(gemm_tile.valid_rows),
                 scratch,
                 nullptr,
+                nullptr,
+                l2_ratios,
                 cur_peer_ptrs,
                 activation_clamp,
                 fast_math);
@@ -783,16 +618,14 @@ void wfp4a8_decode(
         }
     }
 
-    // Fused completion barrier: drain peer stores, reset local counts, rank handshake.
-    __threadfence_system();
+    // Fused completion barrier: drain peer stores, reset local push_exp_recv_count, rank handshake.
     phase_complete_ranks(
-        workspace.template get_grid_sync_count_ptr<0>(),
-        workspace, signal_buffers, static_cast<uint32_t>(rank_idx),
+        grid_sync_0, push.exp_recv_count, signal_buffers, self_rank,
         num_blocks, experts_per_rank, ranks, s_barrier_epoch);
 
     // Phase 6: Weighted BF16 combine across topk experts.
     for (uint32_t job = block * Waves + wave;
-         job < static_cast<uint32_t>(num_tokens) * kCombineChunks;
+         job < local_tokens * kCombineChunks;
          job += num_blocks * Waves) {
         const uint32_t token = job / kCombineChunks;
         const uint32_t chunk = job % kCombineChunks;
@@ -804,10 +637,10 @@ void wfp4a8_decode(
         float values[8]{};
         #pragma unroll
         for (uint32_t k = 0; k < topk; ++k) {
-            if (expert_ids[k] < 0 || expert_ids[k] >= ranks * experts_per_rank)
+            if (expert_ids[k] < 0 || expert_ids[k] >= static_cast<int64_t>(total_experts))
                 continue;
             const auto* input = reinterpret_cast<const int4*>(
-                slices.combine_token_buffer.get_data_buffer(token, k));
+                slices.combine_token_buffer.get_data_buffer(token, first_route<topk>(expert_ids, k)));
             const int4 packed = input[chunk * hcu::kWarpSize + lane];
             const auto* elements = reinterpret_cast<const hip_bfloat16*>(&packed);
             #pragma unroll

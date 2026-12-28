@@ -6,7 +6,7 @@
 // Consumes the unified Prefill/Decode weight contract:
 //   * HIPC N32 + TILE256 + BF8 Packed8 weights ([E, N, K/2, 1, 1] or [E, K/64, N/32, 4, 32, 8, 1, 1])
 //   * Raw per-output-channel FP32 weight scales (TILE256 order for L1, contiguous for L2)
-//   * decode_phased SymmBuffer (decode=true, num_max_tokens_per_rank < 1024)
+//   * decode_phased SymmBuffer (decode=true, num_max_tokens_per_rank <= 512)
 
 #define DG_MEGA_EXTERN_DEVICE_GLOBALS 1
 
@@ -109,8 +109,8 @@ static void wfp4a8_decode_mega_moe_launch(
                     l2_weights_sf.size(1) == hidden,
                 "WFP4A8 MegaMoE decode: l2_weights_sf shape mismatch");
 
-    TORCH_CHECK(num_max_tokens_per_rank < 1024,
-                "WFP4A8 MegaMoE decode requires num_max_tokens_per_rank < 1024 (non-ring pool), got ",
+    TORCH_CHECK(num_max_tokens_per_rank > 0 && num_max_tokens_per_rank <= kDecodeMaxTokens,
+                "WFP4A8 MegaMoE decode requires 1 <= num_max_tokens_per_rank <= 512, got ",
                 num_max_tokens_per_rank);
 
     const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
@@ -120,7 +120,7 @@ static void wfp4a8_decode_mega_moe_launch(
                 "WFP4A8 MegaMoE decode supports 1 <= experts_per_rank <= 128, got ",
                 num_experts_per_rank);
 
-    const uint64_t req_ipc = hcu::get_total_ipc_buffer_bytes(
+    const uint64_t req_ipc = get_wfp4a8_decode_ipc_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden);
     const uint64_t req_local = get_wfp4a8_decode_local_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
@@ -136,15 +136,12 @@ static void wfp4a8_decode_mega_moe_launch(
 
     KernelHandle handle = kernel_handle;
     if (handle == kInvalidKernelHandle) {
-        // Token-count-aware 3-tier dispatch verified on gfx938 72-CU EP8:
-        //   T <= 48  : BM=16 G1=256 G2=256 tw=4 c=4
-        //   T <= 144 : BM=32 G1=256 G2=256 tw=4 c=3
-        //   T >  144 : BM=48 G1=256 G2=256 tw=4 c=3
-        uint64_t preferred_hash = (num_tokens > 144)
-            ? Wfp4a8DecodeTileSpec<48, 256, 256, 4, 3>::kSpecHash
-            : (num_tokens > 48)
-                ? Wfp4a8DecodeTileSpec<32, 256, 256, 4, 3>::kSpecHash
-                : Wfp4a8DecodeTileSpec<16, 256, 256, 4, 4>::kSpecHash;
+        // Keep these Push tiles in codegen_aot_whitelist.py for table-free dispatch.
+        using Small = Wfp4a8DecodeTileSpec<16, 512, 256, 8, 2>;
+        using Medium = Wfp4a8DecodeTileSpec<32, 512, 256, 8, 2>;
+        using Large = Wfp4a8DecodeTileSpec<48, 512, 256, 8, 2>;
+        const uint64_t preferred_hash = num_tokens <= 64 ? Small::kSpecHash
+            : num_tokens <= 128 ? Medium::kSpecHash : Large::kSpecHash;
         handle = registry.resolve_by_hash(
             preferred_hash,
             BufferLayout::DECODE_PHASED,
@@ -155,7 +152,7 @@ static void wfp4a8_decode_mega_moe_launch(
             static_cast<uint32_t>(num_ranks));
         if (handle == kInvalidKernelHandle) {
             handle = registry.resolve_by_hash(
-                Wfp4a8DecodeTileSpec<16, 256, 256, 4, 4>::kSpecHash,
+                Small::kSpecHash,
                 BufferLayout::DECODE_PHASED,
                 static_cast<uint32_t>(num_topk),
                 static_cast<uint32_t>(hidden),
@@ -198,25 +195,29 @@ static pybind11::tuple get_symm_buffer_size_for_wfp4a8_decode(
     int num_topk,
     int hidden,
     int intermediate_hidden) {
+    TORCH_CHECK(num_max_tokens_per_rank > 0 && num_max_tokens_per_rank <= kDecodeMaxTokens,
+                "WFP4A8 MegaMoE decode requires capacity in [1, 512]");
     const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    const uint64_t ipc_bytes = hcu::get_total_ipc_buffer_bytes(
+    const uint64_t ipc_bytes = get_wfp4a8_decode_ipc_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden);
     const uint64_t local_bytes = get_wfp4a8_decode_local_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
         static_cast<uint32_t>(num_sms));
     const uint32_t pool_tokens = get_compact_pool_tokens(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk);
+    const uint32_t epr = (num_ranks > 0) ? (num_experts / num_ranks) : num_experts;
+    const int64_t push_total_slots =
+        static_cast<int64_t>(epr) * get_push_max_recv_per_expert(num_ranks, num_max_tokens_per_rank);
 
     auto slice_fn = pybind11::cpp_function(
         [num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-         hidden, intermediate_hidden, num_sms, pool_tokens](
+         hidden, intermediate_hidden, pool_tokens, push_total_slots](
             const torch::Tensor& ipc_buf, const torch::Tensor& local_buf) {
-            auto* ipc_ws = hcu::get_workspace_base(
-                static_cast<uint8_t*>(ipc_buf.data_ptr()), static_cast<uint32_t>(num_ranks));
+            auto* sym_ptr = static_cast<uint8_t*>(ipc_buf.data_ptr());
             auto* local_ptr = static_cast<uint8_t*>(local_buf.data_ptr());
             const auto slices = slice_wfp4a8_decode_buffers(
-                ipc_ws, local_ptr, num_ranks, num_experts, num_max_tokens_per_rank,
-                num_topk, hidden, intermediate_hidden, static_cast<uint32_t>(num_sms));
+                sym_ptr, local_ptr, num_ranks, num_experts, num_max_tokens_per_rank,
+                num_topk, hidden, intermediate_hidden);
             const auto dev = ipc_buf.device();
             auto mk = [&](void* ptr, std::vector<int64_t> shape, torch::ScalarType dt) {
                 return torch::from_blob(ptr, shape, torch::TensorOptions().dtype(dt).device(dev));
@@ -226,10 +227,10 @@ static pybind11::tuple get_symm_buffer_size_for_wfp4a8_decode(
                 mk(slices.input_sf_buffer.base, {num_max_tokens_per_rank}, torch::kFloat32),
                 mk(slices.input_topk_idx_buffer.base, {num_max_tokens_per_rank, num_topk}, torch::kInt64),
                 mk(slices.input_topk_weights_buffer.base, {num_max_tokens_per_rank, num_topk}, torch::kFloat32),
-                mk(slices.l1_token_buffer.base, {static_cast<int64_t>(pool_tokens), hidden}, torch::kInt8),
-                mk(slices.l1_sf_buffer.base, {static_cast<int64_t>(pool_tokens)}, torch::kFloat32),
+                mk(slices.l1_token_buffer.base, {push_total_slots, hidden}, torch::kInt8),
+                mk(slices.l1_sf_buffer.base, {push_total_slots}, torch::kFloat32),
                 mk(slices.l2_token_buffer.base, {static_cast<int64_t>(pool_tokens), intermediate_hidden}, torch::kInt8),
-                mk(slices.decode_l2_sf_buffer.base, {static_cast<int64_t>(pool_tokens)}, torch::kFloat32));
+                mk(slices.decode_l2_sf_buffer.base, {static_cast<int64_t>(pool_tokens), static_cast<int64_t>(intermediate_hidden / 256)}, torch::kFloat32));
         });
     return pybind11::make_tuple(ipc_bytes, local_bytes, slice_fn);
 }

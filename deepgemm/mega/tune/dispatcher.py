@@ -190,6 +190,11 @@ class MegaMoeDispatcher:
         meta = self.valid_metas.get(kernel_id)
         if meta is None or not isinstance(launch, dict):
             return False
+        if self.contract.quant_mode == "wfp4a8" and self.contract.buffer_layout == "decode_phased":
+            # Push has no pull/compute split. Skip stale or malformed entries before pybind.
+            if any(key not in ("ctas_per_cu", "grid_size") or type(value) is not int
+                   or not 0 <= value <= 0x7fffffff for key, value in launch.items()):
+                return False
         try:
             ndisp = int(launch.get("num_dispatch_ctas", 0) or 0)
             cpc = int(launch.get("ctas_per_cu", 0) or 0)

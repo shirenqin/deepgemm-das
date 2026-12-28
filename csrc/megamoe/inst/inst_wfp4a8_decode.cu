@@ -62,7 +62,8 @@ struct Wfp4a8DecodeWrapper {
         if (num_cus <= 0) {
             return false;
         }
-        if (args.num_max_tokens_per_rank >= 1024) {
+        if (args.num_max_tokens_per_rank <= 0 ||
+            args.num_max_tokens_per_rank > wfp4a8_decode::kDecodeMaxTokens) {
             return false;
         }
         if (args.num_ranks < 1 ||
@@ -85,39 +86,9 @@ struct Wfp4a8DecodeWrapper {
             return false;
         }
         if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
-            if (wfp->overlap_threshold < 0) return false;
-            if (wfp->pull_blocks < 0 || wfp->pull_blocks >= expected_grid) return false;
+            if (wfp->overlap_threshold != 0 || wfp->pull_blocks != 0) return false;
         }
-        return true;
-    }
-
-    static std::vector<LaunchAxis> suggest_launch_axes(
-        int num_cus, int /*num_tokens*/, int /*epr*/) {
-        const int expected_grid = num_cus * static_cast<int>(Tile::kCTAsPerCU);
-        std::vector<LaunchAxis> axes;
-        {
-            LaunchAxis ax;
-            ax.axis_name = "overlap_threshold";
-            for (int th : {256, 384, 512, 768}) {
-                LaunchConfig cfg{};
-                cfg.extra = Wfp4a8DecodeExtraLaunch{th, 0};
-                ax.candidates.push_back(cfg);
-            }
-            axes.push_back(std::move(ax));
-        }
-        {
-            LaunchAxis ax;
-            ax.axis_name = "pull_blocks";
-            for (int pb : {16, 24, 32, 48, 64}) {
-                if (pb < expected_grid) {
-                    LaunchConfig cfg{};
-                    cfg.extra = Wfp4a8DecodeExtraLaunch{0, pb};
-                    ax.candidates.push_back(cfg);
-                }
-            }
-            if (!ax.candidates.empty()) axes.push_back(std::move(ax));
-        }
-        return axes;
+        return rt.num_dispatch_ctas == 0;
     }
 
     static void launch(const MegaMoeTensorArgs& args,
@@ -127,12 +98,6 @@ struct Wfp4a8DecodeWrapper {
         const int grid_blocks = (rt.grid_size > 0)
             ? rt.grid_size
             : num_cus * static_cast<int>(Tile::kCTAsPerCU);
-        uint32_t ov_thresh = 512u;
-        uint32_t pull_blk = 48u;
-        if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
-            if (wfp->overlap_threshold > 0) ov_thresh = static_cast<uint32_t>(wfp->overlap_threshold);
-            if (wfp->pull_blocks > 0) pull_blk = static_cast<uint32_t>(wfp->pull_blocks);
-        }
         launch_with_residency_check(
             kernel_ptr(),
             grid_blocks,
@@ -154,9 +119,7 @@ struct Wfp4a8DecodeWrapper {
             args.num_tokens,
             args.num_max_tokens_per_rank,
             args.activation_clamp,
-            args.fast_math,
-            ov_thresh,
-            pull_blk);
+            args.fast_math);
     }
 };
 
@@ -170,7 +133,7 @@ void register_one_wfp4a8_tile(KernelRegistry& reg) {
 
         auto meta = make_kernel_meta<Wfp4a8DecodeContract, Problem, Tile>(kCuMask64Or72);
         meta.query_hw_attrs      = &Wrapper::query_hw_attrs;
-        meta.suggest_launch_axes = &Wrapper::suggest_launch_axes;
+        meta.suggest_launch_axes = nullptr;  // Push has no runtime pull/compute split.
         meta.supports_runtime    = &Wrapper::supports_runtime;
         meta.launch              = &Wrapper::launch;
         reg.register_kernel(std::move(meta));
@@ -179,24 +142,30 @@ void register_one_wfp4a8_tile(KernelRegistry& reg) {
 
 template <typename Problem>
 void register_wfp4a8_problem_tiles(KernelRegistry& reg) {
-    // Regime 1: Ultra-low latency (T=1..4)
-    register_one_wfp4a8_tile<Problem, 16,  64,  64, 2, 6>(reg);
-    register_one_wfp4a8_tile<Problem, 16,  64, 128, 2, 6>(reg);
-    register_one_wfp4a8_tile<Problem, 16, 128, 128, 4, 4>(reg);
-    register_one_wfp4a8_tile<Problem, 16, 128, 128, 4, 5>(reg);
-    register_one_wfp4a8_tile<Problem, 16, 128, 128, 4, 6>(reg);
-    // Regime 2: Small-to-mid bandwidth (T=8..32)
-    register_one_wfp4a8_tile<Problem, 16, 128, 256, 4, 4>(reg);
+    // Unified Groupwise-256 Push Decode tile family (all L1BN=512 = 1 SwiGLU 256-col group).
+    // Groupwise-128 Push Decode tile family (L1BN=256 = 1 SwiGLU 128-col group):
+    register_one_wfp4a8_tile<Problem, 16, 256, 128, 4, 4>(reg);
     register_one_wfp4a8_tile<Problem, 16, 256, 256, 4, 4>(reg);
-    register_one_wfp4a8_tile<Problem, 32, 128, 128, 4, 4>(reg);
-    register_one_wfp4a8_tile<Problem, 32, 256, 256, 4, 3>(reg);
+    register_one_wfp4a8_tile<Problem, 16, 256, 256, 8, 2>(reg);
     register_one_wfp4a8_tile<Problem, 32, 256, 256, 4, 4>(reg);
-    // Regime 3: Mid-to-large throughput & anti-skew (T=64..256)
-    register_one_wfp4a8_tile<Problem, 48, 128, 128, 4, 3>(reg);
-    register_one_wfp4a8_tile<Problem, 48, 256, 256, 4, 3>(reg);
-    register_one_wfp4a8_tile<Problem, 48, 256, 256, 4, 4>(reg);
-    register_one_wfp4a8_tile<Problem, 64, 128, 128, 8, 2>(reg);
-    register_one_wfp4a8_tile<Problem, 64, 256, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Problem, 32, 256, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Problem, 48, 256, 256, 8, 2>(reg);
+    // Small T (1..64): BM=16
+    register_one_wfp4a8_tile<Problem, 16, 512, 128, 4, 4>(reg);
+    register_one_wfp4a8_tile<Problem, 16, 512, 256, 4, 4>(reg);
+    register_one_wfp4a8_tile<Problem, 16, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Problem, 16, 512, 256, 8, 3>(reg);
+    // Medium T (64..128): BM=32
+    register_one_wfp4a8_tile<Problem, 32, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Problem, 32, 512, 512, 8, 2>(reg);
+    // Medium-Large T (128..512): BM=48 & BM=64
+    register_one_wfp4a8_tile<Problem, 48, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Problem, 48, 512, 512, 8, 2>(reg);
+    // BM64 single-buffered weight pipeline targets <=192 VGPR (2 CTAs/CU on gfx938).
+    register_one_wfp4a8_tile<Problem, 64, 512, 256, 8, 1>(reg);
+    register_one_wfp4a8_tile<Problem, 64, 512, 512, 8, 1>(reg);
+    register_one_wfp4a8_tile<Problem, 64, 512, 256, 8, 2>(reg);
+    register_one_wfp4a8_tile<Problem, 64, 512, 512, 8, 2>(reg);
 }
 
 }  // namespace

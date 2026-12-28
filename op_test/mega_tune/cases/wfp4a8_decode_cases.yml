@@ -12,7 +12,7 @@ cases:
     num_topk: 6
     hidden: 5120
     intermediate_hidden: 2304
-    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
 
   - name: v41_ep4_decode
     num_experts: 384
@@ -20,4 +20,4 @@ cases:
     num_topk: 6
     hidden: 5120
     intermediate_hidden: 2304
-    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
