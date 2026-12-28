@@ -199,6 +199,52 @@ __device__ __forceinline__ PhaseGemmTile phase_gemm_tile_group_major(
 
 using PushVec4 = int32_t __attribute__((vector_size(16)));
 
+__device__ __forceinline__ float fused_bf16_to_f32(uint16_t bits) {
+#if defined(__gfx938__)
+    return __builtin_hcu_cvt_f32_bf16(bits, false, 0, false);
+#else
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+#endif
+}
+
+__device__ __forceinline__ uint32_t fused_pk_max_u16(uint32_t a, uint32_t b) {
+    uint32_t m;
+    asm("v_pk_max_u16 %0, %1, %2" : "=v"(m) : "v"(a), "v"(b));
+    return m;
+}
+
+__device__ __forceinline__ float fused_wave_reduce_max_64(float v) {
+    #pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor(v, offset, hcu::kWarpSize));
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t fused_wave_reduce_max_u32_64(uint32_t v) {
+    #pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+        const uint32_t remote = __shfl_xor(v, offset, hcu::kWarpSize);
+        v = v > remote ? v : remote;
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t fused_pack4_fp8(float x0, float x1, float x2, float x3) {
+    auto clip = [](float v) -> float { return fminf(fmaxf(v, -448.0f), 448.0f); };
+    uint32_t packed = 0u;
+#ifdef __HIP_DEVICE_COMPILE__
+    packed = __builtin_hcu_cvt_pk_fp8_f32(clip(x0), clip(x1), packed, false);
+    packed = __builtin_hcu_cvt_pk_fp8_f32(clip(x2), clip(x3), packed, true);
+#else
+    const auto p0 = __hip_cvt_float2_to_fp8x2(make_float2(clip(x0), clip(x1)), __HIP_SATFINITE, __HIP_E4M3);
+    const auto p1 = __hip_cvt_float2_to_fp8x2(make_float2(clip(x2), clip(x3)), __HIP_SATFINITE, __HIP_E4M3);
+    packed = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, p0)) |
+             (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, p1)) << 16);
+#endif
+    return packed;
+}
+
 // Each expert has at most one slot per source token. Reuse its output for repeated IDs.
 template <uint32_t TopK>
 __device__ __forceinline__ uint32_t first_route(const int64_t* ids, uint32_t k) {
@@ -289,7 +335,12 @@ void wfp4a8_decode(
     int num_max_tokens_per_rank,
     float activation_clamp,
     bool fast_math,
-    int split_k_threshold = 0) {
+    const uint16_t* x_bf16,
+    const void* topk_idx,
+    const void* topk_weights,
+    bool topk_idx_i64,
+    bool topk_weights_bf16,
+    int split_k_threshold) {
 #if defined(__gfx938__)
     static_assert(std::is_base_of_v<TileSpecTag, Tile>,
                   "Tile must derive from BaseGemmTileSpec");
@@ -392,15 +443,174 @@ void wfp4a8_decode(
         __hip_atomic_store(epoch_scratch, ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
 
-    // 2. Direct Push from local L2-cached input buffers to destination ranks' IPC buffers
+    // 2. Direct Push from local inputs to destination ranks' IPC buffers.
+    //    When x_bf16 != nullptr, fuse BF16 -> FP8 per-token quantization in registers
+    //    (exact match to mega_moe_preprocess_fp8_wave) and fan out directly to all topk peers.
     const uint32_t local_tokens = static_cast<uint32_t>(num_tokens);
     const uint32_t total_waves = num_blocks * Waves;
     const uint32_t global_wave = block * Waves + wave;
     const uint32_t total_experts = ranks * experts_per_rank;
+    const bool fused_preprocess = (x_bf16 != nullptr);
+
+    // P1.2: For tiny local token counts, split one token's quant + topk Push across several CTAs
+    // so all topk destinations are pushed concurrently from different CUs. Pick the largest
+    // CTA fan-out up to topk that evenly divides the grid (keeps the token->slot mapping exact).
+    uint32_t fused_cpta = 1u;
+    uint32_t fused_token_slots = num_blocks;
+    if (fused_preprocess && local_tokens > 0u && local_tokens <= 8u) {
+        const uint32_t max_fan = num_blocks / local_tokens;
+        const uint32_t fan_cap = max_fan < topk ? max_fan : topk;
+        for (uint32_t d = fan_cap; d > 1u; --d) {
+            if (num_blocks % d == 0u) {
+                fused_cpta = d;
+                break;
+            }
+        }
+        fused_token_slots = num_blocks / fused_cpta;
+    }
 
     if (local_tokens > 0u) {
         using Vector = PushVec4;
-        if (local_tokens * topk <= total_waves) {
+        if (fused_preprocess) {
+            // CTA-cooperative fused BF16 -> FP8 quant into scratch LDS (5120 B) + parallel topk Push.
+            // Eliminates separate preprocess launch AND serial P2P atomicAdd_system latency.
+            constexpr uint32_t kVecs = hidden / (16 * hcu::kWarpSize);
+            constexpr uint32_t kBf16Vec8Count = hidden / 8u;  // 640 uint4s per token
+            constexpr uint32_t kMaxCacheIters =
+                (kBf16Vec8Count + Waves * hcu::kWarpSize - 1u) / (Waves * hcu::kWarpSize);
+            auto* smem_fp8 = reinterpret_cast<uint8_t*>(scratch);
+            __shared__ uint32_t s_wave_max_bits[Waves];
+            __shared__ int64_t s_route_ids[topk];
+
+            const uint32_t route_base = block % fused_cpta;
+            for (uint32_t t = block / fused_cpta; t < local_tokens; t += fused_token_slots) {
+                const uint16_t* row_bf16 = x_bf16 + static_cast<uint64_t>(t) * hidden;
+                int64_t* dst_topk_ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(t);
+                float* dst_topk_w = slices.input_topk_weights_buffer.get_data_buffer<float>(t);
+
+                if (threadIdx.x < topk) {
+                    const uint64_t r_off = static_cast<uint64_t>(t) * topk + threadIdx.x;
+                    const int64_t ge = topk_idx_i64
+                        ? static_cast<const int64_t*>(topk_idx)[r_off]
+                        : static_cast<int64_t>(static_cast<const int32_t*>(topk_idx)[r_off]);
+                    const float w_val = topk_weights_bf16
+                        ? fused_bf16_to_f32(static_cast<const uint16_t*>(topk_weights)[r_off])
+                        : static_cast<const float*>(topk_weights)[r_off];
+                    if (route_base == 0u) {
+                        dst_topk_ids[threadIdx.x] = ge;
+                        dst_topk_w[threadIdx.x] = w_val;
+                    }
+                    s_route_ids[threadIdx.x] = ge;
+                }
+
+                // Pass 1: cache the uint4 BF16 row slice in registers and reduce amax on packed
+                // u16 |bf16| bit patterns (unsigned order matches float order for non-NaN).
+                uint4 cached[kMaxCacheIters];
+                uint32_t pk_max = 0u;
+                #pragma unroll
+                for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
+                    const uint32_t v_idx = threadIdx.x + it * (Waves * hcu::kWarpSize);
+                    uint4 x{0u, 0u, 0u, 0u};
+                    if (v_idx < kBf16Vec8Count) x = reinterpret_cast<const uint4*>(row_bf16)[v_idx];
+                    cached[it] = x;
+                    pk_max = fused_pk_max_u16(pk_max, x.x & 0x7fff7fffu);
+                    pk_max = fused_pk_max_u16(pk_max, x.y & 0x7fff7fffu);
+                    pk_max = fused_pk_max_u16(pk_max, x.z & 0x7fff7fffu);
+                    pk_max = fused_pk_max_u16(pk_max, x.w & 0x7fff7fffu);
+                }
+                const uint32_t local_bits =
+                    fused_pk_max_u16(pk_max, pk_max >> 16) & 0xffffu;
+                const uint32_t w_bits = fused_wave_reduce_max_u32_64(local_bits);
+                if (lane == 0) s_wave_max_bits[wave] = w_bits;
+                __syncthreads();
+
+                uint32_t block_bits = s_wave_max_bits[0];
+                #pragma unroll
+                for (uint32_t w = 1; w < Waves; ++w)
+                    block_bits = block_bits > s_wave_max_bits[w] ? block_bits : s_wave_max_bits[w];
+                float b_max;
+                if (block_bits > 0x7f80u) {
+                    // Slow path: any NaN present. Re-run with fabsf + fmaxf so NaN inputs are
+                    // ignored exactly like the reference preprocess (bit-max would pick NaN).
+                    // Uniform branch; barrier orders the read of s_wave_max_bits above before
+                    // lane 0 warps overwrite their slot below (WAR hazard).
+                    __syncthreads();
+                    float local_max = 0.0f;
+                    #pragma unroll
+                    for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
+                        const uint4 x = cached[it];
+                        const float f0 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x)));
+                        const float f1 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.x >> 16)));
+                        const float f2 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y)));
+                        const float f3 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.y >> 16)));
+                        const float f4 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z)));
+                        const float f5 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.z >> 16)));
+                        const float f6 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w)));
+                        const float f7 = fabsf(fused_bf16_to_f32(static_cast<uint16_t>(x.w >> 16)));
+                        local_max = fmaxf(local_max,
+                                          fmaxf(fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)),
+                                                fmaxf(fmaxf(f4, f5), fmaxf(f6, f7))));
+                    }
+                    const float w_max = fused_wave_reduce_max_64(local_max);
+                    if (lane == 0) s_wave_max_bits[wave] = __float_as_uint(w_max);
+                    __syncthreads();
+                    float b_fmax = __uint_as_float(s_wave_max_bits[0]);
+                    #pragma unroll
+                    for (uint32_t w = 1; w < Waves; ++w)
+                        b_fmax = fmaxf(b_fmax, __uint_as_float(s_wave_max_bits[w]));
+                    b_max = b_fmax;
+                } else {
+                    b_max = fused_bf16_to_f32(static_cast<uint16_t>(block_bits));
+                }
+
+                // Every thread computes the identical scale locally: saves one CTA barrier and the
+                // thread-0 broadcast, and is bitwise identical to the previous s_row_scale path.
+                float scale = fmaxf(b_max, 1.0e-4f) / 448.0f;
+                // Pin the rounded scale before the reciprocal so -ffast-math cannot fold
+                // 1/scale into 448/max(...), keeping the same rounding as the s_row_scale path.
+                asm volatile("" : "+v"(scale));
+                const float inv_scale = 1.0f / scale;
+
+                // Pass 2: quantize directly from the register-cached BF16 into smem_fp8[5120].
+                #pragma unroll
+                for (uint32_t it = 0; it < kMaxCacheIters; ++it) {
+                    const uint32_t v_idx = threadIdx.x + it * (Waves * hcu::kWarpSize);
+                    if (v_idx < kBf16Vec8Count) {
+                        const uint4 x = cached[it];
+                        const float f0 = fused_bf16_to_f32(static_cast<uint16_t>(x.x)) * inv_scale;
+                        const float f1 = fused_bf16_to_f32(static_cast<uint16_t>(x.x >> 16)) * inv_scale;
+                        const float f2 = fused_bf16_to_f32(static_cast<uint16_t>(x.y)) * inv_scale;
+                        const float f3 = fused_bf16_to_f32(static_cast<uint16_t>(x.y >> 16)) * inv_scale;
+                        const float f4 = fused_bf16_to_f32(static_cast<uint16_t>(x.z)) * inv_scale;
+                        const float f5 = fused_bf16_to_f32(static_cast<uint16_t>(x.z >> 16)) * inv_scale;
+                        const float f6 = fused_bf16_to_f32(static_cast<uint16_t>(x.w)) * inv_scale;
+                        const float f7 = fused_bf16_to_f32(static_cast<uint16_t>(x.w >> 16)) * inv_scale;
+                        reinterpret_cast<uint2*>(smem_fp8)[v_idx] = make_uint2(
+                            fused_pack4_fp8(f0, f1, f2, f3),
+                            fused_pack4_fp8(f4, f5, f6, f7));
+                    }
+                }
+                __syncthreads();
+
+                // Pass 3: parallel topk P2P Push across waves and fan-out CTAs (reads smem_fp8 from LDS).
+                for (uint32_t s = route_base + wave * fused_cpta;
+                     s < topk;
+                     s += Waves * fused_cpta) {
+                    const uint32_t k = (s + self_rank) % topk;
+                    const int64_t ge = s_route_ids[k];
+                    if (ge < 0 || ge >= static_cast<int64_t>(total_experts) || first_route<topk>(s_route_ids, k) != k) continue;
+                    const uint32_t dst_rank = static_cast<uint32_t>(ge) / experts_per_rank;
+                    const uint32_t local_expert = static_cast<uint32_t>(ge) - dst_rank * experts_per_rank;
+                    Vector values[kVecs];
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kVecs; ++i)
+                        values[i] = reinterpret_cast<const Vector*>(smem_fp8)[lane + i * hcu::kWarpSize];
+                    push_token_to_peer<hidden>(
+                        values, scale, self_rank, t, k, local_expert, peer_delta[dst_rank], push, lane);
+                }
+                if (t + fused_token_slots < local_tokens) __syncthreads();
+            }
+        } else if (local_tokens * topk <= total_waves) {
             // Small/medium T: parallelize directly over (token, topk) pairs so all topk
             // destinations of a single token are pushed simultaneously in parallel!
             for (uint32_t job = global_wave; job < local_tokens * topk; job += total_waves) {
@@ -455,8 +665,10 @@ void wfp4a8_decode(
 
     // 3. Single fused Push-Done barrier (replaces all legacy Phase 0/1/2 barriers)
     const bool did_push = (local_tokens > 0u) &&
-        ((local_tokens * topk <= total_waves) ? (block * Waves < local_tokens * topk)
-                                              : (block * Waves < local_tokens));
+        (fused_preprocess
+             ? ((block / fused_cpta) < local_tokens && (block / fused_cpta) < fused_token_slots)
+             : ((local_tokens * topk <= total_waves) ? (block * Waves < local_tokens * topk)
+                                                     : (block * Waves < local_tokens)));
     phase_sync_push_done(grid_sync_0, signal_buffers, self_rank, num_blocks, ranks, epoch_scratch, did_push);
 
     // Invalidate TCP L1 so every CU observes fresh remote-pushed counts, tokens, scales, and metadata.

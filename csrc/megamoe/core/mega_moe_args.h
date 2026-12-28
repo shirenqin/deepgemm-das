@@ -38,6 +38,14 @@ struct MegaMoeTensorArgs {
 
     uint64_t*     prof_ptr                = nullptr;  // Unified / Decode phase profiling ptr
     void*         aux_diag_ptr            = nullptr;  // W4A8 BlockTimer / extra diagnostics
+
+    // Optional fused Preprocess + Push inputs (WFP4A8 decode: when x_bf16 != nullptr,
+    // quantize BF16 -> FP8 in registers and push directly without separate preprocess).
+    const uint16_t* x_bf16                = nullptr;
+    const void*     topk_idx              = nullptr;
+    const void*     topk_weights          = nullptr;
+    bool            topk_idx_i64          = true;
+    bool            topk_weights_bf16     = false;
 };
 
 // Route-specific runtime knobs (inline std::variant, zero heap allocation).

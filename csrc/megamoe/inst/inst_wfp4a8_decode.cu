@@ -21,7 +21,9 @@ namespace {
 
 template <typename Problem, typename Tile>
 struct Wfp4a8DecodeWrapper {
-    static constexpr size_t kSmemBytes    = 2 * Tile::kBM * Tile::kBK;
+    // At least 6144 B so BM=16 can stage a 5120 B FP8 token + wave reduction in scratch during fused Push.
+    static constexpr size_t kSmemBytes =
+        (2 * Tile::kBM * Tile::kBK) >= 6144 ? (2 * Tile::kBM * Tile::kBK) : 6144;
     static constexpr int    kBlockThreads = static_cast<int>(Tile::kNumThreads);
 
     static constexpr auto kernel_ptr() noexcept {
@@ -152,6 +154,11 @@ struct Wfp4a8DecodeWrapper {
             args.num_max_tokens_per_rank,
             args.activation_clamp,
             args.fast_math,
+            args.x_bf16,
+            args.topk_idx,
+            args.topk_weights,
+            args.topk_idx_i64,
+            args.topk_weights_bf16,
             split_k_thresh);
     }
 };
