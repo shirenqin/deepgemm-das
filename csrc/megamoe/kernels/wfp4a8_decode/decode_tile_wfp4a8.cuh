@@ -225,7 +225,7 @@ __device__ __forceinline__ float from_bf16(uint16_t value) {
 //   Waves       : number of active waves (2, 4, 8)
 //   ScaleStride : stride in floats between consecutive rows of a_scale
 template <int BM, int N, int K, int Columns, bool GateUp, int Waves = 4, int ScaleStride = 1, int QuantGroup = 256>
-__device__ __forceinline__ void wfp4a8_decode_tile(
+__device__ __forceinline__ bool wfp4a8_decode_tile(
     const char* matrix_a,
     const float* a_scale,
     const uint8_t* matrix_b,
@@ -238,7 +238,12 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
     float* l2_ratios,
     uint16_t* const* peer_row_ptrs,
     float clamp,
-    bool fast_math) {
+    bool fast_math,
+    int k_stage_begin = 0,
+    int k_stage_end = K / kStepK,
+    float* split_buf = nullptr,
+    uint32_t* split_cnt = nullptr,
+    uint32_t* split_ready = nullptr) {
     static_assert(BM == 16 || BM == 32 || BM == 48 || BM == 64);
     static_assert(Columns == 64 || Columns == 128 || Columns == 256 || Columns == 512);
     static_assert(Waves == 2 || Waves == 4 || Waves == 8);
@@ -346,21 +351,24 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
     }
 
     constexpr bool kSingleBufWeights = (BM == 64 && kBands >= 2);
+    constexpr bool kAllowSplitK = (BM == 16 && GateUp && Columns == 512);
+    const int stage_begin = kAllowSplitK ? k_stage_begin : 0;
+    const int stage_end   = kAllowSplitK ? k_stage_end   : stages;
     F32x4 acc[kBands][kMPerWave][2]{};
     Fp4WeightPacket weights[kSingleBufWeights ? 1 : 2][kBands];
 
     if constexpr (kUseMlsA) {
-        stage_activation_mls<BM, K, Waves>(mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[0], 0);
+        stage_activation_mls<BM, K, Waves>(mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[0], stage_begin);
     } else {
-        stage_activation<BM, K, Waves>(shared, lhs, 0, wave, lane, valid_rows);
+        stage_activation<BM, K, Waves>(shared, lhs, stage_begin, wave, lane, valid_rows);
     }
     if (math_wave) {
         #pragma unroll
         for (int band = 0; band < kBands; ++band) {
             const int n32 = band_n32(band);
-            load_fp4_weights<N>(weights[0][band], rhs, 0, n32, lane);
+            load_fp4_weights<N>(weights[0][band], rhs, stage_begin, n32, lane);
             if constexpr (!kSingleBufWeights) {
-                load_fp4_weights<N>(weights[1][band], rhs, 1, n32, lane);
+                load_fp4_weights<N>(weights[1][band], rhs, stage_begin + 1, n32, lane);
             }
         }
     }
@@ -370,7 +378,7 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
     auto execute_stage = [&](auto active_m_tag, auto slot_tag, int stage) {
         constexpr int ActiveM = decltype(active_m_tag)::value;
         constexpr int slot = decltype(slot_tag)::value;
-        if (stage + 1 < stages) {
+        if (stage + 1 < stage_end) {
             if constexpr (kUseMlsA) {
                 stage_activation_mls<BM, K, Waves>(
                     mls_active, mls_strip_base, mls_rsrc_w3, mls_lds_slot[slot ^ 1], stage + 1);
@@ -428,7 +436,7 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
                 accumulate_fp4_bf8_multi_m<ActiveM>(acc[band], a_frag, weights[w_slot][band], 1, bf8_mask);
         }
         if constexpr (kSingleBufWeights) {
-            if (math_wave && stage + 1 < stages) {
+            if (math_wave && stage + 1 < stage_end) {
                 #pragma unroll
                 for (int band = 0; band < kBands; ++band)
                     load_fp4_weights<N>(weights[0][band], rhs, stage + 1, band_n32(band), lane);
@@ -436,7 +444,7 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
             wait_global();
         } else {
             wait_global();
-            if (math_wave && stage + 2 < stages) {
+            if (math_wave && stage + 2 < stage_end) {
                 #pragma unroll
                 for (int band = 0; band < kBands; ++band)
                     load_fp4_weights<N>(weights[slot][band], rhs, stage + 2, band_n32(band), lane);
@@ -466,7 +474,7 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
             }
         };
         #pragma unroll 1
-        for (int stage = 0; stage < stages; stage += 2) {
+        for (int stage = stage_begin; stage < stage_end; stage += 2) {
             if constexpr (!GateUp) {
                 if (stage > 0 && math_wave) {
                     apply_l2_rescale(QuantGroup == 128 ? stage : (stage >> 1));
@@ -509,6 +517,65 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
     }
 
     if constexpr (GateUp) {
+        // Post-Push Dynamic L1 Split-K=2 deterministic handoff (BM == 16 only):
+        // First arriver stores FP32 partial acc (valid rows only) to L2-cached split_buf and exits;
+        // Second arriver waits for split_ready, accumulates into registers, and runs SwiGLU+Quant.
+        if constexpr (kAllowSplitK) {
+            if (split_buf != nullptr) {
+                __shared__ uint32_t s_split_role;
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    s_split_role = __hip_atomic_fetch_add(
+                        split_cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                }
+                __syncthreads();
+                auto* partial_v4 = reinterpret_cast<F32x4*>(split_buf);
+                if (s_split_role == 0u) {
+                    if (math_wave && row < valid_rows) {
+                        #pragma unroll
+                        for (int band = 0; band < kBands; ++band) {
+                            const int idx = ((band * kNWaves + nw) * hcu::kWarpSize + lane) * 2;
+                            __builtin_nontemporal_store(acc[band][0][0], partial_v4 + idx);
+                            __builtin_nontemporal_store(acc[band][0][1], partial_v4 + idx + 1);
+                        }
+                    }
+                    // Publish ordering contract: __threadfence() (compiler barrier + device
+                    // fence; emits s_waitcnt vmcnt(0) + barrier) drains the nontemporal partial
+                    // stores to L2 before the RELEASE store to split_ready becomes visible.
+                    __syncthreads();
+                    __threadfence();
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        __hip_atomic_store(split_ready, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                    return false;
+                } else {
+                    // Role1 spin: reopen the L1 cache line via the acquire atomic before
+                    // the nontemporal (glc, L1-bypassing) partial loads below.
+                    if (threadIdx.x == 0) {
+                        while (__hip_atomic_load(split_ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+                            __builtin_amdgcn_s_sleep(1);
+                        }
+                    }
+                    __syncthreads();
+                    if (math_wave && row < valid_rows) {
+                        #pragma unroll
+                        for (int band = 0; band < kBands; ++band) {
+                            const int idx = ((band * kNWaves + nw) * hcu::kWarpSize + lane) * 2;
+                            // Bypass TCP L1 (glc/nontemporal) so repeated Graph replays never read stale L1 lines.
+                            const F32x4 p0 = __builtin_nontemporal_load(partial_v4 + idx);
+                            const F32x4 p1 = __builtin_nontemporal_load(partial_v4 + idx + 1);
+                            acc[band][0][0] = F32x4{
+                                acc[band][0][0][0] + p0[0], acc[band][0][0][1] + p0[1],
+                                acc[band][0][0][2] + p0[2], acc[band][0][0][3] + p0[3]};
+                            acc[band][0][1] = F32x4{
+                                acc[band][0][1][0] + p1[0], acc[band][0][1][1] + p1[1],
+                                acc[band][0][1][2] + p1[2], acc[band][0][1][3] + p1[3]};
+                        }
+                    }
+                }
+            }
+        }
         // Fused Groupwise-256 L1 Epilogue (Columns == 512 -> 256 SwiGLU cols = 1 group):
         //   1) Compute SwiGLU in FP32, overwrite acc[2*pb][mg][0..1] in place (0 extra VGPRs),
         //      and reduce per-row amax within each wave.
@@ -683,6 +750,7 @@ __device__ __forceinline__ void wfp4a8_decode_tile(
             }
         }
     }
+    return true;
 }
 
 #endif  // defined(__gfx938__)

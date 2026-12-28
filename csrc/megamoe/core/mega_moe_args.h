@@ -52,6 +52,7 @@ struct W4a8ExtraLaunch {
 struct Wfp4a8DecodeExtraLaunch {
     int32_t overlap_threshold  = 0;   // 0 = default (512 total_source_tokens)
     int32_t pull_blocks        = 0;   // 0 = default (48 pull CTAs)
+    int32_t split_k_threshold  = 0;   // 0 = auto post-Push L1 Split-K=2 gate, <0 = disabled, >0 = explicit total_l1 max
 };
 
 using ExtraLaunchConfig = std::variant<NoExtraLaunch, W4a8ExtraLaunch, Wfp4a8DecodeExtraLaunch>;

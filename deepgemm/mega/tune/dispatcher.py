@@ -60,6 +60,8 @@ _LAUNCH_KEY_ALIASES: Dict[str, str] = {
     "overlap_threshold": "overlap_threshold",
     "pull_b": "pull_blocks",
     "pull_blocks": "pull_blocks",
+    "sk_th": "split_k_threshold",
+    "split_k_threshold": "split_k_threshold",
 }
 
 
@@ -191,10 +193,15 @@ class MegaMoeDispatcher:
         if meta is None or not isinstance(launch, dict):
             return False
         if self.contract.quant_mode == "wfp4a8" and self.contract.buffer_layout == "decode_phased":
-            # Push has no pull/compute split. Skip stale or malformed entries before pybind.
-            if any(key not in ("ctas_per_cu", "grid_size") or type(value) is not int
-                   or not 0 <= value <= 0x7fffffff for key, value in launch.items()):
-                return False
+            # Push has no pull/compute split, but supports optional split_k_threshold (-1=off, 0=auto, >0=explicit).
+            for key, value in launch.items():
+                if key not in ("ctas_per_cu", "grid_size", "split_k_threshold") or type(value) is not int:
+                    return False
+                if key == "split_k_threshold":
+                    if not -1 <= value <= 0x7fffffff:
+                        return False
+                elif not 0 <= value <= 0x7fffffff:
+                    return False
         try:
             ndisp = int(launch.get("num_dispatch_ctas", 0) or 0)
             cpc = int(launch.get("ctas_per_cu", 0) or 0)

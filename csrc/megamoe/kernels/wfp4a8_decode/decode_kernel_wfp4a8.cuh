@@ -288,7 +288,8 @@ void wfp4a8_decode(
     int num_tokens,
     int num_max_tokens_per_rank,
     float activation_clamp,
-    bool fast_math) {
+    bool fast_math,
+    int split_k_threshold = 0) {
 #if defined(__gfx938__)
     static_assert(std::is_base_of_v<TileSpecTag, Tile>,
                   "Tile must derive from BaseGemmTileSpec");
@@ -349,22 +350,37 @@ void wfp4a8_decode(
     auto* l1_ticket_ptr = grid_sync_0 + kSyncStride;
     auto* l2_ticket_ptr = grid_sync_0 + 2u * kSyncStride;
 
-    // Compact local sync arrays (l1_done_cnt, l2_group_ready, epoch_scratch)
+    // Compact local sync arrays (l1_done_cnt, l2_group_ready, epoch_scratch, l1_split_cnt, l1_split_ready)
     const uint32_t max_groups_cap = get_compact_max_groups(
         ranks, ranks * experts_per_rank, static_cast<uint32_t>(num_max_tokens_per_rank), topk);
     auto* l1_done_cnt    = slices.l2_sf_buffer.get_data_buffer<uint32_t>(0);
     auto* l2_group_ready = l1_done_cnt + max_groups_cap;
     auto* epoch_scratch  = l2_group_ready + max_groups_cap;
+    auto* l1_split_cnt   = epoch_scratch + 16u;
+    auto* l1_split_ready = l1_split_cnt + kMaxSplitL1Tiles;
+    auto* l1_split_buf   = slices.l2_output_buffer.get_data_buffer<float>(0);
 
     // =========================================================================
     // Merged Phase 0 + 1 + 2: Local init + Direct P2P Push + Single Fused Barrier
     // =========================================================================
-    // 1. Cooperatively zero l1_done_cnt + l2_group_ready across all CTAs (1 store/thread)
+    // 1. Cooperatively zero l1_done_cnt + l2_group_ready + split-K sync words across all CTAs
     const uint32_t total_zero_words = max_groups_cap * 2u;
     for (uint32_t g = block * blockDim.x + threadIdx.x;
          g < total_zero_words;
          g += num_blocks * blockDim.x) {
         l1_done_cnt[g] = 0u;
+    }
+    if constexpr (rows == 16u && kG1Columns == 512u && Tile::kCTAsPerCU <= 2u) {
+        // Clear split-K counters every launch. Gating below (total_l1 <= eff_splitk_cap)
+        // disables the split-K path entirely when the launch exceeds the cap, so stale
+        // counters can never be observed by a role0/role1 consumer. The zeroing stores are
+        // completed and fenced (phase_sync_push_done) before any Stage A CTA reads them.
+        constexpr uint32_t kSplitSyncWords = 2u * kMaxSplitL1Tiles;
+        for (uint32_t s = block * blockDim.x + threadIdx.x;
+             s < kSplitSyncWords;
+             s += num_blocks * blockDim.x) {
+            l1_split_cnt[s] = 0u;
+        }
     }
     if (block == 0 && threadIdx.x == 0) {
         *l1_ticket_ptr = num_blocks;
@@ -511,6 +527,19 @@ void wfp4a8_decode(
         const uint32_t total_l1 = total_groups * kL1ColTiles;
         const uint32_t total_l2 = total_groups * kL2ColTiles;
 
+        // Post-Push Dynamic L1 Split-K=2 gate (BM == 16, L1BN == 512, c<=2 only; zero D2H, 100% HIP Graph safe).
+        // split_k_threshold: <0 disables; 0 uses default auto threshold (144); >0 uses explicit cap.
+        constexpr bool kTileSupportsSplitK = (rows == 16u && kG1Columns == 512u && Tile::kCTAsPerCU <= 2u);
+        const uint32_t eff_splitk_cap = (split_k_threshold < 0)
+            ? 0u
+            : ((split_k_threshold > 0)
+                   ? hcu::constexpr_min(static_cast<uint32_t>(split_k_threshold), kMaxSplitL1Tiles)
+                   : 144u);
+        const bool use_l1_splitk = kTileSupportsSplitK && (total_l1 > 0u) && (total_l1 <= eff_splitk_cap);
+        const uint32_t total_l1_tasks = use_l1_splitk ? (total_l1 * 2u) : total_l1;
+        constexpr int kL1Stages = static_cast<int>(hidden / kStepK);
+        constexpr int kL1HalfStages = kL1Stages / 2;
+
         // Stage A: Dynamic L1 GEMM + in-place quantization by last col tile of each group.
         bool first_l1 = true;
         while (true) {
@@ -524,12 +553,19 @@ void wfp4a8_decode(
                 __syncthreads();
                 index = s_l1_ticket;
             }
-            if (index >= total_l1) break;
+            if (index >= total_l1_tasks) break;
 
+            const uint32_t base_idx = use_l1_splitk ? (index >> 1) : index;
+            const uint32_t k_part   = use_l1_splitk ? (index & 1u) : 0u;
             const auto gemm_tile = phase_gemm_tile_group_major<rows, kG1Columns, 2 * intermediate>(
-                index, experts_per_rank, push.max_recv_per_expert,
+                base_idx, experts_per_rank, push.max_recv_per_expert,
                 exp_count, exp_pool_start, exp_group_start, slot0_groups);
-            wfp4a8_decode_tile<rows, 2 * intermediate, hidden, kG1Columns, true, Waves, 1, kQuantGroup>(
+            const int st_begin = use_l1_splitk ? (k_part ? kL1HalfStages : 0) : 0;
+            const int st_end   = use_l1_splitk ? (k_part ? kL1Stages : kL1HalfStages) : kL1Stages;
+            float* tile_split_buf = use_l1_splitk
+                ? (l1_split_buf + static_cast<uint64_t>(base_idx) * kSplitL1TileFloats)
+                : nullptr;
+            const bool epilogue_done = wfp4a8_decode_tile<rows, 2 * intermediate, hidden, kG1Columns, true, Waves, 1, kQuantGroup>(
                 reinterpret_cast<const char*>(push.l1_token_base + static_cast<uint64_t>(gemm_tile.push_row) * hidden),
                 push.l1_sf_base + gemm_tile.push_row,
                 l1_weights + static_cast<uint64_t>(gemm_tile.expert) * kL1ExpertBytes,
@@ -542,16 +578,23 @@ void wfp4a8_decode(
                 nullptr,
                 nullptr,
                 activation_clamp,
-                fast_math);
-            __syncthreads();
-            __threadfence();
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                const uint32_t prev = __hip_atomic_fetch_add(
-                    l1_done_cnt + gemm_tile.group_id, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-                if (prev + 1u == kL1ColTiles) {
-                    __hip_atomic_store(
-                        l2_group_ready + gemm_tile.group_id, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                fast_math,
+                st_begin,
+                st_end,
+                tile_split_buf,
+                use_l1_splitk ? (l1_split_cnt + base_idx) : nullptr,
+                use_l1_splitk ? (l1_split_ready + base_idx) : nullptr);
+            if (epilogue_done) {
+                __syncthreads();
+                __threadfence();
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    const uint32_t prev = __hip_atomic_fetch_add(
+                        l1_done_cnt + gemm_tile.group_id, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    if (prev + 1u == kL1ColTiles) {
+                        __hip_atomic_store(
+                            l2_group_ready + gemm_tile.group_id, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
                 }
             }
             __syncthreads();

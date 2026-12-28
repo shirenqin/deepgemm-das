@@ -113,6 +113,7 @@ struct Wfp4a8DecodeWrapper {
         }
         if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
             if (wfp->overlap_threshold != 0 || wfp->pull_blocks != 0) return false;
+            if (wfp->split_k_threshold < -1) return false;
         }
         return rt.num_dispatch_ctas == 0;
     }
@@ -125,6 +126,10 @@ struct Wfp4a8DecodeWrapper {
         const int grid_blocks = (rt.grid_size > 0)
             ? rt.grid_size
             : num_cus * static_cast<int>(Tile::kCTAsPerCU);
+        int split_k_thresh = 0;
+        if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
+            split_k_thresh = wfp->split_k_threshold;
+        }
         launch_with_residency_check(
             kernel_ptr(),
             grid_blocks,
@@ -146,7 +151,8 @@ struct Wfp4a8DecodeWrapper {
             args.num_tokens,
             args.num_max_tokens_per_rank,
             args.activation_clamp,
-            args.fast_math);
+            args.fast_math,
+            split_k_thresh);
     }
 };
 
