@@ -234,16 +234,26 @@ __device__ __forceinline__ void push_token_to_peer(
     const uint64_t slot = static_cast<uint64_t>(local_expert) * push.max_recv_per_expert + ordinal;
     uint8_t* dst_tok_row = push.l1_token_base + dst_peer_delta + slot * Hidden;
     // All senders use K8 permutation. Peers may independently select different BM.
+    // P1.1: merge the two 8B stores into one aligned 16B nontemporal store per vector.
+    // Original 64B block (8B slots across lanes 4g..4g+3):
+    //   [l0.lo l1.lo l2.lo l3.lo l0.hi l1.hi l2.hi l3.hi]
+    // Adjacent lanes (lane^1) swap halves via shuffle so each lane stores one 16B chunk:
+    //   lane 4g+0 -> {l0.lo,l1.lo} (+0), 4g+1 -> {l0.hi,l1.hi} (+32),
+    //   lane 4g+2 -> {l2.lo,l3.lo} (+16), 4g+3 -> {l2.hi,l3.hi} (+48).
     {
-        using Pair2 = int32_t __attribute__((vector_size(8)));
-        auto* output_p = reinterpret_cast<Pair2*>(dst_tok_row);
+        const uint32_t odd = lane & 1u;
+        const uint32_t chunk16 = ((lane & 1u) << 1) | ((lane >> 1) & 1u);
+        uint8_t* out_base = dst_tok_row + static_cast<uint64_t>(lane >> 2) * 64u + chunk16 * 16u;
         #pragma unroll
         for (uint32_t i = 0; i < Hidden / (16 * hcu::kWarpSize); ++i) {
-            const uint32_t j = lane + i * hcu::kWarpSize;
-            const uint32_t dst = (j >> 2) * 8u + (j & 3u);
             const auto v = values[i];
-            __builtin_nontemporal_store(Pair2{v[0], v[1]}, output_p + dst);
-            __builtin_nontemporal_store(Pair2{v[2], v[3]}, output_p + dst + 4u);
+            const int32_t send0 = odd ? v[0] : v[2];
+            const int32_t send1 = odd ? v[1] : v[3];
+            const int32_t r0 = __shfl_xor(send0, 1, hcu::kWarpSize);
+            const int32_t r1 = __shfl_xor(send1, 1, hcu::kWarpSize);
+            const PushVec4 out = odd ? PushVec4{r0, r1, v[2], v[3]}
+                                     : PushVec4{v[0], v[1], r0, r1};
+            __builtin_nontemporal_store(out, reinterpret_cast<PushVec4*>(out_base + i * 1024u));
         }
     }
     if (lane == 0) {
@@ -439,20 +449,28 @@ void wfp4a8_decode(
     asm volatile("buffer_wbinvl1_vol" ::: "memory");
 
     __shared__ uint32_t s_barrier_epoch;
+    // P1.3: read the peer-pushed per-expert counts once in wave 0 and broadcast through LDS
+    // instead of issuing (Waves x 64) system-scope atomic loads across all warps.
+    __shared__ uint32_t s_exp_count[2][hcu::kWarpSize];
+    if (wave == 0u) {
+        s_exp_count[0][lane] = lane < experts_per_rank
+                                   ? __hip_atomic_load(push.exp_recv_count + lane,
+                                                       __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)
+                                   : 0u;
+        if (two_slot) {
+            s_exp_count[1][lane] = (64u + lane) < experts_per_rank
+                                       ? __hip_atomic_load(push.exp_recv_count + 64u + lane,
+                                                           __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)
+                                       : 0u;
+        }
+    }
     if (threadIdx.x == 0) s_barrier_epoch = *epoch_scratch;
     __syncthreads();
 
-    // Load per-expert received counts directly from local IPC push counters (1 or 2 warp64 slots).
     uint32_t exp_count[2]{0, 0};
-    exp_count[0] = lane < experts_per_rank
-                       ? __hip_atomic_load(push.exp_recv_count + lane,
-                                           __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)
-                       : 0u;
+    exp_count[0] = s_exp_count[0][lane];
     if (two_slot) {
-        exp_count[1] = (64u + lane) < experts_per_rank
-                           ? __hip_atomic_load(push.exp_recv_count + 64u + lane,
-                                               __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)
-                           : 0u;
+        exp_count[1] = s_exp_count[1][lane];
     }
 
     uint32_t exp_groups[2]{0, 0};
@@ -463,10 +481,10 @@ void wfp4a8_decode(
     exp_pool_start[0] = p_inc0 - exp_count[0];
     const uint32_t g_inc0 = phase_inclusive_sum(exp_groups[0]);
     exp_group_start[0] = g_inc0 - exp_groups[0];
+    const uint32_t p_total0 = __shfl(p_inc0, hcu::kWarpSize - 1, hcu::kWarpSize);
     const uint32_t slot0_groups = __shfl(g_inc0, hcu::kWarpSize - 1, hcu::kWarpSize);
     uint32_t total_groups = slot0_groups;
     if (two_slot) {
-        const uint32_t p_total0 = __shfl(p_inc0, hcu::kWarpSize - 1, hcu::kWarpSize);
         exp_groups[1] = hcu::ceil_div_u32(exp_count[1], rows);
         const uint32_t p_inc1 = phase_inclusive_sum(exp_count[1]);
         exp_pool_start[1] = p_total0 + p_inc1 - exp_count[1];
