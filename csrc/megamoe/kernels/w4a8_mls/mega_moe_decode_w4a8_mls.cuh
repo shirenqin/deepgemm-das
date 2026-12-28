@@ -1912,7 +1912,7 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             if (tid == 0) {
                 while (__hip_atomic_load(&loc->hf_words[HF_PULL_READY],
                                          __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < uint32_t(ep)) {
-                    __builtin_amdgcn_s_sleep(4);
+                    __builtin_amdgcn_s_sleep(1);
                 }
             }
             __syncthreads();

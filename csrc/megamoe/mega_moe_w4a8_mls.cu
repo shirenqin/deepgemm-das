@@ -378,7 +378,7 @@ static void w4a8_mls_prepare_and_preprocess(
         const int decode_mode = mls_env_int("DG_W4A8_MLS_DECODE", -1);
         const int bf16_ovr    = mls_env_int("DG_W4A8_MLS_DECODE_BF16", -1);
         const bool fuse_prep  = (mls_env_int("DG_W4A8_MLS_FUSE_PREP", 1) != 0);
-        const int fuse_prep_tmax = mls_env_int("DG_W4A8_MLS_FUSE_PREP_TMAX", 32);
+        const int fuse_prep_tmax = mls_env_int("DG_W4A8_MLS_FUSE_PREP_TMAX", 64);
         bool use_bf16 = false, use_decode = false;
         mls_decode_selection(decode_mode, bf16_ovr, t_max, num_tokens, num_topk,
                              static_cast<int>(epr), use_bf16, use_decode);
