@@ -57,7 +57,7 @@ __device__ __forceinline__ void wait_global() {
 
 __device__ __forceinline__ void tile_barrier() {
     __builtin_amdgcn_sched_barrier(0);
-    asm volatile("s_barrier" ::: "memory");
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
 }
 
