@@ -81,6 +81,12 @@ struct UncachedIpcOffsets {
     uint64_t off_in_i8;         // int8_t[T_max * H]
     uint64_t off_in_topk_idx;   // int64_t[T_max * topk]
     uint64_t off_in_topk_w;     // float[T_max * topk]
+    // Optional Direct Peer Push inbox (non-zero when t_max <= 256):
+    //   Eliminates local IPC staging, CTA0 histogram/prefix/barrier-0, and P2P pull.
+    uint32_t push_max_recv;     // worst-case rows per local expert = num_ranks * t_max
+    uint64_t off_push_cnt;      // uint32_t[epr]
+    uint64_t off_push_meta;     // uint4[epr * push_max_recv] (sf, rsum, weight, meta_u32)
+    uint64_t off_push_data;     // int8_t[epr * push_max_recv * hidden]
     uint64_t total_bytes;
 
     __host__ __device__ static inline UncachedIpcOffsets compute(
@@ -107,6 +113,16 @@ struct UncachedIpcOffsets {
         cur = align256_u64(cur + uint64_t(t_max) * topk * sizeof(int64_t));
         o.off_in_topk_w = cur;
         cur = align256_u64(cur + uint64_t(t_max) * topk * sizeof(float));
+        o.push_max_recv = (t_max <= 256u) ? (num_ranks * t_max) : 0u;
+        if (o.push_max_recv > 0u) {
+            const uint64_t push_rows = uint64_t(epr) * uint64_t(o.push_max_recv);
+            o.off_push_cnt = cur;
+            cur = align256_u64(cur + uint64_t(epr) * sizeof(uint32_t));
+            o.off_push_meta = cur;
+            cur = align256_u64(cur + push_rows * sizeof(uint4));
+            o.off_push_data = cur;
+            cur = align256_u64(cur + push_rows * uint64_t(hidden) * sizeof(int8_t));
+        }
         o.total_bytes = cur;
         return o;
     }

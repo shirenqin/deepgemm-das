@@ -25,6 +25,7 @@
 #include "kernels/w4a8_mls/mega_moe_preprocess_w4a8_mls.cuh"
 #include "kernels/w4a8_mls/mega_moe_kernel_w4a8_mls.cuh"
 #include "kernels/w4a8_mls/mega_moe_decode_w4a8_mls.cuh"
+#include "kernels/w4a8_mls/decode_push.cuh"
 
 namespace deep_gemm::mega::w4a8_mls {
 
@@ -169,6 +170,14 @@ static pybind11::dict w4a8_mls_init_local_work(
     hdr.peers_mb          = reinterpret_cast<HangFixMailbox* const*>(peers_mb_ptrs.data_ptr());
     hdr.my_mb             = reinterpret_cast<HangFixMailbox*>(my_mb_ptr);
     mls_hip_check(hipMemcpy(base, &hdr, sizeof(hdr), hipMemcpyHostToDevice));
+    {
+        const auto u_off = UncachedIpcOffsets::compute(num_ranks, epr, t_max, num_topk, hidden);
+        if (u_off.push_max_recv > 0u) {
+            const size_t cnt_bytes = size_t(epr) * sizeof(uint32_t);
+            mls_hip_check(hipMemset(reinterpret_cast<uint8_t*>(slot0_my_u_ptr) + u_off.off_push_cnt, 0, cnt_bytes));
+            mls_hip_check(hipMemset(reinterpret_cast<uint8_t*>(slot1_my_u_ptr) + u_off.off_push_cnt, 0, cnt_bytes));
+        }
+    }
 
     auto dev = local_buf.device();
     auto i8_opts = torch::TensorOptions().dtype(torch::kInt8).device(dev);
@@ -606,8 +615,24 @@ static void w4a8_mls_launch(
                 mls_hip_check(hipGetLastError());
             };
             if (use_bf16) {
-                if (fast_math) launch_dec4w(w4a8_mls_decode_4w_kernel<true, true>);
-                else           launch_dec4w(w4a8_mls_decode_4w_kernel<true, false>);
+                const bool can_push = (P.prep_inline != 0) &&
+                                      (u_off.push_max_recv > 0u) &&
+                                      (hidden <= 8192) &&
+                                      ((hidden % 1024) == 0) &&
+                                      (mls_env_int("DG_W4A8_MLS_PUSH", 1) != 0);
+                if (can_push) {
+                    const bool use_k128 = (mls_env_int("DG_W4A8_MLS_K128", 1) != 0);
+                    if (use_k128) {
+                        if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  true>);
+                        else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, true>);
+                    } else {
+                        if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  false>);
+                        else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, false>);
+                    }
+                } else {
+                    if (fast_math) launch_dec4w(w4a8_mls_decode_4w_kernel<true, true>);
+                    else           launch_dec4w(w4a8_mls_decode_4w_kernel<true, false>);
+                }
             } else {
                 if (fast_math) launch_dec4w(w4a8_mls_decode_4w_kernel<false, true>);
                 else           launch_dec4w(w4a8_mls_decode_4w_kernel<false, false>);
@@ -721,6 +746,10 @@ static pybind11::dict w4a8_mls_query_occupancy() {
     q("decode_1w_fm0",        w4a8_mls_decode_1w_kernel<false>, 64);
     q("decode_4w_bf16_fm1",   w4a8_mls_decode_4w_kernel<true,  true>,  256);
     q("decode_4w_bf16_fm0",   w4a8_mls_decode_4w_kernel<true,  false>, 256);
+    q("decode_4w_push_fm1",      w4a8_mls_decode_4w_push_kernel<true,  false>, 256);
+    q("decode_4w_push_fm0",      w4a8_mls_decode_4w_push_kernel<false, false>, 256);
+    q("decode_4w_push_k128_fm1", w4a8_mls_decode_4w_push_kernel<true,  true>,  256);
+    q("decode_4w_push_k128_fm0", w4a8_mls_decode_4w_push_kernel<false, true>,  256);
     q("decode_4w_i8_fm1",     w4a8_mls_decode_4w_kernel<false, true>,  256);
     q("decode_4w_i8_fm0",     w4a8_mls_decode_4w_kernel<false, false>, 256);
     return d;
