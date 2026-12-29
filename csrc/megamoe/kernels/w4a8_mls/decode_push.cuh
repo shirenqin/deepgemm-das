@@ -284,12 +284,9 @@ __device__ __forceinline__ void push_quant_and_send_one_row(
     // 5. All 4 waves push topk destinations in parallel (ring-staggered by rank & 3)!
     const uint32_t push_max = u_off.push_max_recv;
     const uint32_t lane_off = uint32_t(lane_id) * 16u;
-    #pragma unroll
-    for (int ki = 0; ki < 4; ++ki) {
-        const int k = wk0 + ki * 4;
-        if (k >= topk) break;
+    auto push_one = [&](int k, uint32_t loc_ord) {
         const int expert = sm_topk_e[k];
-        if (expert < 0) continue;
+        if (expert < 0) return;
         const int dst_r = int(div_epr.div(uint32_t(expert)));
         const int local_e = expert - dst_r * epr;
         uint8_t* dst_base = peers_u[dst_r];
@@ -300,14 +297,14 @@ __device__ __forceinline__ void push_quant_and_send_one_row(
                 while ((base = __hip_atomic_load(agg_base + expert, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) == 0xffffffffu) {
                     __builtin_amdgcn_s_sleep(1);
                 }
-                ordinal = base + local_ord[ki];
+                ordinal = base + loc_ord;
             } else {
                 uint32_t* cnt_p = reinterpret_cast<uint32_t*>(dst_base + u_off.off_push_cnt) + local_e;
                 ordinal = __hip_atomic_fetch_add(cnt_p, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             }
         }
         ordinal = __builtin_hcu_readfirstlane(ordinal);
-        if (ordinal >= push_max) continue;
+        if (ordinal >= push_max) return;
 
         const uint64_t dst_row = uint64_t(local_e) * uint64_t(push_max) + uint64_t(ordinal);
         if (lane_id == 0) {
@@ -326,6 +323,18 @@ __device__ __forceinline__ void push_quant_and_send_one_row(
                 asm volatile("global_store_dwordx4 %0, %1, off glc slc\n"
                              :: "v"(addr), "v"(part[c]) : "memory");
             }
+        }
+    };
+    if constexpr (kUseAgg) {
+        #pragma unroll
+        for (int ki = 0; ki < 4; ++ki) {
+            const int k = wk0 + ki * 4;
+            if (k >= topk) break;
+            push_one(k, local_ord[ki]);
+        }
+    } else {
+        for (int k = wk0; k < topk; k += 4) {
+            push_one(k, 0u);
         }
     }
     __syncthreads();
