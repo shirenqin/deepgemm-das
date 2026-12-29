@@ -26,6 +26,7 @@
 #include "kernels/w4a8_mls/mega_moe_kernel_w4a8_mls.cuh"
 #include "kernels/w4a8_mls/mega_moe_decode_w4a8_mls.cuh"
 #include "kernels/w4a8_mls/decode_push.cuh"
+#include "kernels/w4a8_mls/decode_push_t1.cuh"
 
 namespace deep_gemm::mega::w4a8_mls {
 
@@ -622,7 +623,13 @@ static void w4a8_mls_launch(
                                       (mls_env_int("DG_W4A8_MLS_PUSH", 1) != 0);
                 if (can_push) {
                     const bool use_k128 = (mls_env_int("DG_W4A8_MLS_K128", 1) != 0);
-                    if (use_k128) {
+                    const bool can_t1_sk = use_k128 && (T >= 1) && (T <= 2) &&
+                                           (num_ranks * T <= 16) && ((hidden & 511) == 0) &&
+                                           (mls_env_int("DG_W4A8_MLS_T1_SPLITK", 1) != 0);
+                    if (can_t1_sk) {
+                        if (fast_math) launch_dec4w(w4a8_mls_decode_t1_splitk_kernel<true>);
+                        else           launch_dec4w(w4a8_mls_decode_t1_splitk_kernel<false>);
+                    } else if (use_k128) {
                         if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  true>);
                         else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, true>);
                     } else {
@@ -750,6 +757,8 @@ static pybind11::dict w4a8_mls_query_occupancy() {
     q("decode_4w_push_fm0",      w4a8_mls_decode_4w_push_kernel<false, false>, 256);
     q("decode_4w_push_k128_fm1", w4a8_mls_decode_4w_push_kernel<true,  true>,  256);
     q("decode_4w_push_k128_fm0", w4a8_mls_decode_4w_push_kernel<false, true>,  256);
+    q("decode_t1_splitk_fm1",    w4a8_mls_decode_t1_splitk_kernel<true>,       256);
+    q("decode_t1_splitk_fm0",    w4a8_mls_decode_t1_splitk_kernel<false>,      256);
     q("decode_4w_i8_fm1",     w4a8_mls_decode_4w_kernel<false, true>,  256);
     q("decode_4w_i8_fm0",     w4a8_mls_decode_4w_kernel<false, false>, 256);
     return d;
