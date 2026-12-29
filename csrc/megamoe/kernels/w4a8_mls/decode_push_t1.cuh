@@ -158,26 +158,26 @@ __global__ void w4a8_mls_decode_t1_splitk_kernel(const MlsFusedParams P)
                     P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
                     int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
                     smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                    nullptr, 0u, n_pushers, sm_idx, uint32_t(ep_cur),
                     tid, warp_id, lane_id);
                 else push_quant_and_send_one_row<true, false, false>(
                     P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
                     int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
                     smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                    nullptr, 0u, n_pushers, sm_idx, uint32_t(ep_cur),
                     tid, warp_id, lane_id);
             } else {
                 if (wbf) push_quant_and_send_one_row<false, true, false>(
                     P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
                     int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
                     smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                    nullptr, 0u, n_pushers, sm_idx, uint32_t(ep_cur),
                     tid, warp_id, lane_id);
                 else push_quant_and_send_one_row<false, false, false>(
                     P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
                     int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
                     smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                    nullptr, 0u, n_pushers, sm_idx, uint32_t(ep_cur),
                     tid, warp_id, lane_id);
             }
             ++rows_pushed;

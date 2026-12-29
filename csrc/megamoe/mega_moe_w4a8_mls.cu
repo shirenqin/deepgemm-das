@@ -625,16 +625,24 @@ static void w4a8_mls_launch(
                     const bool use_k128 = (mls_env_int("DG_W4A8_MLS_K128", 1) != 0);
                     const bool can_t1_sk = use_k128 && (T >= 1) && (T <= 2) &&
                                            (num_ranks * T <= 16) && ((hidden & 511) == 0) &&
+                                           (P.IH <= hidden) &&
                                            (mls_env_int("DG_W4A8_MLS_T1_SPLITK", 1) != 0);
+                    const int eff_grid = (dec_grid_ovr > 0) ? dec_grid_ovr : (4 * num_cu);
+                    const bool can_agg = use_k128 && (T >= 16) && (T <= eff_grid) &&
+                                         (P.topk <= 16) && ((num_ranks * P.epr) <= 4096) &&
+                                         (mls_env_int("DG_W4A8_MLS_RAGG", 1) != 0);
                     if (can_t1_sk) {
                         if (fast_math) launch_dec4w(w4a8_mls_decode_t1_splitk_kernel<true>);
                         else           launch_dec4w(w4a8_mls_decode_t1_splitk_kernel<false>);
+                    } else if (use_k128 && can_agg) {
+                        if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  true,  true>);
+                        else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, true,  true>);
                     } else if (use_k128) {
-                        if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  true>);
-                        else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, true>);
+                        if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  true,  false>);
+                        else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, true,  false>);
                     } else {
-                        if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  false>);
-                        else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, false>);
+                        if (fast_math) launch_dec4w(w4a8_mls_decode_4w_push_kernel<true,  false, false>);
+                        else           launch_dec4w(w4a8_mls_decode_4w_push_kernel<false, false, false>);
                     }
                 } else {
                     if (fast_math) launch_dec4w(w4a8_mls_decode_4w_kernel<true, true>);
@@ -753,10 +761,12 @@ static pybind11::dict w4a8_mls_query_occupancy() {
     q("decode_1w_fm0",        w4a8_mls_decode_1w_kernel<false>, 64);
     q("decode_4w_bf16_fm1",   w4a8_mls_decode_4w_kernel<true,  true>,  256);
     q("decode_4w_bf16_fm0",   w4a8_mls_decode_4w_kernel<true,  false>, 256);
-    q("decode_4w_push_fm1",      w4a8_mls_decode_4w_push_kernel<true,  false>, 256);
-    q("decode_4w_push_fm0",      w4a8_mls_decode_4w_push_kernel<false, false>, 256);
-    q("decode_4w_push_k128_fm1", w4a8_mls_decode_4w_push_kernel<true,  true>,  256);
-    q("decode_4w_push_k128_fm0", w4a8_mls_decode_4w_push_kernel<false, true>,  256);
+    q("decode_4w_push_fm1",      w4a8_mls_decode_4w_push_kernel<true,  false, false>, 256);
+    q("decode_4w_push_fm0",      w4a8_mls_decode_4w_push_kernel<false, false, false>, 256);
+    q("decode_4w_push_k128_fm1", w4a8_mls_decode_4w_push_kernel<true,  true,  false>, 256);
+    q("decode_4w_push_k128_fm0", w4a8_mls_decode_4w_push_kernel<false, true,  false>, 256);
+    q("decode_4w_push_agg_fm1",  w4a8_mls_decode_4w_push_kernel<true,  true,  true>,  256);
+    q("decode_4w_push_agg_fm0",  w4a8_mls_decode_4w_push_kernel<false, true,  true>,  256);
     q("decode_t1_splitk_fm1",    w4a8_mls_decode_t1_splitk_kernel<true>,       256);
     q("decode_t1_splitk_fm0",    w4a8_mls_decode_t1_splitk_kernel<false>,      256);
     q("decode_4w_i8_fm1",     w4a8_mls_decode_4w_kernel<false, true>,  256);
