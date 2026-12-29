@@ -112,7 +112,7 @@ __device__ __forceinline__ void decode_l2_epilogue_bf16_p2p_push(
 
 // Quantize one BF16 row into smem_a (int8_t[H]) and immediately push via all 4 waves in parallel.
 // Single HBM read of x_bf16 when H <= 8192 (4 passes * 2048 elems max = 8192).
-template <bool TopkIdxI64, bool TopkWeightsBf16>
+template <bool TopkIdxI64, bool TopkWeightsBf16, bool kUseAgg>
 __device__ __forceinline__ void push_quant_and_send_one_row(
     const uint16_t* __restrict__ prep_x,
     const void* __restrict__ prep_ti,
@@ -134,6 +134,13 @@ __device__ __forceinline__ void push_quant_and_send_one_row(
     int32_t& sm_rsum,
     int32_t (&sm_topk_e)[kMaxTopk],
     uint32_t (&sm_topk_w)[kMaxTopk],
+    uint32_t* __restrict__ agg_cnt,
+    uint32_t* __restrict__ agg_base,
+    uint32_t* __restrict__ agg_done,
+    uint32_t* __restrict__ agg_ready,
+    uint32_t n_pushers,
+    uint32_t sm_idx,
+    uint32_t ep_cur,
     int tid,
     int warp_id,
     int lane_id)
@@ -180,7 +187,56 @@ __device__ __forceinline__ void push_quant_and_send_one_row(
         float amax = fmaxf(fmaxf(sm_wmax[0], sm_wmax[1]), fmaxf(sm_wmax[2], sm_wmax[3]));
         sm_rscale = fmaxf(amax, 1.0e-4f) * (1.0f / 127.0f);
     }
-    __syncthreads();
+
+    // Rank-Aggregated Local Atomic + Reserve: count locally in L2 right after sm_topk_e is synced,
+    // then immediately run agg_done barrier & issue 1 remote atomicAdd_system per (rank, expert)
+    // so remote reservations overlap with local BF16 quantization (Steps 3-4)!
+    const int wk0 = (warp_id + (rank & 3)) & 3;
+    uint32_t local_ord[4] = {0u, 0u, 0u, 0u};
+    if constexpr (kUseAgg) {
+        if (lane_id == 0) {
+            #pragma unroll
+            for (int ki = 0; ki < 4; ++ki) {
+                const int k = wk0 + ki * 4;
+                if (k < topk) {
+                    const int e = sm_topk_e[k];
+                    if (e >= 0) {
+                        local_ord[ki] = __hip_atomic_fetch_add(agg_cnt + e, 1u,
+                                                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t prev = __hip_atomic_fetch_add(agg_done, 1u,
+                                                         __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            if (prev == (n_pushers - 1u)) {
+                __hip_atomic_store(agg_ready, ep_cur, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                while (__hip_atomic_load(agg_ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < ep_cur) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t e_tot = uint32_t(active_etot);
+        const uint32_t gtid = sm_idx * 256u + uint32_t(tid);
+        const uint32_t gstr = n_pushers * 256u;
+        for (uint32_t e = gtid; e < e_tot; e += gstr) {
+            const uint32_t c = agg_cnt[e];
+            if (c > 0u) {
+                const uint32_t dst_r = div_epr.div(e);
+                const uint32_t loc_e = e - dst_r * uint32_t(epr);
+                uint32_t* cnt_p = reinterpret_cast<uint32_t*>(peers_u[dst_r] + u_off.off_push_cnt) + loc_e;
+                const uint32_t base = __hip_atomic_fetch_add(cnt_p, c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(agg_base + e, base, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    } else {
+        __syncthreads();
+    }
 
     const float scale = sm_rscale;
     const float inv_scale = 1.0f / scale;
@@ -225,10 +281,13 @@ __device__ __forceinline__ void push_quant_and_send_one_row(
         }
     }
 
-    // 5. All 4 waves push topk destinations in parallel!
+    // 5. All 4 waves push topk destinations in parallel (ring-staggered by rank & 3)!
     const uint32_t push_max = u_off.push_max_recv;
     const uint32_t lane_off = uint32_t(lane_id) * 16u;
-    for (int k = warp_id; k < topk; k += 4) {
+    #pragma unroll
+    for (int ki = 0; ki < 4; ++ki) {
+        const int k = wk0 + ki * 4;
+        if (k >= topk) break;
         const int expert = sm_topk_e[k];
         if (expert < 0) continue;
         const int dst_r = int(div_epr.div(uint32_t(expert)));
@@ -236,8 +295,16 @@ __device__ __forceinline__ void push_quant_and_send_one_row(
         uint8_t* dst_base = peers_u[dst_r];
         uint32_t ordinal = 0u;
         if (lane_id == 0) {
-            uint32_t* cnt_p = reinterpret_cast<uint32_t*>(dst_base + u_off.off_push_cnt) + local_e;
-            ordinal = __hip_atomic_fetch_add(cnt_p, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            if constexpr (kUseAgg) {
+                uint32_t base;
+                while ((base = __hip_atomic_load(agg_base + expert, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) == 0xffffffffu) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+                ordinal = base + local_ord[ki];
+            } else {
+                uint32_t* cnt_p = reinterpret_cast<uint32_t*>(dst_base + u_off.off_push_cnt) + local_e;
+                ordinal = __hip_atomic_fetch_add(cnt_p, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
         }
         ordinal = __builtin_hcu_readfirstlane(ordinal);
         if (ordinal >= push_max) continue;
@@ -315,6 +382,14 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
     // Phase 0: ONLY sm_idx==0 polls peers_mb[0..num_ranks-1]->retired_epoch (8 PCIe reads total,
     // NEVER 288*8=2304!). Then publishes L2-cached HF_P1_READY=ep_cur for pushing CTAs.
     // Only n_pushers CTAs participate in HF_P0_DONE (eliminates 288-way atomic contention at small T!).
+    const uint32_t e_tot = uint32_t(P.num_ranks * P.epr);
+    const uint32_t e_tot_pad = (e_tot + 63u) & ~63u;
+    const bool use_agg = (P.T >= 16) && (uint32_t(P.T) <= uint32_t(nblks)) && (P.topk <= 16) && (e_tot <= 4096u);
+    uint32_t* const agg_cnt   = reinterpret_cast<uint32_t*>(ws_base);
+    uint32_t* const agg_base  = agg_cnt + e_tot_pad;
+    uint32_t* const agg_done  = agg_base + e_tot_pad;
+    uint32_t* const agg_ready = agg_done + 16u;
+
     const uint32_t n_pushers = (P.T > 0) ? min(uint32_t(P.T), uint32_t(nblks)) : 1u;
     const bool will_push = (sm_idx < uint32_t(P.T));
     const bool is_pusher_slot = (sm_idx < n_pushers);
@@ -324,6 +399,16 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
             while (__hip_atomic_load(&loc_g->peers_mb[tid]->retired_epoch,
                                      __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < need) {
                 __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        if (use_agg) {
+            for (uint32_t e = uint32_t(tid); e < e_tot; e += 256u) {
+                agg_cnt[e]  = 0u;
+                agg_base[e] = 0xffffffffu;
+            }
+            if (tid == 0) {
+                *agg_done  = 0u;
+                *agg_ready = 0u;
             }
         }
         __syncthreads();
@@ -339,7 +424,7 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
         }
     }
 
-    // Phase 1: Fused BF16 pre-quant + direct 4-wave Peer Push (zero prep_arrive atomic!)
+    // Phase 1: Fused BF16 pre-quant + Rank-Aggregated 4-wave Peer Push (zero prep_arrive atomic!)
     uint32_t rows_pushed = 0u;
     if (will_push) {
         if (sm_idx != 0u) {
@@ -358,30 +443,68 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
         const FastDivU32 div_epr = FastDivU32::make(uint32_t(P.epr));
         float* my_topk_w = reinterpret_cast<float*>(my_u + P.u_off.off_in_topk_w);
 
-        for (uint32_t row = sm_idx; row < uint32_t(Tq); row += uint32_t(nblks)) {
-            if (i64) {
-                if (wbf) push_quant_and_send_one_row<true, true>(
-                    P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
-                    int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
-                    smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    tid, warp_id, lane_id);
-                else push_quant_and_send_one_row<true, false>(
-                    P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
-                    int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
-                    smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    tid, warp_id, lane_id);
+        auto dispatch_row = [&](int row_i) {
+            if (use_agg) {
+                if (i64) {
+                    if (wbf) push_quant_and_send_one_row<true, true, true>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        agg_cnt, agg_base, agg_done, agg_ready, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                    else push_quant_and_send_one_row<true, false, true>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        agg_cnt, agg_base, agg_done, agg_ready, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                } else {
+                    if (wbf) push_quant_and_send_one_row<false, true, true>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        agg_cnt, agg_base, agg_done, agg_ready, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                    else push_quant_and_send_one_row<false, false, true>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        agg_cnt, agg_base, agg_done, agg_ready, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                }
             } else {
-                if (wbf) push_quant_and_send_one_row<false, true>(
-                    P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
-                    int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
-                    smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    tid, warp_id, lane_id);
-                else push_quant_and_send_one_row<false, false>(
-                    P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
-                    int(row), P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
-                    smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
-                    tid, warp_id, lane_id);
+                if (i64) {
+                    if (wbf) push_quant_and_send_one_row<true, true, false>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                    else push_quant_and_send_one_row<true, false, false>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                } else {
+                    if (wbf) push_quant_and_send_one_row<false, true, false>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                    else push_quant_and_send_one_row<false, false, false>(
+                        P.prep_x, P.prep_topk_idx, P.prep_topk_w, my_topk_w, peers_u, P.u_off,
+                        row_i, P.rank, P.num_ranks, P.epr, P.H, P.topk, div_epr,
+                        smem_a, sm_wmax, sm_wsum, sm_rscale, sm_rsum, sm_topk_e, sm_topk_w,
+                        nullptr, nullptr, nullptr, nullptr, n_pushers, sm_idx, uint32_t(ep_cur),
+                        tid, warp_id, lane_id);
+                }
             }
+        };
+
+        for (uint32_t row = sm_idx; row < uint32_t(Tq); row += uint32_t(nblks)) {
+            dispatch_row(int(row));
             ++rows_pushed;
         }
     }
