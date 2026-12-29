@@ -349,6 +349,7 @@ template <bool kFastMath, bool kUseK128 = false, bool kUseAgg = false>
 __launch_bounds__(256, 4)
 __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
 {
+    static_assert(!kUseAgg || kUseK128, "kUseAgg requires kUseK128 (16384 B LDS)");
     // Share smem_a with Phase 1 control vars (Phase 1 never overlaps with GEMM)
     // so K128 kernel LDS is EXACTLY 16384 B -> 4 CTA/CU (288 CTAs) on gfx938!
     __shared__ __align__(256) char smem_a[kUseK128 ? 16384 : 8192];
@@ -548,11 +549,13 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
         // Full 64-row chunks occupy [0..tot_full-1]; partial tails occupy [tot_full..tot_units-1].
         // Completely eliminates the 15.2 us serial tid==0 w_desc loop (now ~1 us)!
         if (tid < 64) {
+            const bool use_gw = (P.prep_flags & 4) != 0;
             volatile uint32_t* my_cnt = reinterpret_cast<volatile uint32_t*>(my_u + P.u_off.off_push_cnt);
             const uint32_t pmax = P.u_off.push_max_recv;
-            uint32_t run_full = 0u, run_part = 0u, run_row = 0u;
-            // First pass: load counts into register c_arr[0..1], zero my_cnt, accumulate totals
-            uint32_t tot_full = 0u, tot_part = 0u;
+            uint32_t run_hot = 0u, run_sgl = 0u, run_part = 0u, run_row = 0u;
+            // First pass: load counts into c_reg[0..1], zero my_cnt, accumulate hot/single/tail totals
+            // Hot multi-block experts (nf >= 2) are placed FIRST so all CTAs align on shared L2 N-tiles!
+            uint32_t tot_hot = 0u, tot_sgl = 0u, tot_part = 0u;
             uint32_t c_reg[2] = {0u, 0u};
             #pragma unroll
             for (int it = 0; it < 2; ++it) {
@@ -564,17 +567,22 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
                     my_cnt[e] = 0u;
                 }
                 const uint32_t nf = c_reg[it] >> 6;
+                const uint32_t nh = (use_gw && nf >= 2u) ? nf : 0u;
+                const uint32_t ns = (use_gw ? (nf == 1u ? 1u : 0u) : nf);
                 const uint32_t ht = (c_reg[it] & 63u) ? 1u : 0u;
-                uint32_t sf = nf, sp = ht;
+                uint32_t sh = nh, ss = ns, sp = ht;
                 #pragma unroll
                 for (int d = 1; d < 64; d <<= 1) {
-                    const uint32_t pf = __shfl_up(sf, d, 64);
+                    const uint32_t ph = __shfl_up(sh, d, 64);
+                    const uint32_t ps = __shfl_up(ss, d, 64);
                     const uint32_t pp = __shfl_up(sp, d, 64);
-                    if (lane_id >= d) { sf += pf; sp += pp; }
+                    if (lane_id >= d) { sh += ph; ss += ps; sp += pp; }
                 }
-                tot_full += __shfl(sf, 63, 64);
+                tot_hot  += __shfl(sh, 63, 64);
+                tot_sgl  += __shfl(ss, 63, 64);
                 tot_part += __shfl(sp, 63, 64);
             }
+            const uint32_t tot_full = tot_hot + tot_sgl;
             // Second pass: emit w_desc, w_l1_done=0, w_q_done=0 strictly in parallel from VGPRs!
             #pragma unroll
             for (int it = 0; it < 2; ++it) {
@@ -582,27 +590,43 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
                 if (it == 1 && P.epr <= 64) break;
                 const uint32_t c  = c_reg[it];
                 const uint32_t nf = c >> 6;
+                const uint32_t nh = (use_gw && nf >= 2u) ? nf : 0u;
+                const uint32_t ns = (use_gw ? (nf == 1u ? 1u : 0u) : nf);
                 const uint32_t rm = c & 63u;
                 const uint32_t ht = rm ? 1u : 0u;
-                uint32_t sf = nf, sp = ht, sr = c;
+                uint32_t sh = nh, ss = ns, sp = ht, sr = c;
                 #pragma unroll
                 for (int d = 1; d < 64; d <<= 1) {
-                    const uint32_t pf = __shfl_up(sf, d, 64);
+                    const uint32_t ph = __shfl_up(sh, d, 64);
+                    const uint32_t ps = __shfl_up(ss, d, 64);
                     const uint32_t pp = __shfl_up(sp, d, 64);
                     const uint32_t pr = __shfl_up(sr, d, 64);
-                    if (lane_id >= d) { sf += pf; sp += pp; sr += pr; }
+                    if (lane_id >= d) { sh += ph; ss += ps; sp += pp; sr += pr; }
                 }
-                const uint32_t exc_f = run_full + sf - nf;
+                const uint32_t exc_h = run_hot  + sh - nh;
+                const uint32_t exc_s = run_sgl  + ss - ns;
                 const uint32_t exc_p = run_part + sp - ht;
                 const uint32_t exc_r = run_row  + sr - c;
-                run_full += __shfl(sf, 63, 64);
+                run_hot  += __shfl(sh, 63, 64);
+                run_sgl  += __shfl(ss, 63, 64);
                 run_part += __shfl(sp, 63, 64);
                 run_row  += __shfl(sr, 63, 64);
                 if (e < P.epr) {
                     const uint32_t base_in = uint32_t(e) * pmax;
                     for (uint32_t b = 0u; b < nf; ++b) {
-                        const uint32_t u = exc_f + b;
-                        PushWorkDesc d{e, 64, base_in + b * 64u, exc_r + b * 64u};
+                        uint32_t u = 0u;
+                        uint32_t tag = 0u;
+                        if (use_gw && nf >= 2u) {
+                            u = exc_h + b;
+                            const uint32_t blk_start = b & ~7u;
+                            const uint32_t blk_w = min(8u, nf - blk_start);
+                            if (blk_w >= 2u) {
+                                tag = (blk_w << 4) | ((b - blk_start) + 1u);
+                            }
+                        } else {
+                            u = tot_hot + exc_s + (use_gw ? 0u : b);
+                        }
+                        PushWorkDesc d{e, int32_t((tag << 8) | 64u), base_in + b * 64u, exc_r + b * 64u};
                         w_desc[u] = d;
                         w_l1_done[u] = 0u;
                         w_q_done[u]  = 0u;
@@ -661,17 +685,41 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
         const float clamp_val = P.clamp_val;
 
         while (true) {
-            if (tid == 0) sm_ctl[0] = atomicAdd(&loc_g->ticket_l1, 1u);
+            if (tid == 0) {
+                const uint32_t tk = atomicAdd(&loc_g->ticket_l1, 1u);
+                if (tk < tot_tasks) {
+                    uint32_t u0 = div_l1.div(tk);
+                    uint32_t nb = tk - u0 * uint32_t(n_blk_l1);
+                    // Adaptive same-expert Group-W (2 <= W <= 8) N-tile L2 transpose:
+                    // maps logical (sub, nb) bijectively to physical (u_phys, col) within the SAME expert
+                    // so W CTAs simultaneously hit the same 655 KB W13 N-tile inside the 8 MB L2.
+                    const uint32_t gw_tag = uint32_t(w_desc[u0].valid) >> 8;
+                    if (gw_tag) {
+                        const uint32_t blk_w = gw_tag >> 4;
+                        const uint32_t sub   = (gw_tag & 0xfu) - 1u;
+                        const uint32_t lin   = sub * uint32_t(n_blk_l1) + nb;
+                        constexpr uint32_t kGwMul[7] = {
+                            32768u, 21846u, 16384u, 13108u, 10923u, 9363u, 8192u
+                        };
+                        const uint32_t col = (lin * kGwMul[blk_w - 2u]) >> 16;
+                        u0 = u0 - sub + (lin - col * blk_w);
+                        nb = col;
+                    }
+                    sm_ctl[0] = (nb << 16) | u0;
+                } else {
+                    sm_ctl[0] = 0xffffffffu;
+                }
+            }
             __syncthreads();
-            const uint32_t tk = __builtin_hcu_readfirstlane(sm_ctl[0]);
-            if (tk >= tot_tasks) break;
+            const uint32_t pk = __builtin_hcu_readfirstlane(sm_ctl[0]);
+            if (pk == 0xffffffffu) break;
             ++prof_l1_cnt;
 
-            const uint32_t u     = __builtin_hcu_readfirstlane(div_l1.div(tk));
-            const uint32_t n_blk = __builtin_hcu_readfirstlane(tk - u * uint32_t(n_blk_l1));
+            const uint32_t u      = pk & 0xffffu;
+            const uint32_t n_blk  = pk >> 16;
             const PushWorkDesc wd = w_desc[u];
             const int32_t e       = wd.expert;
-            const int32_t vm      = wd.valid;
+            const int32_t vm      = wd.valid & 0xff;
             const uint64_t in_r0  = uint64_t(wd.in_row);
             const uint64_t out_r0 = uint64_t(wd.out_row);
 
@@ -792,7 +840,7 @@ __global__ void w4a8_mls_decode_4w_push_kernel(const MlsFusedParams P)
             const uint32_t tile_n = __builtin_hcu_readfirstlane(tk - u * uint32_t(n_blk_l2));
             const PushWorkDesc wd = w_desc[u];
             const int32_t e       = wd.expert;
-            const int32_t vm      = wd.valid;
+            const int32_t vm      = wd.valid & 0xff;
             const uint64_t in_r0  = uint64_t(wd.in_row);
             const uint64_t out_r0 = uint64_t(wd.out_row);
 

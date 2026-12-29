@@ -569,7 +569,8 @@ static void w4a8_mls_launch(
                     P.prep_x        = reinterpret_cast<const uint16_t*>(dp->x);
                     P.prep_topk_idx = dp->ti;
                     P.prep_topk_w   = dp->tw;
-                    P.prep_flags    = (dp->idx_i64 ? 1 : 0) | (dp->w_bf16 ? 2 : 0);
+                    const bool use_gw = (mls_env_int("DG_W4A8_MLS_GROUPW", 1) != 0);
+                    P.prep_flags    = (dp->idx_i64 ? 1 : 0) | (dp->w_bf16 ? 2 : 0) | (use_gw ? 4 : 0);
                 } else {
                     // Shape mismatch: fall back to the two-kernel path for the stashed inputs
                     mls_launch_prepare_preprocess_now(
@@ -625,7 +626,7 @@ static void w4a8_mls_launch(
                     const bool use_k128 = (mls_env_int("DG_W4A8_MLS_K128", 1) != 0);
                     const bool can_t1_sk = use_k128 && (T >= 1) && (T <= 2) &&
                                            (num_ranks * T <= 16) && ((hidden & 511) == 0) &&
-                                           (P.IH <= hidden) &&
+                                           (P.IH <= hidden) && (P.epr <= 128) &&
                                            (mls_env_int("DG_W4A8_MLS_T1_SPLITK", 1) != 0);
                     const int eff_grid = (dec_grid_ovr > 0) ? dec_grid_ovr : (4 * num_cu);
                     const bool can_agg = use_k128 && (T >= 16) && (T <= eff_grid) &&
