@@ -58,7 +58,7 @@ class W4A8HangFix:
         self.alternate = type(owner)(
             owner.group, owner.num_experts, owner.num_max_tokens_per_rank,
             owner.num_topk, owner.hidden, owner.intermediate_hidden,
-            peer_memory_mode=owner.handle.peer_memory_mode, mode="w4a8",
+            peer_memory_mode=owner.handle.peer_memory_mode,
             _w4a8_hang_fix_slot=True,
         )
         for _ in range(2):

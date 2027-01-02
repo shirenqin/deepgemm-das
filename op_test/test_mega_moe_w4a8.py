@@ -8,13 +8,12 @@ Scope of this port: BM=64 fused, two instantiated shapes:
   * 6144/2048, topk=8, 16 experts/rank (16-rank target).
 BM=16/32 split (decode) and the V4 (7168/3072) shape are not built.
 
-Pipeline (identical call shape to test_mega_moe_fp8.py / _int8.py, one extra
-mode="w4a8" per call):
+Pipeline (standalone W4A8 entry points):
 
-  megamoe.transform_weights_for_mega_moe((w_u4, sf), (w_u4, sf), mode="w4a8")
-  megamoe.get_symm_buffer_for_mega_moe(group, E, T_max, topk, H, IH, mode="w4a8")
-  megamoe.mega_moe_preprocess(x, idx, w, sym, T, mode="w4a8")
-  megamoe.fp8_mega_moe(y, l1, l2, sym, mode="w4a8")
+  megamoe.transform_w4a8_weights_for_mega_moe((w_u4, sf), (w_u4, sf))
+  megamoe.get_symm_buffer_for_w4a8_mega_moe(group, E, T_max, topk, H, IH)
+  megamoe.w4a8_mega_moe_preprocess(x, idx, w, sym, T)
+  megamoe.w4a8_mega_moe(y, l1, l2, sym)
 
 Data generation deliberately mirrors mega-moe's
 tests/test_mega_moe_w4a8_ep.py so the same seed produces the same inputs on
@@ -65,11 +64,11 @@ def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS, barrier_fn=None
 
 def run_fused(x_local, topk_idx, topk_weights, l1_weights, l2_weights, y, sym_buffer):
     num_tokens = x_local.shape[0]
-    megamoe.mega_moe_preprocess(
-        x_local, topk_idx, topk_weights, sym_buffer, num_tokens, mode="w4a8"
+    megamoe.w4a8_mega_moe_preprocess(
+        x_local, topk_idx, topk_weights, sym_buffer, num_tokens
     )
-    megamoe.fp8_mega_moe(
-        y, l1_weights, l2_weights, sym_buffer, mode="w4a8",
+    megamoe.w4a8_mega_moe(
+        y, l1_weights, l2_weights, sym_buffer,
     )
     return y
 
@@ -124,8 +123,8 @@ def test(rank_idx, num_ranks, num_experts, num_topk, tokens, hidden, intermediat
         num_local_experts, hidden, device=device, dtype=torch.float32
     ).mul_(0.02).add_(0.001)
 
-    l1_weights, l2_weights = megamoe.transform_weights_for_mega_moe(
-        (w13_u4, w13_scale), (w2_u4, w2_scale), mode="w4a8"
+    l1_weights, l2_weights = megamoe.transform_w4a8_weights_for_mega_moe(
+        (w13_u4, w13_scale), (w2_u4, w2_scale)
     )
     del w13_u4, w2_u4, w13_scale, w2_scale
     torch.cuda.empty_cache()
@@ -136,9 +135,8 @@ def test(rank_idx, num_ranks, num_experts, num_topk, tokens, hidden, intermediat
 
     # T_max = tokens_local: the pool sizing only needs the capacity, and the
     # W4A8 local buffer is ~5.5 GB at T_max=4096.
-    sym_buffer = megamoe.get_symm_buffer_for_mega_moe(
+    sym_buffer = megamoe.get_symm_buffer_for_w4a8_mega_moe(
         group, num_experts, tokens_local, num_topk, hidden, intermediate_hidden,
-        mode="w4a8",
     )
     print(f"[rank {rank_idx}] SymmBuffer ready, mode={sym_buffer.mode}", flush=True)
 

@@ -142,8 +142,8 @@ def run(rank, args, sym, l1, l2, cases):
     import deepgemm.mega as mega
 
     def launch(inputs, y):
-        mega.mega_moe_preprocess(*inputs, sym, y.shape[0], mode="wfp4a8")
-        mega.fp8_mega_moe(y, l1, l2, sym, activation_clamp=CLAMP, fast_math=True, mode="wfp4a8")
+        mega.wfp4a8_mega_moe_preprocess(*inputs, sym, y.shape[0])
+        mega.wfp4a8_mega_moe(y, l1, l2, sym, activation_clamp=CLAMP, fast_math=True)
 
     # An odd cycle length puts each input on opposite slot parities across rounds.
     # Keep every output alive and poison it before use to expose missed writes.
@@ -218,13 +218,13 @@ def worker(rank, args):
 
         w1, w2 = weight(2 * IH, H), weight(H, IH)
         cases = {name: payload(rank, args, name, w1, w2) for name in CASES}
-        l1, l2 = mega.transform_weights_for_mega_moe(w1, w2, mode="wfp4a8")
+        l1, l2 = mega.transform_wfp4a8_weights_for_mega_moe(w1, w2)
         del w1, w2
         # A launch-time scale copy would force a stream synchronization.
         l1, l2 = ((w, sf.contiguous()) for w, sf in (l1, l2))
         torch.cuda.empty_cache()
-        sym = mega.get_symm_buffer_for_mega_moe(
-            dist.group.WORLD, args.ranks * LOCAL_EXPERTS, args.capacity, TOPK, H, IH, mode="wfp4a8"
+        sym = mega.get_symm_buffer_for_wfp4a8_mega_moe(
+            dist.group.WORLD, args.ranks * LOCAL_EXPERTS, args.capacity, TOPK, H, IH
         )
         try:
             stream = torch.cuda.Stream()

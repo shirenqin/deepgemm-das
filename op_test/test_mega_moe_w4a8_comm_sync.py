@@ -131,15 +131,15 @@ def worker(rank, args):
     w1[:, :, 0] = 1
     w2[:, :, 0] = 1
     sf1 = torch.cat((gate[:, None].expand(-1, ih), up[:, None].expand(-1, ih)), 1).contiguous()
-    l1, l2 = mega.transform_weights_for_mega_moe((w1, sf1), (w2, down), mode="w4a8")
+    l1, l2 = mega.transform_w4a8_weights_for_mega_moe((w1, sf1), (w2, down))
     del w1, w2
-    sym = mega.get_symm_buffer_for_mega_moe(
+    sym = mega.get_symm_buffer_for_w4a8_mega_moe(
         dist.group.WORLD, nr_experts := args.ranks * epr, args.tokens,
-        topk, hidden, ih, mode="w4a8")
+        topk, hidden, ih)
     # Invalid limits must fail before any rank enters the device protocol.
     empty_y = torch.empty((0, hidden), dtype=torch.bfloat16, device="cuda")
     try:
-        mega.fp8_mega_moe(empty_y, l1, l2, sym, mode="w4a8", activation_clamp=-1.0)
+        mega.w4a8_mega_moe(empty_y, l1, l2, sym, activation_clamp=-1.0)
     except RuntimeError as exc:
         assert "activation_clamp must be >= 0" in str(exc)
     else:
@@ -171,9 +171,9 @@ def worker(rank, args):
         for (_, x, ids, weights, _), y in zip(batch, outputs):
             if args.launch_skew_ms:
                 time.sleep(delay_rng.random() * args.launch_skew_ms / 1000.0)
-            mega.mega_moe_preprocess(x, ids, weights, sym, x.shape[0], mode="w4a8")
-            mega.fp8_mega_moe(y, l1, l2, sym, mode="w4a8",
-                             fast_math=args.fast_math == "on", **activation_kwargs)
+            mega.w4a8_mega_moe_preprocess(x, ids, weights, sym, x.shape[0])
+            mega.w4a8_mega_moe(y, l1, l2, sym,
+                               fast_math=args.fast_math == "on", **activation_kwargs)
         torch.cuda.synchronize()
         ok = True
         for index, ((mode, _, _, _, expected), y) in enumerate(zip(batch, outputs), first):

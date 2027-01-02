@@ -212,8 +212,8 @@ def run_case(rank_idx, args, t_local):
         args.local_experts, hidden, device=device, dtype=torch.float32
     ).add_(0.5).mul_(0.25 / (ih ** 0.5))
 
-    sym_buffer = megamoe.get_symm_buffer_for_mega_moe(
-        group, num_experts, t_local, topk, hidden, ih, mode=mode,
+    sym_buffer = megamoe.get_symm_buffer_for_w4a8_mega_moe(
+        group, num_experts, t_local, topk, hidden, ih,
         combine_dtype=args.combine_dtype,
     )
     path, l1_group_size = _detect_w4a8_path(sym_buffer, hidden, ih)
@@ -227,8 +227,8 @@ def run_case(rank_idx, args, t_local):
             args.clamp, l1_group_size=l1_group_size,
         )
 
-    l1_weights, l2_weights = megamoe.transform_weights_for_mega_moe(
-        (w13_codes, w13_scale), (w2_codes, w2_scale), mode=mode
+    l1_weights, l2_weights = megamoe.transform_w4a8_weights_for_mega_moe(
+        (w13_codes, w13_scale), (w2_codes, w2_scale)
     )
     del w13_codes, w2_codes, w13_scale, w2_scale
     torch.cuda.empty_cache()
@@ -236,12 +236,12 @@ def run_case(rank_idx, args, t_local):
     y = torch.zeros(t_local, hidden, device=device, dtype=torch.bfloat16)
 
     def run_once():
-        megamoe.mega_moe_preprocess(
-            x_local, topk_ids, topk_weights, sym_buffer, t_local, mode=mode
+        megamoe.w4a8_mega_moe_preprocess(
+            x_local, topk_ids, topk_weights, sym_buffer, t_local
         )
-        megamoe.fp8_mega_moe(
+        megamoe.w4a8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
-            activation_clamp=args.clamp, fast_math=args.fast_math, mode=mode,
+            activation_clamp=args.clamp, fast_math=args.fast_math,
             combine_dtype=args.combine_dtype,
         )
         return y

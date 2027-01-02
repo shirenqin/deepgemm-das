@@ -185,14 +185,25 @@ from .mega_mhc import mega_mhc, mega_mhc_prepare_fn
 try:
     from .mega import (
         SymmBuffer,
+        W8A8SymmBuffer,
+        W4A8SymmBuffer,
+        WFP4A8SymmBuffer,
         get_symm_buffer_for_mega_moe,
+        get_symm_buffer_for_w4a8_mega_moe,
+        get_symm_buffer_for_wfp4a8_mega_moe,
         transform_weights_for_mega_moe,
+        transform_w4a8_weights_for_mega_moe,
+        transform_wfp4a8_weights_for_mega_moe,
         transform_fp8_weights_for_mega_moe,
         transform_int8_weights_for_mega_moe,
         interleave_gate_up_weights,
         interleave_gate_up_scales,
         fp8_mega_moe,
+        w4a8_mega_moe,
+        wfp4a8_mega_moe,
         mega_moe_preprocess,
+        w4a8_mega_moe_preprocess,
+        wfp4a8_mega_moe_preprocess,
     )
 except ImportError:
     # deepgemm.mega._C not built (build_ext --inplace or install required)

@@ -641,8 +641,8 @@ def fused_mega_moe_w4a8_per_rank(input_local, topk_ids, topk_weights,
         print(f"[rank {dist.get_rank()}] fused trace {trace_tag}: preprocess enter",
               flush=True)
     num_tokens = input_local.shape[0]
-    megamoe.mega_moe_preprocess(
-        input_local, topk_ids, topk_weights, sym_buf, num_tokens, mode="w4a8",
+    megamoe.w4a8_mega_moe_preprocess(
+        input_local, topk_ids, topk_weights, sym_buf, num_tokens,
     )
     if trace:
         print(f"[rank {dist.get_rank()}] fused trace {trace_tag}: preprocess done",
@@ -657,8 +657,8 @@ def fused_mega_moe_w4a8_per_rank(input_local, topk_ids, topk_weights,
     if trace:
         print(f"[rank {dist.get_rank()}] fused trace {trace_tag}: kernel enter",
               flush=True)
-    megamoe.fp8_mega_moe(
-        combined_x, l1_weights, l2_weights, sym_buf, mode="w4a8",
+    megamoe.w4a8_mega_moe(
+        combined_x, l1_weights, l2_weights, sym_buf,
         activation_clamp=ACTIVATION_CLAMP, fast_math=FAST_MATH,
     )
     if trace:
@@ -1031,8 +1031,8 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
                           device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
 
     # --- fused weights: tile256 gate/up + HIPC N32 pack (deepgemm.mega) ---
-    l1_fused, l2_fused = megamoe.transform_weights_for_mega_moe(
-        (w13_u4, w13_scale), (w2_u4, w2_scale), mode="w4a8",
+    l1_fused, l2_fused = megamoe.transform_w4a8_weights_for_mega_moe(
+        (w13_u4, w13_scale), (w2_u4, w2_scale),
     )
 
     # --- golden weights: plain gate/up layout, HIPC scale /16 prepared later ---
@@ -1065,9 +1065,9 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     # the fused path does not reuse memory freed by buffer.destroy().
     sym_buf_pre = None
     if os.environ.get("DG_PREALLOC_SYMM", "0") == "1":
-        sym_buf_pre = megamoe.get_symm_buffer_for_mega_moe(
+        sym_buf_pre = megamoe.get_symm_buffer_for_w4a8_mega_moe(
             group, num_experts, capacity, top_k, hidden_size,
-            intermediate_size, mode="w4a8", combine_dtype=combine_dtype,
+            intermediate_size, combine_dtype=combine_dtype,
         )
         print(f"[rank {rank}] preallocated SymmBuffer before golden", flush=True)
 
@@ -1150,9 +1150,9 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     # --- 2. Fused W4A8 ---
     sym_buf = sym_buf_pre
     if sym_buf is None:
-        sym_buf = megamoe.get_symm_buffer_for_mega_moe(
+        sym_buf = megamoe.get_symm_buffer_for_w4a8_mega_moe(
             group, num_experts, capacity, top_k, hidden_size,
-            intermediate_size, mode="w4a8", combine_dtype=combine_dtype,
+            intermediate_size, combine_dtype=combine_dtype,
         )
     with hang_watchdog(sym_buf, rank, num_ranks, num_experts,
                        sym_buf.num_max_tokens_per_rank, top_k):

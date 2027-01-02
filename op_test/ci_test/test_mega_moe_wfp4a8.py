@@ -269,26 +269,26 @@ def run_case(rank_idx, args, t_local):
 
     # Use the original FP4 codes above. The kernel consumes Packed8 and the
     # matching reordered L1 scales, so keep the returned pairs intact.
-    l1_weights, l2_weights = megamoe.transform_weights_for_mega_moe(
-        (w13_codes, w13_scale), (w2_codes, w2_scale), mode=mode, tile256=True
+    l1_weights, l2_weights = megamoe.transform_wfp4a8_weights_for_mega_moe(
+        (w13_codes, w13_scale), (w2_codes, w2_scale), tile256=True
     )
     del w13_codes, w2_codes, w13_scale, w2_scale
     torch.cuda.empty_cache()
 
-    sym_buffer = megamoe.get_symm_buffer_for_mega_moe(
-        group, num_experts, getattr(args, "capacity", None) or t_local, topk, hidden, ih, mode=mode,
+    sym_buffer = megamoe.get_symm_buffer_for_wfp4a8_mega_moe(
+        group, num_experts, getattr(args, "capacity", None) or t_local, topk, hidden, ih,
         combine_dtype=getattr(args, "combine_dtype", None),
         wfp4a8_decode=False if getattr(args, "acc_runtime", False) or args.combine_dtype else None,
     )
     y = torch.zeros(t_local, hidden, device=device, dtype=torch.bfloat16)
 
     def run_once():
-        megamoe.mega_moe_preprocess(
-            x_local, topk_ids, topk_weights, sym_buffer, t_local, mode=mode
+        megamoe.wfp4a8_mega_moe_preprocess(
+            x_local, topk_ids, topk_weights, sym_buffer, t_local
         )
-        megamoe.fp8_mega_moe(
+        megamoe.wfp4a8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
-            activation_clamp=args.clamp, fast_math=args.fast_math, mode=mode,
+            activation_clamp=args.clamp, fast_math=args.fast_math,
         )
         return y
 
